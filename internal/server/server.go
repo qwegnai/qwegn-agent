@@ -96,6 +96,7 @@ type MCPHealthProbe interface {
 type MCPCatalog interface {
 	ServerStatuses(ctx context.Context) []config.MCPServerStatus
 	Reconnect(ctx context.Context, name string) (config.MCPServerStatus, error)
+	Reload(ctx context.Context, externals []config.ExternalMCPServerConfig) []config.MCPServerStatus
 }
 
 // ListenMode selects Unix domain socket (supervised) or loopback TCP (standalone) transport.
@@ -117,19 +118,20 @@ type ListenConfig struct {
 
 // Deps supplies all collaborators required to construct Server.
 type Deps struct {
-	Listen     ListenConfig
-	Loop       LoopController
-	Store      SessionStore
-	Projects   ProjectStore
-	Settings   SettingsController
-	Engine     EngineHealthClient
-	MCPProbe   MCPHealthProbe
-	MCPCatalog MCPCatalog
-	UI         http.Handler
-	DataDir    string
-	HomeDir    string
-	Version    string
-	Logger     *slog.Logger
+	Listen       ListenConfig
+	Loop         LoopController
+	Store        SessionStore
+	Projects     ProjectStore
+	Settings     SettingsController
+	Engine       EngineHealthClient
+	MCPProbe     MCPHealthProbe
+	MCPCatalog   MCPCatalog
+	MCPConfigDir string
+	UI           http.Handler
+	DataDir      string
+	HomeDir      string
+	Version      string
+	Logger       *slog.Logger
 }
 
 // Option customizes Server construction.
@@ -159,21 +161,22 @@ func WithWorkspacePicker(fn WorkspacePickerFunc) Option {
 
 // Server serves /v1/agent/* and /ui/agent/* over 0o600 UDS or loopback TCP.
 type Server struct {
-	listen     ListenConfig
-	loop       LoopController
-	store      SessionStore
-	projects   ProjectStore
-	settings   SettingsController
-	engine     EngineHealthClient
-	mcpProbe   MCPHealthProbe
-	mcpCatalog MCPCatalog
-	uiHandler  http.Handler
-	dataDir    string
-	homeDir    string
-	version    string
-	logger     *slog.Logger
-	nowFn      func() time.Time
-	startedAt  time.Time
+	listen       ListenConfig
+	loop         LoopController
+	store        SessionStore
+	projects     ProjectStore
+	settings     SettingsController
+	engine       EngineHealthClient
+	mcpProbe     MCPHealthProbe
+	mcpCatalog   MCPCatalog
+	mcpConfigDir string
+	uiHandler    http.Handler
+	dataDir      string
+	homeDir      string
+	version      string
+	logger       *slog.Logger
+	nowFn        func() time.Time
+	startedAt    time.Time
 
 	handler      http.Handler
 	sseKeepalive time.Duration
@@ -220,6 +223,15 @@ func New(deps Deps, opts ...Option) (*Server, error) {
 	if mcpCat == nil {
 		mcpCat, _ = deps.MCPProbe.(MCPCatalog)
 	}
+	mcpConfigDir := deps.MCPConfigDir
+	if mcpConfigDir == "" && deps.DataDir != "" {
+		cleanData := filepath.Clean(deps.DataDir)
+		if filepath.Base(cleanData) == "agent" {
+			mcpConfigDir = filepath.Dir(cleanData)
+		} else {
+			mcpConfigDir = cleanData
+		}
+	}
 	s := &Server{
 		listen:       deps.Listen,
 		loop:         deps.Loop,
@@ -229,6 +241,7 @@ func New(deps Deps, opts ...Option) (*Server, error) {
 		engine:       deps.Engine,
 		mcpProbe:     deps.MCPProbe,
 		mcpCatalog:   mcpCat,
+		mcpConfigDir: mcpConfigDir,
 		uiHandler:    uiHandler,
 		dataDir:      deps.DataDir,
 		homeDir:      deps.HomeDir,

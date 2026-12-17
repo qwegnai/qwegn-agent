@@ -43,6 +43,7 @@ type CatalogTool struct {
 // Registry manages the built-in Qwegn MCP client plus optional external MCP servers,
 // tracking live per-server availability for the sidebar indicator and routing tool calls.
 type Registry struct {
+	mu      sync.RWMutex
 	qwegn   *managedServer
 	servers []*managedServer
 	byName  map[string]*managedServer
@@ -69,11 +70,17 @@ func NewRegistry(qwegnClient *Client, externals []config.ExternalMCPServerConfig
 		},
 	}
 
-	r := &Registry{
+	servers, byName := buildServerList(qwegnEntry, externals)
+	return &Registry{
 		qwegn:   qwegnEntry,
-		servers: []*managedServer{qwegnEntry},
-		byName:  map[string]*managedServer{"qwegn": qwegnEntry},
-	}
+		servers: servers,
+		byName:  byName,
+	}, nil
+}
+
+func buildServerList(qwegnEntry *managedServer, externals []config.ExternalMCPServerConfig) ([]*managedServer, map[string]*managedServer) {
+	servers := []*managedServer{qwegnEntry}
+	byName := map[string]*managedServer{"qwegn": qwegnEntry}
 
 	for _, ext := range externals {
 		if !ext.IsEnabled() {
@@ -81,7 +88,7 @@ func NewRegistry(qwegnClient *Client, externals []config.ExternalMCPServerConfig
 		}
 		srv, err := buildExternalManagedServer(ext)
 		if err != nil {
-			r.servers = append(r.servers, &managedServer{
+			servers = append(servers, &managedServer{
 				name:      ext.Name,
 				origin:    "external " + ext.Transport,
 				transport: ext.Transport,
@@ -97,10 +104,24 @@ func NewRegistry(qwegnClient *Client, externals []config.ExternalMCPServerConfig
 			})
 			continue
 		}
-		r.servers = append(r.servers, srv)
-		r.byName[srv.name] = srv
+		servers = append(servers, srv)
+		byName[strings.ToLower(srv.name)] = srv
 	}
-	return r, nil
+	return servers, byName
+}
+
+func (r *Registry) snapshotServers() []*managedServer {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Clone(r.servers)
+}
+
+func (r *Registry) lookupServer(name string) (*managedServer, bool) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	srv, ok := r.byName[key]
+	return srv, ok
 }
 
 func buildExternalManagedServer(ext config.ExternalMCPServerConfig) (*managedServer, error) {
@@ -176,7 +197,7 @@ func (r *Registry) CallTool(ctx context.Context, sessionID, requestID, name stri
 
 // CallNamedTool dispatches tools/call to serverName/toolName across registered MCP servers.
 func (r *Registry) CallNamedTool(ctx context.Context, sessionID, requestID, serverName, toolName string, args json.RawMessage) (CallResult, error) {
-	srv, ok := r.byName[strings.ToLower(strings.TrimSpace(serverName))]
+	srv, ok := r.lookupServer(serverName)
 	if !ok || srv.client == nil {
 		return CallResult{}, fmt.Errorf("mcp: server %q is unavailable", serverName)
 	}
@@ -196,9 +217,10 @@ func (r *Registry) Health(ctx context.Context) (bool, []string) {
 
 // ServerStatuses probes all configured MCP servers concurrently and returns their live status snapshot.
 func (r *Registry) ServerStatuses(ctx context.Context) []config.MCPServerStatus {
+	servers := r.snapshotServers()
 	var wg sync.WaitGroup
-	out := make([]config.MCPServerStatus, len(r.servers))
-	for i, srv := range r.servers {
+	out := make([]config.MCPServerStatus, len(servers))
+	for i, srv := range servers {
 		wg.Add(1)
 		go func(idx int, s *managedServer) {
 			defer wg.Done()
@@ -211,8 +233,7 @@ func (r *Registry) ServerStatuses(ctx context.Context) []config.MCPServerStatus 
 
 // Reconnect resets cached state for the named server and re-probes initialization + tools/list.
 func (r *Registry) Reconnect(ctx context.Context, name string) (config.MCPServerStatus, error) {
-	key := strings.ToLower(strings.TrimSpace(name))
-	srv, ok := r.byName[key]
+	srv, ok := r.lookupServer(name)
 	if !ok {
 		return config.MCPServerStatus{}, fmt.Errorf("mcp: unknown server %q", name)
 	}
@@ -223,10 +244,35 @@ func (r *Registry) Reconnect(ctx context.Context, name string) (config.MCPServer
 	return st, nil
 }
 
+// Reload replaces external MCP servers from fresh configuration, closes removed transports,
+// resets the built-in qwegn client, and re-probes every server concurrently.
+func (r *Registry) Reload(ctx context.Context, externals []config.ExternalMCPServerConfig) []config.MCPServerStatus {
+	servers, byName := buildServerList(r.qwegn, externals)
+
+	r.mu.Lock()
+	var toClose []*Client
+	for _, s := range r.servers {
+		if !s.builtin && s.client != nil {
+			toClose = append(toClose, s.client)
+		}
+	}
+	r.servers = servers
+	r.byName = byName
+	r.mu.Unlock()
+
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	if r.qwegn != nil && r.qwegn.client != nil {
+		r.qwegn.client.Reset()
+	}
+	return r.ServerStatuses(ctx)
+}
+
 // Close closes every managed MCP transport cleanly.
 func (r *Registry) Close() error {
 	var firstErr error
-	for _, s := range r.servers {
+	for _, s := range r.snapshotServers() {
 		if s.client != nil {
 			if err := s.client.Close(); err != nil && firstErr == nil {
 				firstErr = err
@@ -321,7 +367,7 @@ type rankedCatalogTool struct {
 
 func (r *Registry) probeConnectingServers(ctx context.Context, srvFilter string) {
 	var needProbe []*managedServer
-	for _, srv := range r.servers {
+	for _, srv := range r.snapshotServers() {
 		if srvFilter != "" && strings.ToLower(srv.name) != srvFilter {
 			continue
 		}
@@ -348,7 +394,7 @@ func (r *Registry) probeConnectingServers(ctx context.Context, srvFilter string)
 
 func (r *Registry) rankCatalogTools(srvFilter, rawQuery string, tokens []string) []rankedCatalogTool {
 	var matches []rankedCatalogTool
-	for _, srv := range r.servers {
+	for _, srv := range r.snapshotServers() {
 		if srvFilter != "" && strings.ToLower(srv.name) != srvFilter {
 			continue
 		}

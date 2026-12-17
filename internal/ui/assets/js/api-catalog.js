@@ -17,6 +17,7 @@ export function createCatalogApiMethods(requestJson) {
     listSkills: (workspace = "") =>
       requestJson("GET", `/v1/agent/skills${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`),
     listMcpServers: () => requestJson("GET", "/v1/agent/mcp/servers"),
+    reloadMcpServers: () => requestJson("POST", "/v1/agent/mcp/reload", {}),
     reconnectMcpServer: (name) =>
       requestJson("POST", `/v1/agent/mcp/servers/${encodeURIComponent(name)}/reconnect`, {}),
     searchSessionFiles: (sessionId, q = "") =>

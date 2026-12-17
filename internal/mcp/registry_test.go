@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
@@ -191,5 +192,118 @@ func TestRegistrySearchToolsLazyProbeRankingAndAllowlist(t *testing.T) {
 	exactHits := reg.SearchTools(ctx, "qwg_decide", "", 10)
 	if len(exactHits) != 1 || exactHits[0].ToolName != "qwg_decide" {
 		t.Fatalf("unexpected exact match: %+v", exactHits)
+	}
+}
+
+func TestRegistryReloadAddsUpdatesRemovesAndReprobes(t *testing.T) {
+	t.Parallel()
+	var qwgInitCount atomic.Int32
+	qwgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		var result any
+		switch req.Method {
+		case "initialize":
+			qwgInitCount.Add(1)
+			result = map[string]any{"protocolVersion": "2025-03-26"}
+		case "tools/list":
+			result = map[string]any{
+				"tools": []map[string]any{
+					{"name": "qwg_vault_query", "description": "Query vault", "inputSchema": map[string]any{"type": "object"}},
+				},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+	}))
+	defer qwgSrv.Close()
+
+	newMockMCP := func(tools []map[string]any) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Method == "notifications/initialized" {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			var result any
+			switch req.Method {
+			case "initialize":
+				result = map[string]any{"protocolVersion": "2025-03-26"}
+			case "tools/list":
+				result = map[string]any{"tools": tools}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}))
+	}
+
+	extSrvA := newMockMCP([]map[string]any{
+		{"name": "alpha_tool", "description": "Alpha tool", "inputSchema": map[string]any{"type": "object"}},
+	})
+	defer extSrvA.Close()
+
+	extSrvB := newMockMCP([]map[string]any{
+		{"name": "beta_tool", "description": "Beta tool", "inputSchema": map[string]any{"type": "object"}},
+	})
+	defer extSrvB.Close()
+
+	tr, err := mcp.NewHTTPTransport(qwgSrv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	qwgClient, err := mcp.NewClient(tr, mcp.CuratedQwegnTools())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := mcp.NewRegistry(qwgClient, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	ctx := t.Context()
+	if st := reg.ServerStatuses(ctx); len(st) != 1 || st[0].Status != config.MCPStatusConnected {
+		t.Fatalf("initial statuses = %+v, want 1 connected", st)
+	}
+	beforeInits := qwgInitCount.Load()
+
+	// Add external server alpha via Reload.
+	stA := reg.Reload(ctx, []config.ExternalMCPServerConfig{
+		{Name: "alpha", Transport: "http", URL: extSrvA.URL},
+	})
+	if len(stA) != 2 || stA[1].Name != "alpha" || stA[1].Status != config.MCPStatusConnected {
+		t.Fatalf("reload add alpha = %+v", stA)
+	}
+	if qwgInitCount.Load() <= beforeInits {
+		t.Fatalf("expected Reload to re-probe built-in qwegn server")
+	}
+	if hits := reg.SearchTools(ctx, "alpha_tool", "", 10); len(hits) != 1 || hits[0].ServerName != "alpha" {
+		t.Fatalf("expected alpha_tool hit, got %+v", hits)
+	}
+
+	// Replace alpha with beta via Reload and verify alpha is gone.
+	stB := reg.Reload(ctx, []config.ExternalMCPServerConfig{
+		{Name: "beta", Transport: "http", URL: extSrvB.URL},
+	})
+	if len(stB) != 2 || stB[1].Name != "beta" || stB[1].Status != config.MCPStatusConnected {
+		t.Fatalf("reload replace beta = %+v", stB)
+	}
+	if hits := reg.SearchTools(ctx, "alpha_tool", "", 10); len(hits) != 0 {
+		t.Fatalf("expected alpha_tool removed after reload, got %+v", hits)
+	}
+	if hits := reg.SearchTools(ctx, "beta_tool", "", 10); len(hits) != 1 || hits[0].ServerName != "beta" {
+		t.Fatalf("expected beta_tool hit after reload, got %+v", hits)
+	}
+	if _, err := reg.Reconnect(ctx, "alpha"); err == nil {
+		t.Fatalf("expected removed server alpha to fail Reconnect")
 	}
 }

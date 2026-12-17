@@ -4,12 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
+	"github.com/qwegnai/qwegn-agent/internal/loop"
 	"github.com/qwegnai/qwegn-agent/internal/server"
+	"github.com/qwegnai/qwegn-agent/internal/store"
 )
 
 func TestProjectsPresetsSkillsMCPAndMentionsRoutes(t *testing.T) {
@@ -383,5 +389,145 @@ func TestUndoLastTurnRoute(t *testing.T) {
 	_ = uResp.Body.Close()
 	if uResp.StatusCode != http.StatusOK || !uOut.Undone || uOut.RemovedMessages < 1 || uOut.RestoredPrompt != "undo me" {
 		t.Fatalf("undo-last-turn = %d %+v", uResp.StatusCode, uOut)
+	}
+}
+
+type fakeReloadMCPCatalog struct {
+	mu      sync.Mutex
+	servers []config.MCPServerStatus
+}
+
+func (f *fakeReloadMCPCatalog) Health(_ context.Context) (bool, []string) {
+	return true, []string{"qwg_vault_query"}
+}
+
+func (f *fakeReloadMCPCatalog) ServerStatuses(_ context.Context) []config.MCPServerStatus {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]config.MCPServerStatus, len(f.servers))
+	copy(out, f.servers)
+	return out
+}
+
+func (f *fakeReloadMCPCatalog) Reconnect(_ context.Context, name string) (config.MCPServerStatus, error) {
+	return config.MCPServerStatus{ID: name, Name: name, Status: config.MCPStatusConnected}, nil
+}
+
+func (f *fakeReloadMCPCatalog) Reload(_ context.Context, externals []config.ExternalMCPServerConfig) []config.MCPServerStatus {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	next := []config.MCPServerStatus{{
+		ID:        "qwegn",
+		Name:      "qwegn",
+		Origin:    "built-in /mcp",
+		Transport: "http",
+		Status:    config.MCPStatusConnected,
+	}}
+	for _, ext := range externals {
+		if !ext.IsEnabled() {
+			continue
+		}
+		next = append(next, config.MCPServerStatus{
+			ID:        ext.Name,
+			Name:      ext.Name,
+			Origin:    "external " + ext.Transport,
+			Transport: ext.Transport,
+			Status:    config.MCPStatusConnected,
+		})
+	}
+	f.servers = next
+	out := make([]config.MCPServerStatus, len(next))
+	copy(out, next)
+	return out
+}
+
+func TestReloadMCPServersRereadsDiskConfigAndRejectsInvalidJSON(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "agent")
+	wsDir := filepath.Join(base, "repo")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr, err := config.NewManager(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.Context(), dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	hub := loop.NewEventHub(4)
+	cat := &fakeReloadMCPCatalog{
+		servers: []config.MCPServerStatus{{ID: "qwegn", Name: "qwegn", Status: config.MCPStatusConnected}},
+	}
+	srv, err := server.New(server.Deps{
+		Listen: server.ListenConfig{
+			Mode:        server.ListenLoopbackTCP,
+			Address:     "127.0.0.1:0",
+			AuthToken:   testToken,
+			MaxSSEConns: 4,
+		},
+		Loop:       &fakeLoop{st: st, hub: hub},
+		Store:      st,
+		Settings:   cfgMgr,
+		Engine:     &fakeEngineHealth{vaultRoots: []string{wsDir}},
+		MCPProbe:   cat,
+		MCPCatalog: cat,
+		DataDir:    dataDir,
+		Version:    "0.1.0-test",
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		ts.Close()
+	})
+
+	doPostReload := func() *http.Response {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/v1/agent/mcp/reload", strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST reload: %v", err)
+		}
+		return resp
+	}
+
+	// Write agent-mcp.json on disk and verify POST /v1/agent/mcp/reload picks it up.
+	mcpPath := filepath.Join(base, "agent-mcp.json")
+	if err := os.WriteFile(mcpPath, []byte(`{"servers":[{"name":"docs","transport":"http","url":"http://127.0.0.1:9999/mcp"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resp := doPostReload()
+	var out struct {
+		Servers    []config.MCPServerStatus `json:"servers"`
+		ReadyCount int                      `json:"ready_count"`
+		TotalCount int                      `json:"total_count"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || out.TotalCount != 2 || out.ReadyCount != 2 || out.Servers[1].Name != "docs" {
+		t.Fatalf("reload response = %d %+v", resp.StatusCode, out)
+	}
+
+	// Invalid JSON returns 400 INVALID_MCP_CONFIG and leaves active servers intact.
+	if err := os.WriteFile(mcpPath, []byte(`{"servers":[{`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badResp := doPostReload()
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid config reload status = %d, want 400", badResp.StatusCode)
+	}
+	if cur := cat.ServerStatuses(context.Background()); len(cur) != 2 || cur[1].Name != "docs" {
+		t.Fatalf("expected active servers preserved on invalid config, got %+v", cur)
 	}
 }

@@ -345,19 +345,20 @@ func buildLoopAndServer(
 	}
 
 	srv, err := server.New(server.Deps{
-		Listen:     auth.listenCfg,
-		Loop:       loopMgr,
-		Store:      st,
-		Projects:   st,
-		Settings:   cfgMgr,
-		Engine:     engClient,
-		MCPProbe:   mcpReg,
-		MCPCatalog: mcpReg,
-		UI:         ui.Handler(),
-		DataDir:    opts.dataDir,
-		HomeDir:    realHome,
-		Version:    version,
-		Logger:     logger,
+		Listen:       auth.listenCfg,
+		Loop:         loopMgr,
+		Store:        st,
+		Projects:     st,
+		Settings:     cfgMgr,
+		Engine:       engClient,
+		MCPProbe:     mcpReg,
+		MCPCatalog:   mcpReg,
+		MCPConfigDir: resolveAgentDataDir(opts.dataDir),
+		UI:           ui.Handler(),
+		DataDir:      opts.dataDir,
+		HomeDir:      realHome,
+		Version:      version,
+		Logger:       logger,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("http server: %w", err)

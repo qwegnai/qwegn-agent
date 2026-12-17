@@ -25,7 +25,9 @@ export function createMcpPanel(container, store, api, callbacks) {
   let collapsed = false;
   let expandedServerId = null;
   let reconnecting = new Set();
+  let reloadingAll = false;
 
+  const chevEl = h("span", { className: "agent-pill-chev", text: "▾", "aria-hidden": "true" });
   const summaryPill = h("span", { id: "agent-mcp-summary", className: "agent-mcp-summary-pill", text: "0/0 ready" });
   const headerBtn = h(
     "button",
@@ -34,21 +36,80 @@ export function createMcpPanel(container, store, api, callbacks) {
       type: "button",
       className: "agent-mcp-header",
       "aria-expanded": "true",
+      "aria-controls": "agent-mcp-list",
+      title: "Collapse MCP Servers",
       on: {
         click: () => {
           collapsed = !collapsed;
+          chevEl.textContent = collapsed ? "▸" : "▾";
           headerBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+          headerBtn.setAttribute("title", collapsed ? "Expand MCP Servers" : "Collapse MCP Servers");
+          panelEl.classList.toggle("is-collapsed", collapsed);
           listEl.hidden = collapsed;
         },
       },
     },
+    chevEl,
     h("span", { text: "MCP Servers" }),
     summaryPill
   );
 
+  const refreshBtn = h("button", {
+    id: "agent-mcp-refresh-btn",
+    type: "button",
+    className: "agent-mcp-refresh-btn",
+    title: "Reload MCP config and reconnect servers",
+    "aria-label": "Reload MCP config and reconnect servers",
+    text: "↻",
+    on: {
+      click: () => {
+        void refreshAllServers();
+      },
+    },
+  });
+  const headerRow = h("div", { className: "agent-mcp-header-row" }, headerBtn, refreshBtn);
+
   const listEl = h("div", { id: "agent-mcp-list", className: "agent-mcp-list", role: "list" });
-  const panelEl = h("section", { id: "agent-mcp-panel", className: "agent-mcp-panel", "aria-label": "MCP Servers" }, headerBtn, listEl);
+  const panelEl = h("section", { id: "agent-mcp-panel", className: "agent-mcp-panel", "aria-label": "MCP Servers" }, headerRow, listEl);
   container.replaceChildren(panelEl);
+
+  async function refreshAllServers() {
+    if (reloadingAll) return;
+    reloadingAll = true;
+    refreshBtn.disabled = true;
+    refreshBtn.classList.add("is-reloading");
+    const prev = Array.isArray(store.getState?.()?.mcpServers) ? store.getState().mcpServers : [];
+    if (prev.length > 0) {
+      store.setMcpServers(prev.map((s) => ({ ...s, status: "connecting", note: "Reloading MCP config..." })));
+    }
+    try {
+      const res = await api.reloadMcpServers();
+      const nextServers = Array.isArray(res?.servers) ? res.servers : [];
+      if (expandedServerId && !nextServers.some((s) => (s.id || s.name) === expandedServerId)) {
+        expandedServerId = null;
+      }
+      store.setMcpServers(nextServers);
+      const readyCount = res?.ready_count ?? nextServers.filter((s) => s.status === "connected" || s.status === "degraded").length;
+      const totalCount = res?.total_count ?? nextServers.length;
+      const msg = `MCP reloaded: ${readyCount}/${totalCount} ready`;
+      announce(callbacks?.rootEl, msg);
+      callbacks?.bridge?.showToast?.(msg, false);
+    } catch (err) {
+      const msg = err?.message || "Failed to reload MCP servers.";
+      try {
+        const cur = await api.listMcpServers();
+        if (Array.isArray(cur?.servers)) store.setMcpServers(cur.servers);
+      } catch {
+        // ignore fallback status fetch failure
+      }
+      callbacks?.bridge?.showToast?.(msg, true);
+      announce(callbacks?.rootEl, msg, "assertive");
+    } finally {
+      reloadingAll = false;
+      refreshBtn.disabled = false;
+      refreshBtn.classList.remove("is-reloading");
+    }
+  }
 
   async function reconnectServer(srv) {
     if (!srv?.name || reconnecting.has(srv.name)) return;
@@ -69,6 +130,9 @@ export function createMcpPanel(container, store, api, callbacks) {
 
   function render(state) {
     const servers = Array.isArray(state.mcpServers) ? state.mcpServers : [];
+    if (expandedServerId && !servers.some((s) => (s.id || s.name) === expandedServerId)) {
+      expandedServerId = null;
+    }
     const readyCount = servers.filter((s) => s.status === "connected" || s.status === "degraded").length;
     summaryPill.textContent = `${readyCount}/${servers.length} ready`;
 

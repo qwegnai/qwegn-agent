@@ -75,6 +75,10 @@ func (s *Server) handleListMCPServers(w http.ResponseWriter, r *http.Request) {
 		servers = []config.MCPServerStatus{}
 	}
 
+	writeMCPServersResponse(w, servers)
+}
+
+func writeMCPServersResponse(w http.ResponseWriter, servers []config.MCPServerStatus) {
 	readyCount := 0
 	for _, srv := range servers {
 		if srv.Status == config.MCPStatusConnected || srv.Status == config.MCPStatusDegraded {
@@ -87,6 +91,23 @@ func (s *Server) handleListMCPServers(w http.ResponseWriter, r *http.Request) {
 		"total_count": len(servers),
 		"presets":     config.CuratedMCPPresets(),
 	})
+}
+
+func (s *Server) handleReloadMCPServers(w http.ResponseWriter, r *http.Request) {
+	if s.mcpCatalog == nil {
+		writeAPIError(w, r, http.StatusNotImplemented, "server_error", "UNSUPPORTED", "MCP server catalog unavailable.", nil)
+		return
+	}
+	externals, err := config.LoadExternalMCPConfig(s.mcpConfigDir)
+	if err != nil {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_MCP_CONFIG", err.Error(), nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mcpCatalogTimeout)
+	defer cancel()
+
+	servers := s.mcpCatalog.Reload(ctx, externals)
+	writeMCPServersResponse(w, servers)
 }
 
 func (s *Server) handleReconnectMCPServer(w http.ResponseWriter, r *http.Request) {

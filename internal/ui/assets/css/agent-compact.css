@@ -294,33 +294,16 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
 }
 
 /* Sidebar Live MCP Panel */
-.agent-mcp-panel {
-  display: flex;
-  flex-direction: column;
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
-  padding-top: 8px;
-  margin-top: 6px;
-  max-height: 250px;
-  flex-shrink: 0;
-}
-
-.agent-mcp-header {
-  appearance: none;
-  background: none;
-  border: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 2px 2px 6px;
-  color: #8b94a5;
-  font-size: 11px;
-  font-weight: 650;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  cursor: pointer;
-  flex-shrink: 0;
-}
+.agent-mcp-panel { display: flex; flex-direction: column; border-top: 1px solid rgba(255, 255, 255, 0.1); padding-top: 8px; margin-top: 6px; max-height: 250px; flex-shrink: 0; }
+.agent-mcp-panel.is-collapsed .agent-mcp-header-row { padding-bottom: 0; }
+.agent-mcp-header-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 2px 6px; flex-shrink: 0; }
+.agent-mcp-header { appearance: none; background: none; border: none; flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 0; color: #8b94a5; font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.05em; cursor: pointer; text-align: left; }
+.agent-mcp-header:hover, .agent-mcp-refresh-btn:hover:not(:disabled) { color: #d8dee9; }
+.agent-mcp-header .agent-mcp-summary-pill { margin-left: auto; }
+.agent-mcp-refresh-btn { appearance: none; background: none; border: 1px solid transparent; border-radius: 5px; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; padding: 0; color: #8b94a5; font-size: 13px; line-height: 1; cursor: pointer; flex-shrink: 0; }
+.agent-mcp-refresh-btn:disabled { opacity: 0.65; cursor: default; }
+.agent-mcp-refresh-btn.is-reloading { animation: agent-mcp-spin 0.9s linear infinite; color: #7dd3fc; }
+@keyframes agent-mcp-spin { to { transform: rotate(360deg); } }
 
 .agent-mcp-summary-pill {
   padding: 1px 7px;

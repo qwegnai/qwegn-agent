@@ -227,6 +227,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
   const importer = createChatImporter(api, bridge, callbacks);
   const mcpSlot = h("div", { className: "agent-mcp-slot" });
   const mcpPanel = createMcpPanel(mcpSlot, store, api, {
+    bridge,
     rootEl: callbacks.rootEl,
     onSelectTool: (srvName, toolName) => callbacks.onSelectMcpTool?.(srvName, toolName),
   });
