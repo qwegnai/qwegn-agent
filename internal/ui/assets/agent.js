@@ -351,7 +351,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
   const SIDEBAR_REASONS = new Set(["init", "sessions", "projects", "mcp", "filter", "sidebar", "hydrate", "status", "turn", "turn-end", "approval"]);
   const WORKSPACE_REASONS = new Set(["init", "hydrate", "session", "sessions", "projects", "settings", "sidebar", "status", "workspace", "turn", "turn-end", "approval"]);
   const CONTEXT_REASONS = new Set(["init", "hydrate", "session", "status", "context", "turn", "turn-end", "approval"]);
-  const TRANSCRIPT_REASONS = new Set(["init", "hydrate", "session", "projects", "catalog", "mcp", "transcript", "tool", "tool-output", "approval", "warning", "error", "turn", "turn-end", "delta", "dashboard", "status"]);
+  const TRANSCRIPT_REASONS = new Set(["init", "hydrate", "session", "sessions", "settings", "projects", "catalog", "mcp", "transcript", "tool", "tool-output", "approval", "warning", "error", "turn", "turn-end", "delta", "dashboard", "status"]);
 
   unsubStore = store.subscribe((state, reason) => {
     if (reason === "sidebar" || reason === "init") {

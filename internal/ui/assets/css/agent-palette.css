@@ -302,7 +302,7 @@
 @supports (position-area: block-start) {
   [popover="hint"].agent-tb-hint {
     inset: auto;
-    margin: 0;
+    margin: 0 0 6px 0;
     position-area: block-start;
     position-try-fallbacks: flip-block;
   }

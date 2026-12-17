@@ -33,12 +33,18 @@ export async function toggleSessionWebAccess({ store, api, bridge, rootEl }) {
     bridge?.showToast?.("Web tools are disabled by disk-locked policy (locked.allow_web_tools=false).", true);
     return;
   }
+  const prevParams = sess.params ? { ...sess.params } : {};
   const nextWeb = !resolveSessionWebEnabled(sess, state.settings);
+  const nextParams = { ...prevParams, web_enabled: nextWeb };
+  store.upsertSessionSummary({ id: sess.id, params: nextParams });
   try {
-    const resp = await api.patchSession(sess.id, { params: { ...(sess.params || {}), web_enabled: nextWeb } });
+    const resp = await api.patchSession(sess.id, { params: nextParams });
     if (resp?.session) store.upsertSessionSummary(resp.session);
-    announce(rootEl, nextWeb ? "Web access enabled for this chat" : "Web access disabled for this chat");
+    const msg = nextWeb ? "Web access enabled for this chat" : "Web access disabled for this chat";
+    announce(rootEl, msg);
+    bridge?.showToast?.(msg, false);
   } catch (err) {
+    store.upsertSessionSummary({ id: sess.id, params: prevParams });
     bridge?.showToast?.(err?.message || "Failed to toggle web tools.", true);
   }
 }
