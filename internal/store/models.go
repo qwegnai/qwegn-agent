@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 1
+const CurrentSchemaVersion = 2
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
@@ -136,9 +136,40 @@ const (
 	ToolSourceMCP     ToolSource = "mcp"
 )
 
+// Project maps 1:1 to the projects SQLite table.
+type Project struct {
+	ID                  string
+	Name                string
+	WorkspacePath       string
+	DefaultPresetID     string
+	DefaultSystemPrompt string
+	DefaultApprovalMode config.ApprovalMode
+	Collapsed           bool
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
+// ProjectPatch holds partial updates applied by UpdateProject.
+type ProjectPatch struct {
+	Name                *string
+	WorkspacePath       *string
+	DefaultPresetID     *string
+	DefaultSystemPrompt *string
+	DefaultApprovalMode *config.ApprovalMode
+	Collapsed           *bool
+}
+
+// ProjectSummary extends Project with its linked active session count.
+type ProjectSummary struct {
+	Project
+	SessionCount int
+}
+
 // Session maps 1:1 to the sessions SQLite table.
 type Session struct {
 	ID                   string
+	ProjectID            *string
+	PresetID             string
 	ParentSessionID      *string
 	ForkFromSeq          *int
 	Title                string
@@ -267,6 +298,9 @@ type Compaction struct {
 // SessionPatch holds partial updates applied by UpdateSession.
 type SessionPatch struct {
 	Title         *string
+	ProjectID     *string
+	ClearProject  bool
+	PresetID      *string
 	WorkspacePath *string
 	ApprovalMode  *config.ApprovalMode
 	SystemPrompt  *string
@@ -277,6 +311,7 @@ type SessionPatch struct {
 // SessionListFilter configures paginated session listing.
 type SessionListFilter struct {
 	IncludeArchived bool
+	ProjectID       *string
 	Limit           int
 	Cursor          string
 	Query           string

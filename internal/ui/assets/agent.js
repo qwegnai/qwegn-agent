@@ -193,7 +193,11 @@ export function mountAgentApp(rootEl, bridge = {}) {
 
   async function createNewSession(initial = {}) {
     try {
-      const detail = await api.createSession(initial);
+      const payload = { ...initial };
+      if (!payload.project_id && store.getState().activeProjectId) {
+        payload.project_id = store.getState().activeProjectId;
+      }
+      const detail = await api.createSession(payload);
       if (destroyed || !detail?.session) return null;
       store.hydrateSessionDetail(detail);
       subscribeToSession(detail.session.id);
@@ -202,6 +206,24 @@ export function mountAgentApp(rootEl, bridge = {}) {
     } catch (err) {
       bridge?.showToast?.(err?.message || "Failed to create session.", true);
       return null;
+    }
+  }
+
+  async function refreshCatalog(workspace = "") {
+    try {
+      const [projRes, presetRes, skillsRes, mcpRes] = await Promise.all([
+        api.listProjects().catch(() => null),
+        api.listPresets().catch(() => null),
+        api.listSkills(workspace).catch(() => null),
+        api.listMcpServers().catch(() => null),
+      ]);
+      if (destroyed) return;
+      if (projRes?.projects) store.setProjects(projRes.projects);
+      if (presetRes?.presets) store.setPresets(presetRes.presets);
+      if (skillsRes?.skills) store.setSkills(skillsRes.skills);
+      if (mcpRes?.servers) store.setMcpServers(mcpRes.servers);
+    } catch (_) {
+      // Non-fatal catalog fetch errors leave previous state intact.
     }
   }
 
@@ -227,9 +249,13 @@ export function mountAgentApp(rootEl, bridge = {}) {
     if (healthAbort) healthAbort.abort();
     healthAbort = new AbortController();
     try {
-      const health = await api.getHealth(healthAbort.signal);
+      const [health, mcpRes] = await Promise.all([
+        api.getHealth(healthAbort.signal),
+        api.listMcpServers().catch(() => null),
+      ]);
       if (destroyed) return;
       store.setHealth(health);
+      if (mcpRes?.servers) store.setMcpServers(mcpRes.servers);
       const st = store.getState();
       const canMarkOnline =
         !terminalAuthOrRemote &&
@@ -287,7 +313,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
   const sidebar = createSidebar(sidebarSlot, store, api, bridge, {
     rootEl,
     onSelectSession: (id) => hydrateAndSubscribe(id),
-    onCreateSession: () => createNewSession({}),
+    onCreateSession: (projectId = "") => createNewSession(projectId ? { project_id: projectId } : {}),
     onDeleteSession: (id) => deleteSessionById(id),
     onRemoteFilter: (q) => refreshSessions(false, { q }),
     onLoadMore: () => {
@@ -295,6 +321,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
       if (cursor) refreshSessions(false, { cursor, append: true, q: store.getState().filterQuery.trim() });
     },
     onImported: () => refreshSessions(true),
+    onSelectMcpTool: (serverName, toolName) => transcript.attachMcpTool(serverName, toolName),
   });
 
   const workspaceBar = createWorkspaceBar(workspaceSlot, store, api, bridge, { rootEl });
@@ -302,6 +329,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
   const transcript = createTranscript(transcriptSlot, store, api, bridge, {
     rootEl,
     toolDialogs,
+    onCreateSession: (projectId = "") => createNewSession(projectId ? { project_id: projectId } : {}),
     onSyncSession: (id) => hydrateAndSubscribe(id || store.getState().activeSessionId),
   });
 
@@ -313,14 +341,18 @@ export function mountAgentApp(rootEl, bridge = {}) {
   const settingsDrawer = createSettingsDrawer(settingsSlot, store, api, bridge, { rootEl });
 
   const STATUS_REASONS = new Set(["init", "connection", "health", "settings", "sessions", "hydrate", "status", "mode", "turn", "turn-end", "approval"]);
-  const SIDEBAR_REASONS = new Set(["init", "sessions", "filter", "sidebar", "hydrate", "status", "turn", "turn-end", "approval"]);
-  const WORKSPACE_REASONS = new Set(["init", "hydrate", "session", "sessions", "settings", "sidebar", "status", "workspace", "turn", "turn-end", "approval"]);
+  const SIDEBAR_REASONS = new Set(["init", "sessions", "projects", "mcp", "filter", "sidebar", "hydrate", "status", "turn", "turn-end", "approval"]);
+  const WORKSPACE_REASONS = new Set(["init", "hydrate", "session", "sessions", "projects", "settings", "sidebar", "status", "workspace", "turn", "turn-end", "approval"]);
   const CONTEXT_REASONS = new Set(["init", "hydrate", "session", "status", "context", "turn", "turn-end", "approval"]);
-  const TRANSCRIPT_REASONS = new Set(["init", "hydrate", "session", "transcript", "tool", "tool-output", "approval", "warning", "error", "turn", "turn-end", "delta", "dashboard", "status"]);
+  const TRANSCRIPT_REASONS = new Set(["init", "hydrate", "session", "projects", "catalog", "mcp", "transcript", "tool", "tool-output", "approval", "warning", "error", "turn", "turn-end", "delta", "dashboard", "status"]);
 
   unsubStore = store.subscribe((state, reason) => {
     if (reason === "sidebar" || reason === "init") {
       bodyGrid.classList.toggle("is-sidebar-collapsed", Boolean(state.sidebarCollapsed));
+    }
+    if (reason === "hydrate" || reason === "workspace") {
+      const ws = state.activeSession?.workspace_root || "";
+      api.listSkills(ws).then((res) => { if (!destroyed && res?.skills) store.setSkills(res.skills); }).catch(() => {});
     }
     if (STATUS_REASONS.has(reason)) statusBar.update(state);
     if (SIDEBAR_REASONS.has(reason)) sidebar.update(state, reason);
@@ -355,6 +387,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
   Promise.all([
     pollHealth(),
     api.getSettings().then((s) => { if (!destroyed) store.setSettings(s); }).catch(() => {}),
+    refreshCatalog(""),
     refreshSessions(true),
   ]);
   startHealthPolling();

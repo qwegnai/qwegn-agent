@@ -29,12 +29,25 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /v1/agent/settings", s.handlePatchSettings)
 	mux.HandleFunc("POST /v1/agent/workspaces/validate", s.handleValidateWorkspace)
 
+	mux.HandleFunc("GET /v1/agent/projects", s.handleListProjects)
+	mux.HandleFunc("POST /v1/agent/projects", s.handleCreateProject)
+	mux.HandleFunc("PATCH /v1/agent/projects/{id}", s.handlePatchProject)
+	mux.HandleFunc("DELETE /v1/agent/projects/{id}", s.handleDeleteProject)
+
+	mux.HandleFunc("GET /v1/agent/presets", s.handleListPresets)
+	mux.HandleFunc("GET /v1/agent/skills", s.handleListSkills)
+	mux.HandleFunc("GET /v1/agent/skills/{name}", s.handleGetSkill)
+	mux.HandleFunc("GET /v1/agent/mcp/servers", s.handleListMCPServers)
+	mux.HandleFunc("POST /v1/agent/mcp/servers/{name}/reconnect", s.handleReconnectMCPServer)
+
 	mux.HandleFunc("GET /v1/agent/sessions", s.handleListSessions)
 	mux.HandleFunc("POST /v1/agent/sessions", s.handleCreateSession)
 	mux.HandleFunc("POST /v1/agent/sessions/import", s.handleImportSessions)
 	mux.HandleFunc("GET /v1/agent/sessions/{id}", s.handleGetSession)
 	mux.HandleFunc("PATCH /v1/agent/sessions/{id}", s.handlePatchSession)
 	mux.HandleFunc("DELETE /v1/agent/sessions/{id}", s.handleDeleteSession)
+	mux.HandleFunc("GET /v1/agent/sessions/{id}/files", s.handleSessionFiles)
+	mux.HandleFunc("GET /v1/agent/sessions/{id}/mentions/sessions", s.handleMentionSessions)
 
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/turns", s.handleStartTurn)
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/continue", s.handleContinueSession)
@@ -247,32 +260,82 @@ type sessionParamsInput struct {
 	MaxTokens       *int     `json:"max_tokens,omitempty"`
 }
 
-func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Title         string              `json:"title"`
-		WorkspaceRoot string              `json:"workspace_root"`
-		ApprovalMode  config.ApprovalMode `json:"approval_mode"`
-		SystemPrompt  string              `json:"system_prompt"`
-		ModelID       *string             `json:"model_id"`
-		Params        *sessionParamsInput `json:"params"`
+type createSessionRequest struct {
+	Title         string              `json:"title"`
+	ProjectID     *string             `json:"project_id"`
+	PresetID      string              `json:"preset_id"`
+	WorkspaceRoot string              `json:"workspace_root"`
+	ApprovalMode  config.ApprovalMode `json:"approval_mode"`
+	SystemPrompt  string              `json:"system_prompt"`
+	ModelID       *string             `json:"model_id"`
+	Params        *sessionParamsInput `json:"params"`
+}
+
+func (s *Server) resolveInheritedProject(w http.ResponseWriter, r *http.Request, projectID *string) (*store.Project, bool) {
+	if projectID == nil || strings.TrimSpace(*projectID) == "" {
+		return nil, true
 	}
+	if s.projects == nil {
+		writeAPIError(w, r, http.StatusNotFound, "not_found_error", "PROJECT_NOT_FOUND", "Projects store unavailable.", nil)
+		return nil, false
+	}
+	p, err := s.projects.GetProject(r.Context(), strings.TrimSpace(*projectID))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "PROJECT_NOT_FOUND", "Project not found.", nil)
+			return nil, false
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to load project.", nil)
+		return nil, false
+	}
+	return &p, true
+}
+
+func applyCreateSessionDefaults(req *createSessionRequest, settings config.Settings, proj *store.Project) (rawWS string, mode config.ApprovalMode, presetID, sysPrompt string) {
+	rawWS = req.WorkspaceRoot
+	mode = req.ApprovalMode
+	presetID = strings.TrimSpace(req.PresetID)
+	sysPrompt = req.SystemPrompt
+	if proj != nil {
+		if strings.TrimSpace(rawWS) == "" {
+			rawWS = proj.WorkspacePath
+		}
+		if mode == "" && proj.DefaultApprovalMode.Valid() {
+			mode = proj.DefaultApprovalMode
+		}
+		if presetID == "" {
+			presetID = proj.DefaultPresetID
+		}
+		if strings.TrimSpace(sysPrompt) == "" {
+			sysPrompt = proj.DefaultSystemPrompt
+		}
+	}
+	if mode == "" {
+		mode = settings.Ergonomic.DefaultApprovalMode
+	}
+	if presetID == "" {
+		presetID = config.DefaultPresetID
+	}
+	return rawWS, mode, presetID, sysPrompt
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req createSessionRequest
 	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
 		return
 	}
 
 	settings := s.settings.Get()
-	wsPath, ok := validateWorkspaceInput(w, r, req.WorkspaceRoot, settings.Locked.AllowedWorkspaceRoots)
+	inheritedProj, ok := s.resolveInheritedProject(w, r, req.ProjectID)
 	if !ok {
 		return
 	}
-	mode := req.ApprovalMode
-	if mode == "" {
-		mode = settings.Ergonomic.DefaultApprovalMode
-	}
-	if !validateApprovalModeInput(w, r, mode, settings.Locked.AllowAutoMode) {
+	rawWS, mode, presetID, sysPrompt := applyCreateSessionDefaults(&req, settings, inheritedProj)
+	wsPath, ok := validateWorkspaceInput(w, r, rawWS, settings.Locked.AllowedWorkspaceRoots)
+	if !ok || !validateApprovalModeInput(w, r, mode, settings.Locked.AllowAutoMode) {
 		return
 	}
-	if len(req.SystemPrompt) > config.MaxSystemPromptBytes {
+	if len(sysPrompt) > config.MaxSystemPromptBytes {
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "system_prompt exceeds 32 KiB limit.", nil)
 		return
 	}
@@ -282,12 +345,20 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var projIDPtr *string
+	if inheritedProj != nil {
+		pid := inheritedProj.ID
+		projIDPtr = &pid
+	}
+
 	created, err := s.store.CreateSession(r.Context(), store.Session{
+		ProjectID:     projIDPtr,
+		PresetID:      presetID,
 		Title:         strings.TrimSpace(req.Title),
 		WorkspacePath: wsPath,
 		ApprovalMode:  mode,
 		ModelID:       req.ModelID,
-		SystemPrompt:  req.SystemPrompt,
+		SystemPrompt:  sysPrompt,
 		ParamsJSON:    paramsJSON,
 	})
 	if err != nil {
@@ -392,6 +463,8 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
 		Title         *string              `json:"title"`
+		ProjectID     *string              `json:"project_id"`
+		PresetID      *string              `json:"preset_id"`
 		WorkspaceRoot *string              `json:"workspace_root"`
 		ApprovalMode  *config.ApprovalMode `json:"approval_mode"`
 		SystemPrompt  *string              `json:"system_prompt"`
@@ -403,7 +476,7 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	settings := s.settings.Get()
-	patch, ok := buildValidatedSessionPatch(w, r, settings, req.Title, req.WorkspaceRoot, req.ApprovalMode, req.SystemPrompt, req.Params, req.Archived)
+	patch, ok := buildValidatedSessionPatch(w, r, settings, req.Title, req.ProjectID, req.PresetID, req.WorkspaceRoot, req.ApprovalMode, req.SystemPrompt, req.Params, req.Archived)
 	if !ok {
 		return
 	}
@@ -432,7 +505,7 @@ func buildValidatedSessionPatch(
 	w http.ResponseWriter,
 	r *http.Request,
 	settings config.Settings,
-	title, workspaceRoot *string,
+	title, projectID, presetID, workspaceRoot *string,
 	approvalMode *config.ApprovalMode,
 	systemPrompt *string,
 	params *sessionParamsInput,
@@ -440,8 +513,13 @@ func buildValidatedSessionPatch(
 ) (store.SessionPatch, bool) {
 	patch := store.SessionPatch{
 		Title:        title,
+		ProjectID:    projectID,
+		PresetID:     presetID,
 		SystemPrompt: systemPrompt,
 		Archived:     archived,
+	}
+	if projectID != nil && strings.TrimSpace(*projectID) == "" {
+		patch.ClearProject = true
 	}
 	if workspaceRoot != nil {
 		canon, ok := validateWorkspaceInput(w, r, *workspaceRoot, settings.Locked.AllowedWorkspaceRoots)
@@ -527,8 +605,11 @@ func buildSessionSummaryDTO(
 	}
 	return map[string]any{
 		"id":                         sess.ID,
+		"project_id":                 sess.ProjectID,
+		"preset_id":                  sess.PresetID,
 		"title":                      sess.Title,
 		"workspace_root":             sess.WorkspacePath,
+		"git_branch":                 config.ReadGitBranch(sess.WorkspacePath),
 		"vault_authorized":           vaultAuthorized,
 		"approval_mode":              string(sess.ApprovalMode),
 		"status":                     string(sess.Status),

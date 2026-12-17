@@ -51,24 +51,44 @@ func (c *Client) CuratedDefinitions(ctx context.Context) ([]ToolSchema, error) {
 	}
 	c.mu.Unlock()
 
-	return c.fetchCuratedDefinitions(ctx)
+	curated, _, err := c.fetchDefinitions(ctx)
+	return curated, err
+}
+
+// AllDefinitions fetches all tool definitions advertised by the MCP server's tools/list.
+func (c *Client) AllDefinitions(ctx context.Context) ([]ToolSchema, error) {
+	_, all, err := c.fetchDefinitions(ctx)
+	return all, err
+}
+
+// Reset clears cached initialization state so the next call re-handshakes with the server.
+func (c *Client) Reset() {
+	c.mu.Lock()
+	c.initialized = false
+	c.cachedDefs = nil
+	c.mu.Unlock()
 }
 
 func (c *Client) fetchCuratedDefinitions(ctx context.Context) ([]ToolSchema, error) {
+	curated, _, err := c.fetchDefinitions(ctx)
+	return curated, err
+}
+
+func (c *Client) fetchDefinitions(ctx context.Context) ([]ToolSchema, []ToolSchema, error) {
 	if err := c.ensureInitialized(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	raw, err := c.transport.Call(ctx, "", "", "tools/list", map[string]any{})
 	if err != nil {
-		return nil, fmt.Errorf("mcp: tools/list: %w", err)
+		return nil, nil, fmt.Errorf("mcp: tools/list: %w", err)
 	}
 
 	var listResp struct {
 		Tools []ToolSchema `json:"tools"`
 	}
 	if err := json.Unmarshal(raw, &listResp); err != nil {
-		return nil, fmt.Errorf("mcp: decode tools/list: %w", err)
+		return nil, nil, fmt.Errorf("mcp: decode tools/list: %w", err)
 	}
 
 	byName := make(map[string]ToolSchema, len(listResp.Tools))
@@ -86,14 +106,23 @@ func (c *Client) fetchCuratedDefinitions(ctx context.Context) ([]ToolSchema, err
 	c.mu.Lock()
 	c.cachedDefs = ordered
 	c.mu.Unlock()
-	return slices.Clone(ordered), nil
+	return slices.Clone(ordered), slices.Clone(listResp.Tools), nil
 }
 
-// CallTool invokes one allowlisted MCP tool via tools/call and unwraps its text payload.
+// CallTool invokes one allowlisted (or catalog-opened) MCP tool via tools/call and unwraps its text payload.
 func (c *Client) CallTool(ctx context.Context, sessionID, requestID, name string, args json.RawMessage) (CallResult, error) {
-	if !slices.Contains(c.allowlist, name) {
+	if len(c.allowlist) > 0 && !slices.Contains(c.allowlist, name) {
 		return CallResult{}, fmt.Errorf("%w: %s", ErrToolNotAllowed, name)
 	}
+	return c.callUnfiltered(ctx, sessionID, requestID, name, args)
+}
+
+// CallAnyTool invokes a named MCP tool without checking the curated KV-prefix allowlist (used by explicit /mcp calls).
+func (c *Client) CallAnyTool(ctx context.Context, sessionID, requestID, name string, args json.RawMessage) (CallResult, error) {
+	return c.callUnfiltered(ctx, sessionID, requestID, name, args)
+}
+
+func (c *Client) callUnfiltered(ctx context.Context, sessionID, requestID, name string, args json.RawMessage) (CallResult, error) {
 	if err := c.ensureInitialized(ctx); err != nil {
 		return CallResult{}, err
 	}

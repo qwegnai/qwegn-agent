@@ -67,9 +67,24 @@ type EngineHealthClient interface {
 	EngineSettings(ctx context.Context) (engine.EngineSettingsSnapshot, error)
 }
 
+// ProjectStore exposes workspace-inherited Project grouping persistence.
+type ProjectStore interface {
+	CreateProject(ctx context.Context, p store.Project) (store.Project, error)
+	GetProject(ctx context.Context, id string) (store.Project, error)
+	ListProjects(ctx context.Context) ([]store.ProjectSummary, error)
+	UpdateProject(ctx context.Context, id string, patch store.ProjectPatch) (store.Project, error)
+	DeleteProject(ctx context.Context, id string) error
+}
+
 // MCPHealthProbe checks curated Qwegn MCP availability.
 type MCPHealthProbe interface {
 	Health(ctx context.Context) (ready bool, curatedTools []string)
+}
+
+// MCPCatalog exposes live per-server MCP status and manual reconnection.
+type MCPCatalog interface {
+	ServerStatuses(ctx context.Context) []config.MCPServerStatus
+	Reconnect(ctx context.Context, name string) (config.MCPServerStatus, error)
 }
 
 // ListenMode selects Unix domain socket (supervised) or loopback TCP (standalone) transport.
@@ -91,16 +106,19 @@ type ListenConfig struct {
 
 // Deps supplies all collaborators required to construct Server.
 type Deps struct {
-	Listen   ListenConfig
-	Loop     LoopController
-	Store    SessionStore
-	Settings SettingsController
-	Engine   EngineHealthClient
-	MCPProbe MCPHealthProbe
-	UI       http.Handler
-	DataDir  string
-	Version  string
-	Logger   *slog.Logger
+	Listen     ListenConfig
+	Loop       LoopController
+	Store      SessionStore
+	Projects   ProjectStore
+	Settings   SettingsController
+	Engine     EngineHealthClient
+	MCPProbe   MCPHealthProbe
+	MCPCatalog MCPCatalog
+	UI         http.Handler
+	DataDir    string
+	HomeDir    string
+	Version    string
+	Logger     *slog.Logger
 }
 
 // Option customizes Server construction.
@@ -119,18 +137,21 @@ func WithSSEKeepalive(d time.Duration) Option {
 
 // Server serves /v1/agent/* and /ui/agent/* over 0o600 UDS or loopback TCP.
 type Server struct {
-	listen    ListenConfig
-	loop      LoopController
-	store     SessionStore
-	settings  SettingsController
-	engine    EngineHealthClient
-	mcpProbe  MCPHealthProbe
-	uiHandler http.Handler
-	dataDir   string
-	version   string
-	logger    *slog.Logger
-	nowFn     func() time.Time
-	startedAt time.Time
+	listen     ListenConfig
+	loop       LoopController
+	store      SessionStore
+	projects   ProjectStore
+	settings   SettingsController
+	engine     EngineHealthClient
+	mcpProbe   MCPHealthProbe
+	mcpCatalog MCPCatalog
+	uiHandler  http.Handler
+	dataDir    string
+	homeDir    string
+	version    string
+	logger     *slog.Logger
+	nowFn      func() time.Time
+	startedAt  time.Time
 
 	handler      http.Handler
 	sseKeepalive time.Duration
@@ -147,20 +168,8 @@ type Server struct {
 
 // New constructs a hardened HTTP/SSE Server.
 func New(deps Deps, opts ...Option) (*Server, error) {
-	if deps.Listen.Mode != ListenUnixSocket && deps.Listen.Mode != ListenLoopbackTCP {
-		return nil, errors.New("server: listen mode must be ListenUnixSocket or ListenLoopbackTCP")
-	}
-	if deps.Listen.AuthToken == "" {
-		return nil, errors.New("server: auth token must not be empty")
-	}
-	if deps.Loop == nil {
-		return nil, errors.New("server: loop controller must not be nil")
-	}
-	if deps.Store == nil {
-		return nil, errors.New("server: session store must not be nil")
-	}
-	if deps.Settings == nil {
-		return nil, errors.New("server: settings controller must not be nil")
+	if err := validateServerDeps(deps); err != nil {
+		return nil, err
 	}
 	if deps.Listen.MaxSSEConns <= 0 {
 		deps.Listen.MaxSSEConns = defaultMaxSSEConns
@@ -179,15 +188,26 @@ func New(deps Deps, opts ...Option) (*Server, error) {
 	}
 
 	nowFn := func() time.Time { return time.Now().UTC() }
+	projStore, _ := deps.Projects, error(nil)
+	if projStore == nil {
+		projStore, _ = deps.Store.(ProjectStore)
+	}
+	mcpCat := deps.MCPCatalog
+	if mcpCat == nil {
+		mcpCat, _ = deps.MCPProbe.(MCPCatalog)
+	}
 	s := &Server{
 		listen:       deps.Listen,
 		loop:         deps.Loop,
 		store:        deps.Store,
+		projects:     projStore,
 		settings:     deps.Settings,
 		engine:       deps.Engine,
 		mcpProbe:     deps.MCPProbe,
+		mcpCatalog:   mcpCat,
 		uiHandler:    uiHandler,
 		dataDir:      deps.DataDir,
+		homeDir:      deps.HomeDir,
 		version:      version,
 		logger:       logger,
 		nowFn:        nowFn,
@@ -205,6 +225,23 @@ func New(deps Deps, opts ...Option) (*Server, error) {
 	s.registerRoutes(mux)
 	s.handler = s.wrapMiddleware(mux)
 	return s, nil
+}
+
+func validateServerDeps(deps Deps) error {
+	switch {
+	case deps.Listen.Mode != ListenUnixSocket && deps.Listen.Mode != ListenLoopbackTCP:
+		return errors.New("server: listen mode must be ListenUnixSocket or ListenLoopbackTCP")
+	case deps.Listen.AuthToken == "":
+		return errors.New("server: auth token must not be empty")
+	case deps.Loop == nil:
+		return errors.New("server: loop controller must not be nil")
+	case deps.Store == nil:
+		return errors.New("server: session store must not be nil")
+	case deps.Settings == nil:
+		return errors.New("server: settings controller must not be nil")
+	default:
+		return nil
+	}
 }
 
 // Handler returns the middleware-wrapped http.Handler (useful for httptest integration tests).

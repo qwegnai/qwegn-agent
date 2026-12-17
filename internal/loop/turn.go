@@ -13,6 +13,7 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/engine"
 	"github.com/qwegnai/qwegn-agent/internal/store"
+	"github.com/qwegnai/qwegn-agent/internal/tools"
 )
 
 const (
@@ -228,7 +229,7 @@ func (m *Manager) streamOneAssistantStep(
 	settings config.Settings,
 	budget int,
 ) (assembledAssistant, error) {
-	chatMsgs, err := m.buildChatMessages(ctx, sess, settings)
+	chatMsgs, appendMCPBridge, err := m.buildChatMessages(ctx, sess, settings)
 	if err != nil {
 		return assembledAssistant{}, err
 	}
@@ -241,11 +242,16 @@ func (m *Manager) streamOneAssistantStep(
 		effort = settings.Ergonomic.DefaultReasoningEffort
 	}
 
+	turnTools := m.tools.FrozenDefinitions()
+	if appendMCPBridge {
+		turnTools = append(turnTools, tools.CallMCPToolDef())
+	}
+
 	maxTok := resolveStepMaxTokens(sess.ParamsJSON, budget)
 	req := engine.ChatRequest{
 		Model:             stringValue(sess.ModelID),
 		Messages:          chatMsgs,
-		Tools:             m.tools.FrozenDefinitions(),
+		Tools:             turnTools,
 		Stream:            true,
 		Temperature:       temp,
 		MaxTokens:         &maxTok,
@@ -429,36 +435,48 @@ func (m *Manager) buildChatMessages(
 	ctx context.Context,
 	sess store.Session,
 	settings config.Settings,
-) ([]engine.ChatMessage, error) {
+) ([]engine.ChatMessage, bool, error) {
 	msgs, partsByMsg, err := m.store.ListMessages(ctx, sess.ID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	comp, hasComp, err := m.store.LatestCompaction(ctx, sess.ID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	sysPrompt := resolveSystemPrompt(sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, comp.SummaryText, hasComp)
+	sysPrompt := resolveSystemPrompt(sess.PresetID, sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, comp.SummaryText, hasComp)
 	out := []engine.ChatMessage{{Role: "system", Content: sysPrompt}}
+	appendMCPBridge := false
 	for _, msg := range msgs {
 		if msg.CompactionState != store.CompactionActive {
 			continue
+		}
+		if msg.Role == store.RoleUser {
+			_, usesMCP := extractInjectedContext(partsByMsg[msg.ID])
+			if usesMCP {
+				appendMCPBridge = true
+			}
 		}
 		if cm, ok := m.buildOneChatMessage(ctx, msg, partsByMsg[msg.ID]); ok {
 			out = append(out, cm)
 		}
 	}
-	return out, nil
+	return out, appendMCPBridge, nil
 }
 
-func resolveSystemPrompt(sessPrompt, defaultPrompt, compSummary string, hasComp bool) string {
-	sysPrompt := strings.TrimSpace(sessPrompt)
-	if sysPrompt == "" {
-		sysPrompt = strings.TrimSpace(defaultPrompt)
-	}
-	if sysPrompt == "" {
-		sysPrompt = defaultAgentSystemPrompt
+func resolveSystemPrompt(presetID, sessPrompt, defaultPrompt, compSummary string, hasComp bool) string {
+	var sysPrompt string
+	if strings.TrimSpace(presetID) != "" {
+		sysPrompt = config.ResolveSystemPrompt(presetID, sessPrompt)
+	} else {
+		sysPrompt = strings.TrimSpace(sessPrompt)
+		if sysPrompt == "" {
+			sysPrompt = strings.TrimSpace(defaultPrompt)
+		}
+		if sysPrompt == "" {
+			sysPrompt = defaultAgentSystemPrompt
+		}
 	}
 	if hasComp && strings.TrimSpace(compSummary) != "" {
 		sysPrompt += "\n\n[Compacted session context]\n" + strings.TrimSpace(compSummary)
@@ -483,42 +501,56 @@ func (m *Manager) buildOneChatMessage(ctx context.Context, msg store.Message, pa
 }
 
 func (m *Manager) buildUserChatMessage(ctx context.Context, parts []store.MessagePart) engine.ChatMessage {
-	hasBlob := false
-	for _, p := range parts {
-		if p.Kind == store.PartBlob && p.BlobID != nil {
-			hasBlob = true
-			break
+	injected, _ := extractInjectedContext(parts)
+	if !partsContainBlob(parts) {
+		body := joinTextParts(parts)
+		if injected != "" {
+			if body != "" {
+				body = injected + "\n\n" + body
+			} else {
+				body = injected
+			}
 		}
+		return engine.ChatMessage{Role: "user", Content: body}
 	}
-	if !hasBlob {
-		return engine.ChatMessage{Role: "user", Content: joinTextParts(parts)}
+	content := make([]map[string]any, 0, len(parts)+1)
+	if injected != "" {
+		content = append(content, map[string]any{"type": "text", "text": injected})
 	}
-	content := make([]map[string]any, 0, len(parts))
 	for _, p := range parts {
 		if p.Kind == store.PartText && p.TextBody != nil && *p.TextBody != "" {
 			content = append(content, map[string]any{"type": "text", "text": *p.TextBody})
 			continue
 		}
-		if p.Kind == store.PartBlob && p.BlobID != nil {
-			blob, raw, err := m.store.GetBlob(ctx, *p.BlobID)
-			if err != nil {
-				continue
-			}
-			dataURL := fmt.Sprintf("data:%s;base64,%s", blob.MIME, base64.StdEncoding.EncodeToString(raw))
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(blob.MIME)), "video/") {
-				content = append(content, map[string]any{
-					"type":      "video_url",
-					"video_url": map[string]string{"url": dataURL},
-				})
-			} else {
-				content = append(content, map[string]any{
-					"type":      "image_url",
-					"image_url": map[string]string{"url": dataURL},
-				})
-			}
+		if item, ok := m.buildBlobContentItem(ctx, p); ok {
+			content = append(content, item)
 		}
 	}
 	return engine.ChatMessage{Role: "user", Content: content}
+}
+
+func partsContainBlob(parts []store.MessagePart) bool {
+	for _, p := range parts {
+		if p.Kind == store.PartBlob && p.BlobID != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) buildBlobContentItem(ctx context.Context, p store.MessagePart) (map[string]any, bool) {
+	if p.Kind != store.PartBlob || p.BlobID == nil {
+		return nil, false
+	}
+	blob, raw, err := m.store.GetBlob(ctx, *p.BlobID)
+	if err != nil {
+		return nil, false
+	}
+	dataURL := fmt.Sprintf("data:%s;base64,%s", blob.MIME, base64.StdEncoding.EncodeToString(raw))
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(blob.MIME)), "video/") {
+		return map[string]any{"type": "video_url", "video_url": map[string]string{"url": dataURL}}, true
+	}
+	return map[string]any{"type": "image_url", "image_url": map[string]string{"url": dataURL}}, true
 }
 
 func buildAssistantChatMessage(parts []store.MessagePart) engine.ChatMessage {

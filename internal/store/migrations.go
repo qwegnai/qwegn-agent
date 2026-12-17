@@ -147,6 +147,27 @@ CREATE INDEX idx_approvals_pending       ON approvals(session_id, decision) WHER
 CREATE INDEX idx_compactions_session_seq ON compactions(session_id, covers_through_seq DESC);
 `
 
+const schemaV2DDL = `
+CREATE TABLE projects (
+  id                    TEXT PRIMARY KEY,
+  name                  TEXT NOT NULL,
+  workspace_path        TEXT NOT NULL DEFAULT '',
+  default_preset_id     TEXT NOT NULL DEFAULT 'coding-agent',
+  default_system_prompt TEXT NOT NULL DEFAULT '',
+  default_approval_mode TEXT NOT NULL DEFAULT 'ask' CHECK (default_approval_mode IN ('read-only','ask','sandbox-auto','auto')),
+  collapsed             INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
+  created_at            INTEGER NOT NULL,
+  updated_at            INTEGER NOT NULL
+);
+
+CREATE INDEX idx_projects_updated ON projects(updated_at DESC, id DESC);
+
+ALTER TABLE sessions ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL;
+ALTER TABLE sessions ADD COLUMN preset_id TEXT NOT NULL DEFAULT 'coding-agent';
+
+CREATE INDEX idx_sessions_project ON sessions(project_id, updated_at DESC);
+`
+
 func (s *Store) migrate(ctx context.Context) error {
 	var version int
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
@@ -170,12 +191,84 @@ func (s *Store) migrate(ctx context.Context) error {
 			if _, err := tx.ExecContext(ctx, schemaV1DDL); err != nil {
 				return fmt.Errorf("store: apply v1 schema: %w", err)
 			}
-			if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 1"); err != nil {
+			version = 1
+		}
+		if version == 1 {
+			if _, err := tx.ExecContext(ctx, schemaV2DDL); err != nil {
+				return fmt.Errorf("store: apply v2 schema: %w", err)
+			}
+			if err := s.migrateSessionsToProjectsTx(ctx, tx); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
 				return fmt.Errorf("store: set user_version: %w", err)
 			}
 		}
 		return nil
 	})
+}
+
+type workspaceGroup struct {
+	path      string
+	createdMS int64
+	updatedMS int64
+}
+
+func scanWorkspaceGroupsTx(ctx context.Context, tx *sql.Tx) ([]workspaceGroup, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT DISTINCT workspace_path, MIN(created_at), MAX(updated_at)
+FROM sessions
+WHERE workspace_path != ''
+GROUP BY workspace_path
+ORDER BY MAX(updated_at) DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("store: scan existing workspaces for v2 migration: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var groups []workspaceGroup
+	for rows.Next() {
+		var g workspaceGroup
+		if err := rows.Scan(&g.path, &g.createdMS, &g.updatedMS); err != nil {
+			return nil, fmt.Errorf("store: scan workspace group: %w", err)
+		}
+		groups = append(groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate workspace groups: %w", err)
+	}
+	return groups, nil
+}
+
+func (s *Store) migrateSessionsToProjectsTx(ctx context.Context, tx *sql.Tx) error {
+	groups, err := scanWorkspaceGroupsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	for _, g := range groups {
+		projID := NewID()
+		name := filepath.Base(filepath.Clean(g.path))
+		if name == "" || name == "." || name == "/" {
+			name = g.path
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO projects (
+  id, name, workspace_path, default_preset_id, default_system_prompt,
+  default_approval_mode, collapsed, created_at, updated_at
+) VALUES (?, ?, ?, 'coding-agent', '', 'ask', 0, ?, ?)`,
+			projID, name, g.path, g.createdMS, g.updatedMS,
+		); err != nil {
+			return fmt.Errorf("store: insert migrated project for %s: %w", g.path, err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE sessions SET project_id = ? WHERE workspace_path = ? AND project_id IS NULL`,
+			projID, g.path,
+		); err != nil {
+			return fmt.Errorf("store: link sessions to migrated project %s: %w", projID, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) backupBeforeUpgrade(ctx context.Context, fromVersion int) error {

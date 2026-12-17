@@ -4,15 +4,21 @@
  * sticky approval jump pill, attachments (<= 8, <= 16 MiB), Effort PATCH, and Decisions handoff.
  */
 
-import { formatBytes, h, isValidSha256, makeClientId, replaceContent } from "../dom.js";
-import { announce, safeSetRenderedHtml } from "../platform.js";
+import { formatBytes, h, makeClientId, replaceContent } from "../dom.js";
+import { announce } from "../platform.js";
 import { renderApprovalCard } from "./approval-card.js";
+import { createComposerPalettes } from "./composer-palette.js";
 import { renderToolCard } from "./tool-card.js";
+import {
+  collectMediaAttachments,
+  handleSlashCommand,
+  patchLiveToolOutputs,
+  patchUndoBusyGuardsDOM,
+  renderEmptyConversationStage,
+  renderMarkdownInto,
+  renderMessagePartsGrouped,
+} from "./transcript-render.js";
 
-const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "video/mp4", "video/webm"]);
-const DATA_MEDIA_RE = /^data:(image\/(?:png|jpeg|webp|gif)|video\/(?:mp4|webm));base64,/i;
-const MAX_ATTACHMENTS = 8;
-const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
 const SCROLL_LATCH_PX = 48;
 
 const EFFORT_CHOICES = [
@@ -24,45 +30,10 @@ const HISTORY_REASONS = new Set([
   "init", "hydrate", "session", "transcript", "tool", "approval", "warning", "error", "turn-end",
 ]);
 
-function fileToBase64Attachment(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result || "");
-      const comma = dataUrl.indexOf(",");
-      if (comma < 0) return reject(new Error(`Failed to encode ${file.name}`));
-      resolve({ mime: file.type, name: file.name || "attachment", size: file.size, dataUrl, data_base64: dataUrl.slice(comma + 1) });
-    };
-    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-}
-
-function renderMarkdownInto(el, text, bridge, streaming) {
-  if (typeof bridge?.renderMarkdown === "function") {
-    safeSetRenderedHtml(el, bridge.renderMarkdown(text || "", { streaming: Boolean(streaming) }));
-    return;
-  }
-  el.textContent = text || "";
-}
-
-function findToolRunForPart(msg, part, toolRunsById) {
-  const runId = part.payload?.tool_run_id;
-  if (runId && toolRunsById.has(runId)) return toolRunsById.get(runId);
-  const callId = part.payload?.tool_call_id || part.payload?.call_id || part.payload?.id;
-  if (!callId) return null;
-  for (const run of toolRunsById.values()) {
-    if (run.message_id === msg.id && run.tool_call_id === callId) return run;
-  }
-  for (const run of toolRunsById.values()) {
-    if (run.tool_call_id === callId) return run;
-  }
-  return null;
-}
-
 export function createTranscript(container, store, api, bridge, callbacks) {
   let autoFollowScroll = true;
   let pendingAttachments = [];
+  let pendingContextRefs = [];
   let sending = false;
   let stopping = false;
   let rafId = 0;
@@ -72,20 +43,26 @@ export function createTranscript(container, store, api, bridge, callbacks) {
 
   const reasoningOpenById = new Set();
   const toolDetailsOpenById = new Set();
+  const burstOpenKeys = new Set();
 
+  const emptyStageEl = h("div", { id: "agent-empty-stage", className: "agent-empty-stage", hidden: true });
   const historyHostEl = h("div", { className: "agent-history-host" });
   const liveHostEl = h("div", { className: "agent-live-host" });
-  const transcriptEl = h("div", { id: "agent-transcript", className: "agent-transcript", "aria-live": "off" }, historyHostEl, liveHostEl);
+  const transcriptEl = h("div", { id: "agent-transcript", className: "agent-transcript", "aria-live": "off" }, emptyStageEl, historyHostEl, liveHostEl);
 
   const jumpApprovalBtn = h("button", { id: "agent-jump-approval-btn", type: "button", className: "btn btn-primary btn-sm agent-jump-approval-btn", hidden: true }, h("span", { "aria-hidden": "true", text: "⚠" }), " Jump to Pending Approval");
   const scrollBottomBtn = h("button", { id: "agent-scroll-bottom-btn", type: "button", className: "btn btn-sm chat-scroll-bottom-btn", "aria-label": "Jump to latest messages", hidden: true, text: "↓ Latest" });
   const transcriptWrapEl = h("div", { className: "agent-transcript-wrap" }, transcriptEl, jumpApprovalBtn, scrollBottomBtn);
 
   const attachmentsStripEl = h("div", { id: "agent-attachments-strip", className: "chat-attachments-strip", hidden: true });
+  const contextChipsEl = h("div", { id: "agent-context-chips", className: "chat-attachments-strip", hidden: true });
   const visionWarnEl = h("p", { id: "agent-vision-warn", className: "agent-vision-warn", role: "status", hidden: true, text: "Loaded model does not report vision support; image/video attachments may be ignored." });
-  const composerInput = h("textarea", { id: "agent-composer-input", name: "content", rows: "3", className: "input chat-composer-input", placeholder: "Ask the agent to inspect, edit, or run tests… (Enter to send, Shift+Enter for newline)" });
+  const composerInput = h("textarea", { id: "agent-composer-input", name: "content", rows: "3", className: "input chat-composer-input", placeholder: "Ask anything… type / for skills & MCP tools, @ for files & chats" });
   const fileInput = h("input", { id: "agent-file-input", type: "file", accept: "image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm", multiple: true, hidden: true });
-  const attachBtn = h("button", { id: "agent-attach-btn", type: "button", className: "btn btn-sm", text: "Attach Media", on: { click: () => fileInput.click() } });
+  const attachBtn = h("button", { id: "agent-attach-btn", type: "button", className: "btn btn-sm", text: "Attach", on: { click: () => fileInput.click() } });
+  const slashBtn = h("button", { id: "agent-slash-btn", type: "button", className: "btn btn-sm", text: "/ Skills & MCP" });
+  const mentionBtn = h("button", { id: "agent-mention-btn", type: "button", className: "btn btn-sm", text: "@ Files & Chats" });
+  const presetBtn = h("button", { id: "agent-preset-btn", type: "button", className: "btn btn-sm", text: "Preset: Coding Agent ▾" });
   const composerStatusEl = h("span", { id: "agent-composer-status", className: "panel-sub mono", text: "Ready" });
   const effortSelect = h("select", { id: "agent-effort-select", name: "reasoning_effort", className: "select select-sm" }, EFFORT_CHOICES.map(([v, t]) => h("option", { value: v, text: t })));
   const stopBtn = h("button", { id: "agent-stop-btn", type: "button", className: "btn btn-danger btn-sm", hidden: true, text: "Stop" });
@@ -94,6 +71,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   const composerForm = h(
     "form",
     { id: "agent-composer-form", className: "agent-composer", "aria-label": "Agent message composer" },
+    contextChipsEl,
     attachmentsStripEl,
     visionWarnEl,
     h("label", { for: "agent-composer-input", className: "sr-only", text: "Message Agent" }),
@@ -101,12 +79,13 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     h(
       "div",
       { className: "chat-composer-bar" },
-      h("div", { className: "chat-composer-left" }, fileInput, attachBtn, composerStatusEl),
+      h("div", { className: "chat-composer-left" }, slashBtn, mentionBtn, presetBtn, fileInput, attachBtn, composerStatusEl),
       h("div", { className: "chat-composer-right" }, h("label", { for: "agent-effort-select", className: "chat-effort-label", text: "Effort" }), effortSelect, stopBtn, sendBtn)
     )
   );
+  const composerWrap = h("div", { className: "agent-composer-wrap" }, composerForm);
 
-  container.replaceChildren(transcriptWrapEl, composerForm);
+  container.replaceChildren(transcriptWrapEl, composerWrap);
 
   let liveArticleEl = null;
   let liveReasoningDetails = null;
@@ -142,6 +121,66 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     updateStickyIndicators();
   });
 
+  function renderContextChips() {
+    contextChipsEl.hidden = pendingContextRefs.length === 0;
+    if (pendingContextRefs.length === 0) { contextChipsEl.replaceChildren(); return; }
+    replaceContent(
+      contextChipsEl,
+      pendingContextRefs.map((ref, idx) =>
+        h(
+          "span",
+          { className: `agent-inline-chip is-${ref.kind}` },
+          ref.label,
+          h("button", {
+            type: "button",
+            className: "agent-context-chip-x",
+            "aria-label": `Remove ${ref.label}`,
+            text: "×",
+            on: {
+              click: () => {
+                pendingContextRefs = pendingContextRefs.filter((_, i) => i !== idx);
+                renderContextChips();
+                updateComposerState(store.getState());
+              },
+            },
+          })
+        )
+      )
+    );
+  }
+
+  function attachContextRef(ref) {
+    if (!ref?.label) return;
+    if (!pendingContextRefs.some((r) => r.kind === ref.kind && r.label === ref.label)) {
+      pendingContextRefs.push(ref);
+      renderContextChips();
+      updateComposerState(store.getState());
+    }
+  }
+
+  const palettes = createComposerPalettes(composerWrap, composerInput, store, api, {
+    onAttachRef: attachContextRef,
+    onSelectPreset: async (preset) => {
+      const sess = store.getState().activeSession;
+      if (!sess) return;
+      try {
+        const resp = await api.patchSession(sess.id, { preset_id: preset.id });
+        if (resp?.session) store.upsertSessionSummary(resp.session);
+      } catch (err) {
+        bridge?.showToast?.(err?.message || "Failed to update preset.", true);
+      }
+    },
+    onCommand: (cmd) => {
+      composerInput.value = "";
+      handleSlashCommand(cmd, { store, api, bridge, callbacks, palettes, clearRefs: () => { pendingContextRefs = []; renderContextChips(); updateComposerState(store.getState()); } });
+    },
+  });
+
+  slashBtn.addEventListener("click", () => palettes.openSlash());
+  mentionBtn.addEventListener("click", () => palettes.openMention());
+  presetBtn.addEventListener("click", () => palettes.openPresets());
+  composerInput.addEventListener("input", () => palettes.handleInput());
+
   function updateVisionWarning(state) {
     const caps = state.dashboard?.model?.capabilities;
     visionWarnEl.hidden = pendingAttachments.length === 0 || !Array.isArray(caps) || caps.includes("vision");
@@ -151,24 +190,11 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     updateVisionWarning(store.getState());
     attachmentsStripEl.hidden = pendingAttachments.length === 0;
     if (pendingAttachments.length === 0) { attachmentsStripEl.replaceChildren(); return; }
-    replaceContent(
-      attachmentsStripEl,
-      pendingAttachments.map((att, idx) =>
-        h("span", { className: "agent-attachment-chip mono" }, `${att.name} (${formatBytes(att.size)})`,
-          h("button", { type: "button", className: "agent-attachment-remove", "aria-label": `Remove attachment ${att.name}`, text: "×", on: { click: () => { pendingAttachments = pendingAttachments.filter((_, i) => i !== idx); renderAttachmentsStrip(); } } })
-        )
-      )
-    );
+    replaceContent(attachmentsStripEl, pendingAttachments.map((att, idx) => h("span", { className: "agent-attachment-chip mono" }, `${att.name} (${formatBytes(att.size)})`, h("button", { type: "button", className: "agent-attachment-remove", "aria-label": `Remove attachment ${att.name}`, text: "×", on: { click: () => { pendingAttachments = pendingAttachments.filter((_, i) => i !== idx); renderAttachmentsStrip(); } } }))));
   }
 
   async function addFiles(fileList) {
-    for (const file of Array.from(fileList || [])) {
-      if (pendingAttachments.length >= MAX_ATTACHMENTS) { bridge?.showToast?.(`Maximum ${MAX_ATTACHMENTS} attachments per turn.`, true); break; }
-      if (!ALLOWED_MIMES.has(file.type)) { bridge?.showToast?.(`Unsupported attachment type: ${file.type || file.name}`, true); continue; }
-      if (file.size > MAX_ATTACHMENT_BYTES) { bridge?.showToast?.(`Attachment "${file.name}" exceeds 16 MiB limit.`, true); continue; }
-      try { pendingAttachments.push(await fileToBase64Attachment(file)); }
-      catch (err) { bridge?.showToast?.(err?.message || "Could not read attachment.", true); }
-    }
+    pendingAttachments = await collectMediaAttachments(fileList, pendingAttachments, bridge);
     renderAttachmentsStrip();
   }
 
@@ -218,21 +244,25 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     const session = store.getState().activeSession;
     if (sending || !session || session.status === "running" || session.status === "awaiting_approval") return;
     const text = composerInput.value.trim();
-    if (!text && pendingAttachments.length === 0) return;
+    if (!text && pendingAttachments.length === 0 && pendingContextRefs.length === 0) return;
 
     const attachmentsToSend = pendingAttachments.slice();
+    const refsToSend = pendingContextRefs.slice();
     const tempId = makeClientId("opt");
     sending = true;
     composerInput.value = "";
     pendingAttachments = [];
+    pendingContextRefs = [];
     renderAttachmentsStrip();
-    store.addOptimisticUserMessage(tempId, text, attachmentsToSend);
+    renderContextChips();
+    store.addOptimisticUserMessage(tempId, text, attachmentsToSend, refsToSend);
     autoFollowScroll = true;
 
     try {
       const resp = await api.submitTurn(session.id, {
         content: text,
         attachments: attachmentsToSend.map((a) => ({ mime: a.mime, name: a.name, data_base64: a.data_base64 })),
+        context_refs: refsToSend,
         idempotency_key: makeClientId("turn"),
       });
       store.reconcileOptimisticMessage(tempId, resp?.user_message || null);
@@ -240,7 +270,9 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       store.rollbackOptimisticMessage(tempId);
       composerInput.value = text;
       pendingAttachments = attachmentsToSend;
+      pendingContextRefs = refsToSend;
       renderAttachmentsStrip();
+      renderContextChips();
       const msg = err?.message || "Failed to send message.";
       bridge?.showToast?.(msg, true);
       announce(callbacks.rootEl, msg, "assertive");
@@ -252,6 +284,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
 
   const onFormSubmit = (ev) => { ev.preventDefault(); submitComposer(); };
   const onComposerKeydown = (ev) => {
+    if (palettes.handleKeydown(ev)) return;
     if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229 && !ev.shiftKey) {
       ev.preventDefault();
       submitComposer();
@@ -260,79 +293,24 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   composerForm.addEventListener("submit", onFormSubmit);
   composerInput.addEventListener("keydown", onComposerKeydown);
 
-  function buildToolCardNode(run, state) {
-    return renderToolCard(run, {
+  function buildToolCardOpts(state) {
+    return {
       sessionStatus: state.activeSession?.status || "idle",
-      liveOutput: state.liveToolOutputs.get(run.id) || null,
-      isOpen: toolDetailsOpenById.has(run.id),
+      liveOutput: null,
+      isOpen: false,
+      isOpenKey: burstOpenKeys,
+      onToggleGroup: (key, open) => (open ? burstOpenKeys.add(key) : burstOpenKeys.delete(key)),
       onToggleOpen: (id, open) => (open ? toolDetailsOpenById.add(id) : toolDetailsOpenById.delete(id)),
       onViewBlob: (r) => callbacks.toolDialogs.openBlobViewer(r),
       onUndo: (r) => callbacks.toolDialogs.executeUndo(r, false),
-    });
+    };
   }
 
-  function renderPart(msg, part, state, mountedRunIds, mountedApprovalIds) {
-    const kind = part.kind || "text";
-    if (kind === "text") {
-      if (msg.role === "user") return h("div", { className: "agent-msg-text is-user-text", text: part.text_body || "" });
-      const mdEl = h("div", { className: "agent-msg-text probe-markdown" });
-      renderMarkdownInto(mdEl, part.text_body || "", bridge, false);
-      return mdEl;
-    }
-    if (kind === "reasoning") {
-      const partKey = part.id || `${msg.id}-r-${part.seq}`;
-      return h(
-        "details",
-        {
-          className: "md-thinking agent-reasoning-details",
-          open: reasoningOpenById.has(partKey) ? true : null,
-          on: { toggle: (ev) => (ev.currentTarget?.open ? reasoningOpenById.add(partKey) : reasoningOpenById.delete(partKey)) },
-        },
-        h("summary", { text: "Reasoning trace" }),
-        h("pre", { className: "agent-reasoning-body mono", text: part.text_body || "" })
-      );
-    }
-    if (kind === "tool_call") {
-      const run = findToolRunForPart(msg, part, state.toolRunsById);
-      const tcName = part.payload?.function?.name || part.payload?.tool_name || part.payload?.name || "pending";
-      if (!run) return h("div", { className: "agent-tool-placeholder mono", text: `Tool call: ${tcName}` });
-      mountedRunIds.add(run.id);
-      const slot = h("div", { className: "agent-tool-slot" }, buildToolCardNode(run, state));
-      for (const appr of state.approvalsById.values()) {
-        if (appr.tool_run_id === run.id && !mountedApprovalIds.has(appr.id)) {
-          mountedApprovalIds.add(appr.id);
-          slot.appendChild(mountApprovalNode(appr));
-        }
-      }
-      return slot;
-    }
-    if (kind === "tool_result") {
-      const ok = !part.payload?.is_error && part.payload?.ok !== false && !part.payload?.error_code;
-      const toolLabel = part.payload?.tool_name || part.payload?.name || "tool";
-      const linkedRunId = part.payload?.tool_run_id;
-      const badge = h("div", { className: "agent-tool-result-badge mono" }, h("span", { "aria-hidden": "true", text: ok ? "✓" : "✕" }), ` Result: ${toolLabel}`);
-      if (linkedRunId && mountedRunIds.has(linkedRunId)) return badge;
-      if (part.text_body) {
-        return h("div", { className: "agent-tool-slot" }, badge, h("pre", { className: "agent-tool-output mono", role: "region", tabindex: "0", "aria-label": `Result for ${toolLabel}` }, h("code", { text: part.text_body.slice(0, 8192) })));
-      }
-      return badge;
-    }
-    if (kind === "blob") {
-      const mime = String(part.payload?.mime || "");
-      const name = String(part.payload?.name || "Attachment");
-      const src = part.blob_id && isValidSha256(part.blob_id)
-        ? api.blobInlineUrl(part.blob_id)
-        : typeof part.payload?.preview_url === "string" && DATA_MEDIA_RE.test(part.payload.preview_url)
-          ? part.payload.preview_url : "";
-      if (!src) return null;
-      return mime.startsWith("video/")
-        ? h("video", { className: "agent-media-preview", src, controls: true, muted: true, playsinline: true, preload: "metadata", "aria-label": name })
-        : h("img", { className: "agent-media-preview", src, alt: name, loading: "lazy" });
-    }
-    if (kind === "error") {
-      return h("div", { className: "agent-inline-error", role: "alert" }, h("span", { "aria-hidden": "true", text: "✕" }), ` ${part.text_body || part.payload?.message || "Tool or model error."}`);
-    }
-    return null;
+  function buildToolCardNode(run, state) {
+    const opts = buildToolCardOpts(state);
+    opts.liveOutput = state.liveToolOutputs.get(run.id) || null;
+    opts.isOpen = toolDetailsOpenById.has(run.id);
+    return renderToolCard(run, opts);
   }
 
   function mountApprovalNode(appr) {
@@ -341,11 +319,14 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     return built.el;
   }
 
+  const renderDeps = { api, bridge, reasoningOpenById, buildToolCardOpts, buildToolCardNode, mountApprovalNode };
+
   function renderHistory(state) {
     for (const fn of approvalCardCleanups) fn();
     approvalCardCleanups = [];
-    if (!state.activeSession) {
-      replaceContent(historyHostEl, h("div", { className: "agent-empty-transcript", text: "Select a session or click + New to start working with Qwegn Agent." }));
+    renderEmptyConversationStage(callbacks.rootEl, emptyStageEl, composerInput, state);
+    if (!state.activeSession || state.messages.length === 0) {
+      historyHostEl.replaceChildren();
       return;
     }
 
@@ -372,7 +353,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
         head.push(h("button", { type: "button", className: "btn btn-sm agent-decisions-btn", text: "Decisions →", on: { click: () => bridge.openDecisionsWithPrefill(assistantText, []) } }));
       }
 
-      const parts = (msg.parts || []).map((p) => renderPart(msg, p, state, mountedRunIds, mountedApprovalIds)).filter(Boolean);
+      const parts = renderMessagePartsGrouped(msg, state, renderDeps, mountedRunIds, mountedApprovalIds);
       nodes.push(h("article", { className: isUser ? "agent-msg is-user" : "agent-msg is-assistant", dataset: { messageId: msg.id, compaction: msg.compaction_state || "active" } }, h("div", { className: "agent-msg-head" }, head), h("div", { className: "agent-msg-body" }, parts)));
     }
 
@@ -398,7 +379,26 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     }
     if (!liveArticleEl) {
       liveReasoningBody = h("pre", { className: "agent-reasoning-body mono" });
-      liveReasoningDetails = h("details", { className: "md-thinking agent-reasoning-details", open: reasoningOpenById.has("live-turn") ? true : null, on: { toggle: (ev) => (ev.currentTarget?.open ? reasoningOpenById.add("live-turn") : reasoningOpenById.delete("live-turn")) } }, h("summary", { text: "Reasoning (live)" }), liveReasoningBody);
+      liveReasoningDetails = h(
+        "details",
+        {
+          className: "agent-compact-pill md-thinking agent-reasoning-details",
+          open: reasoningOpenById.has("live-turn") ? true : null,
+          on: { toggle: (ev) => (ev.currentTarget?.open ? reasoningOpenById.add("live-turn") : reasoningOpenById.delete("live-turn")) },
+        },
+        h(
+          "summary",
+          { className: "agent-compact-pill-summary" },
+          h(
+            "span",
+            { className: "agent-compact-pill-left" },
+            h("span", { className: "agent-pill-glyph is-reasoning", "aria-hidden": "true", text: "✦" }),
+            h("span", { className: "agent-pill-name", text: "Thinking…" })
+          ),
+          h("span", { className: "agent-compact-pill-right" }, h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: "▸" }))
+        ),
+        liveReasoningBody
+      );
       liveContentEl = h("div", { className: "agent-msg-text probe-markdown" });
       liveArticleEl = h("article", { className: "agent-msg is-assistant is-streaming" }, h("div", { className: "agent-msg-head" }, h("span", { className: "agent-msg-role", text: "Agent" }), h("span", { className: "agent-streaming-pill", text: "Streaming…" })), h("div", { className: "agent-msg-body" }, liveReasoningDetails, liveContentEl));
       liveHostEl.replaceChildren(liveArticleEl);
@@ -412,27 +412,12 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   }
 
   function patchLiveToolOutputsInPlace(state) {
-    for (const [runId, entry] of state.liveToolOutputs.entries()) {
-      const card = historyHostEl.querySelector(`[data-tool-run-id="${CSS.escape(runId)}"]`);
-      if (!card) continue;
-      let codeEl = card.querySelector(".agent-tool-output code");
-      if (!codeEl) {
-        const body = card.querySelector(".agent-tool-body");
-        if (!body) continue;
-        codeEl = h("code");
-        body.appendChild(h("pre", { className: "agent-tool-output mono", role: "region", tabindex: "0", "aria-label": "Tool output preview" }, codeEl));
-      }
-      codeEl.textContent = entry.text || "";
-    }
+    patchLiveToolOutputs(historyHostEl, state);
     if (autoFollowScroll) scrollToBottom();
   }
 
   function patchUndoBusyGuards(state) {
-    const busy = state.activeSession?.status === "running" || state.activeSession?.status === "awaiting_approval";
-    for (const btn of historyHostEl.querySelectorAll('[data-tool-action="undo-edit"]')) {
-      if (busy) { btn.setAttribute("aria-disabled", "true"); btn.setAttribute("aria-describedby", "agent-undo-busy-hint"); }
-      else { btn.removeAttribute("aria-disabled"); btn.removeAttribute("aria-describedby"); }
-    }
+    patchUndoBusyGuardsDOM(historyHostEl, state);
   }
 
   function updateComposerState(state) {
@@ -443,6 +428,9 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     sendBtn.disabled = !session || sending;
     effortSelect.disabled = !session;
     effortSelect.value = session?.params?.reasoning_effort || "inherit";
+    const activePreset = (state.presets || []).find((p) => p.id === (session?.preset_id || "coding-agent"));
+    presetBtn.textContent = `Preset: ${activePreset?.name || "Coding Agent"} ▾`;
+    presetBtn.disabled = !session;
     composerStatusEl.textContent = !session ? "No session" : isActiveTurn ? (session.status === "awaiting_approval" ? "Awaiting approval…" : `Running (step ${session.step_count || 1}/${session.max_steps || 25})…`) : "Ready";
   }
 
@@ -452,8 +440,19 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       if (reason === "delta") { if (!rafId) rafId = window.requestAnimationFrame(() => { rafId = 0; patchLiveTurnInPlace(store.getState()); }); return; }
       if (reason === "tool-output") { if (!toolOutputRafId) toolOutputRafId = window.requestAnimationFrame(() => { toolOutputRafId = 0; patchLiveToolOutputsInPlace(store.getState()); }); return; }
       updateComposerState(state);
-      if (HISTORY_REASONS.has(reason)) { renderHistory(state); patchLiveTurnInPlace(state); if (autoFollowScroll) scrollToBottom(); updateStickyIndicators(); }
-      else { patchUndoBusyGuards(state); patchLiveTurnInPlace(state); }
+      if (HISTORY_REASONS.has(reason) || reason === "projects" || reason === "catalog") {
+        renderHistory(state);
+        patchLiveTurnInPlace(state);
+        if (autoFollowScroll) scrollToBottom();
+        updateStickyIndicators();
+      } else {
+        patchUndoBusyGuards(state);
+        patchLiveTurnInPlace(state);
+      }
+    },
+    attachMcpTool(serverName, toolName) {
+      attachContextRef({ kind: "mcp", label: `/mcp: ${serverName}/${toolName}`, server_name: serverName, tool_name: toolName });
+      composerInput.focus();
     },
     prefillFromSmokeProbe(promptText, probeRaw) {
       const summary = probeRaw ? `\n\n---\nSmoke Probe Output:\n${String(probeRaw).slice(0, 1200)}` : "";
@@ -466,6 +465,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       window.cancelAnimationFrame(toolOutputRafId);
       for (const fn of approvalCardCleanups) fn();
       approvalCardCleanups = [];
+      palettes.destroy();
       transcriptEl.removeEventListener("wheel", onWheel);
       transcriptEl.removeEventListener("scroll", onScroll);
       fileInput.removeEventListener("change", onFileChange);

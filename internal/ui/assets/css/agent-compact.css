@@ -1,0 +1,409 @@
+/* Compact Agent UI — Single-Line Pills, Projects Tree, Pinned MCP Panel,
+ * Minimal New-Chat Empty State, Slash (/) & Mention (@) Palettes. */
+
+/* Borderless assistant messages */
+.agent-msg.is-assistant {
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  box-shadow: none;
+}
+
+.agent-msg.is-user {
+  align-self: flex-end;
+  max-width: 82%;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  padding: 9px 13px;
+}
+
+.agent-turn-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.agent-inline-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cdd4e0;
+
+  &.is-file { border-color: rgba(96, 165, 250, 0.35); color: #bfdbfe; background: rgba(96, 165, 250, 0.1); }
+  &.is-skill { border-color: rgba(167, 139, 250, 0.35); color: #ddd6fe; background: rgba(167, 139, 250, 0.1); }
+  &.is-mcp { border-color: rgba(52, 211, 153, 0.35); color: #a7f3d0; background: rgba(52, 211, 153, 0.1); }
+  &.is-chat { border-color: rgba(251, 191, 36, 0.35); color: #fde68a; background: rgba(251, 191, 36, 0.1); }
+}
+
+/* Compact Expandable Pills (Tool Calls + Reasoning + Bursts) */
+details.agent-compact-pill {
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  margin: 4px 0;
+  transition: border-color 0.14s, background 0.14s;
+
+  &:hover {
+    border-color: rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  &[open] {
+    background: var(--bg-card, #14171d);
+    border-color: rgba(255, 255, 255, 0.18);
+  }
+}
+
+summary.agent-compact-pill-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 29px;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: var(--agent-ink-muted, #8b94a5);
+  cursor: pointer;
+  user-select: none;
+
+  &::-webkit-details-marker { display: none; }
+}
+
+.agent-compact-pill-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.agent-pill-glyph {
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+  &.is-succeeded { color: #34d399; }
+  &.is-running, &.is-pending_approval { color: #fbbf24; }
+  &.is-failed, &.is-denied, &.is-timed_out, &.is-cancelled { color: #f87171; }
+  &.is-reasoning { color: #a78bfa; }
+}
+
+.agent-pill-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #cdd4e0;
+  flex-shrink: 0;
+}
+
+.agent-pill-preview {
+  font-size: 11.5px;
+  color: #7c8598;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.agent-compact-pill-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #7c8598;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-pill-chev {
+  display: inline-block;
+  transition: transform 0.14s;
+  opacity: 0.7;
+}
+
+details.agent-compact-pill[open] > summary .agent-pill-chev {
+  transform: rotate(90deg);
+}
+
+.agent-compact-pill-body {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 8px 10px;
+}
+
+.agent-compact-pill-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.agent-compact-burst-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+/* Projects Tree + Git Branch Pill */
+.agent-new-project-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  background: var(--bg-elevated, #0e1014);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.agent-new-project-form[hidden] { display: none; }
+
+.agent-new-project-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.agent-projects-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 120px;
+}
+
+.agent-project-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.agent-project-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 6px;
+  border-radius: 6px;
+
+  &:hover { background: rgba(255, 255, 255, 0.04); }
+}
+
+.agent-project-toggle {
+  appearance: none;
+  background: none;
+  border: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+}
+
+.agent-project-text { min-width: 0; flex: 1; }
+
+.agent-project-name-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agent-project-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #cdd4e0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-project-branch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 4px;
+  background: rgba(96, 165, 250, 0.11);
+  border: 1px solid rgba(96, 165, 250, 0.28);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  color: #93c5fd;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.agent-project-cwd {
+  font-size: 10.5px;
+  color: #6f788a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-project-add-chat {
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  width: 22px;
+  height: 22px;
+  color: #8b94a5;
+  cursor: pointer;
+  flex-shrink: 0;
+  &:hover { background: rgba(255, 255, 255, 0.08); color: #f5f7fa; }
+}
+
+.agent-project-chats {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Sidebar Live MCP Panel */
+.agent-mcp-panel {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  padding-top: 8px;
+  margin-top: 6px;
+  max-height: 250px;
+  flex-shrink: 0;
+}
+
+.agent-mcp-header {
+  appearance: none;
+  background: none;
+  border: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 2px 2px 6px;
+  color: #8b94a5;
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.agent-mcp-summary-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  font-size: 10.5px;
+  color: #cdd4e0;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.agent-mcp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.agent-mcp-list[hidden] { display: none; }
+
+.agent-mcp-card {
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+
+.agent-mcp-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+}
+
+.agent-mcp-left {
+  appearance: none;
+  background: none;
+  border: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+}
+
+.agent-mcp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  &.is-connected { background: #34d399; box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.16); }
+  &.is-degraded, &.is-connecting { background: #fbbf24; box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.16); }
+  &.is-offline { background: #f87171; box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.16); }
+}
+
+.agent-mcp-name { font-size: 12px; font-weight: 600; color: #e2e8f0; }
+.agent-mcp-origin { font-size: 10px; color: #6f788a; }
+
+.agent-mcp-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.agent-mcp-count {
+  font-size: 11px;
+  color: #8b94a5;
+  &.is-offline { color: #f87171; }
+  &.is-degraded, &.is-connecting { color: #fbbf24; }
+}
+
+.agent-mcp-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 5px 7px 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(0, 0, 0, 0.18);
+}
+.agent-mcp-tools[hidden] { display: none; }
+
+.agent-mcp-tool-chip {
+  appearance: none;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10.5px;
+  color: #cdd4e0;
+  cursor: pointer;
+  &:hover { border-color: rgba(96, 165, 250, 0.45); color: #93c5fd; }
+}

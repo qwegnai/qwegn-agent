@@ -50,7 +50,8 @@ var (
 	_ server.LoopController     = (*loop.Manager)(nil)
 	_ server.SettingsController = (*config.Manager)(nil)
 	_ server.EngineHealthClient = (*engine.Client)(nil)
-	_ server.MCPHealthProbe     = (*mcp.Client)(nil)
+	_ server.MCPHealthProbe     = (*mcp.Registry)(nil)
+	_ server.MCPCatalog         = (*mcp.Registry)(nil)
 )
 
 type serveFlags struct {
@@ -231,7 +232,7 @@ func openCoreDeps(
 	cfgMgr *config.Manager,
 	auth runtimeAuth,
 	logger *slog.Logger,
-) (*store.Store, *engine.Client, *mcp.Client, func(), error) {
+) (*store.Store, *engine.Client, *mcp.Registry, func(), error) {
 	st, err := store.Open(ctx, dataDir)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("open store: %w", err)
@@ -267,13 +268,25 @@ func openCoreDeps(
 		_ = st.Close()
 		return nil, nil, nil, nil, fmt.Errorf("mcp client: %w", err)
 	}
-
-	cleanup := func() {
+	qwgHome := resolveAgentDataDir(dataDir)
+	extMCPs, mcpCfgErr := config.LoadExternalMCPConfig(qwgHome)
+	if mcpCfgErr != nil {
+		logger.Warn("failed loading agent-mcp.json", "err", mcpCfgErr)
+	}
+	mcpReg, err := mcp.NewRegistry(mcpClient, extMCPs)
+	if err != nil {
 		_ = mcpClient.Close()
 		_ = engClient.Close()
 		_ = st.Close()
+		return nil, nil, nil, nil, fmt.Errorf("mcp registry: %w", err)
 	}
-	return st, engClient, mcpClient, cleanup, nil
+
+	cleanup := func() {
+		_ = mcpReg.Close()
+		_ = engClient.Close()
+		_ = st.Close()
+	}
+	return st, engClient, mcpReg, cleanup, nil
 }
 
 func buildLoopAndServer(
@@ -282,7 +295,7 @@ func buildLoopAndServer(
 	auth runtimeAuth,
 	st *store.Store,
 	engClient *engine.Client,
-	mcpClient *mcp.Client,
+	mcpReg *mcp.Registry,
 	logger *slog.Logger,
 ) (*server.Server, *loop.Manager, error) {
 	runner, err := sandbox.NewSeatbeltRunner()
@@ -297,7 +310,7 @@ func buildLoopAndServer(
 	reg, err := tools.NewRegistry(tools.RegistryDeps{
 		Runner:   runner,
 		Blobs:    st,
-		MCP:      mcpClient,
+		MCP:      mcpReg,
 		Screener: engClient,
 	})
 	if err != nil {
@@ -324,16 +337,19 @@ func buildLoopAndServer(
 	}
 
 	srv, err := server.New(server.Deps{
-		Listen:   auth.listenCfg,
-		Loop:     loopMgr,
-		Store:    st,
-		Settings: cfgMgr,
-		Engine:   engClient,
-		MCPProbe: mcpClient,
-		UI:       ui.Handler(),
-		DataDir:  opts.dataDir,
-		Version:  version,
-		Logger:   logger,
+		Listen:     auth.listenCfg,
+		Loop:       loopMgr,
+		Store:      st,
+		Projects:   st,
+		Settings:   cfgMgr,
+		Engine:     engClient,
+		MCPProbe:   mcpReg,
+		MCPCatalog: mcpReg,
+		UI:         ui.Handler(),
+		DataDir:    opts.dataDir,
+		HomeDir:    realHome,
+		Version:    version,
+		Logger:     logger,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("http server: %w", err)

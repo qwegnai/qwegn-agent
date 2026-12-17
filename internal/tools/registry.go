@@ -29,13 +29,14 @@ type RegistryDeps struct {
 	Screener ScreenClient
 }
 
-// Registry owns the 4 built-in Go tools plus the 4 curated Qwegn MCP tools in deterministic order.
+// Registry owns the 8 deterministic v1.0 tools plus on-demand MCP catalog invocation.
 type Registry struct {
 	order    []string
 	byName   map[string]Tool
 	frozen   []engine.ToolDef
 	blobs    BlobStore
 	screener ScreenClient
+	mcp      MCPCaller
 }
 
 type builtinTool struct {
@@ -115,17 +116,24 @@ func NewRegistry(deps RegistryDeps) (*Registry, error) {
 
 	r := &Registry{
 		order:    make([]string, 0, len(list)),
-		byName:   make(map[string]Tool, len(list)),
+		byName:   make(map[string]Tool, len(list)+1),
 		frozen:   make([]engine.ToolDef, 0, len(list)),
 		blobs:    deps.Blobs,
 		screener: deps.Screener,
+		mcp:      deps.MCP,
 	}
 	for _, t := range list {
 		r.order = append(r.order, t.Name())
 		r.byName[t.Name()] = t
 		r.frozen = append(r.frozen, t.Definition())
 	}
+	r.byName["call_mcp_tool"] = newGenericMCPBridgeTool(deps.MCP)
 	return r, nil
+}
+
+// CallMCPToolDef returns the on-demand schema for invoking any connected external or catalog MCP tool.
+func CallMCPToolDef() engine.ToolDef {
+	return callMCPBridgeToolDef()
 }
 
 // FrozenDefinitions returns a fresh copy of the 8 fixed tool schemas in canonical order.
@@ -133,15 +141,25 @@ func (r *Registry) FrozenDefinitions() []engine.ToolDef {
 	return slices.Clone(r.frozen)
 }
 
-// Get returns the named Tool if registered.
+// Get returns the named Tool if registered (or an on-demand adapter for <server>/<tool> MCP calls).
 func (r *Registry) Get(name string) (Tool, bool) {
-	t, ok := r.byName[name]
-	return t, ok
+	if t, ok := r.byName[name]; ok {
+		return t, true
+	}
+	if serverName, toolName, ok := splitNamespacedMCPName(name); ok && r.mcp != nil {
+		return &dynamicMCPTool{
+			serverName: serverName,
+			toolName:   toolName,
+			fullName:   name,
+			caller:     r.mcp,
+		}, true
+	}
+	return nil, false
 }
 
 // Execute runs the named tool, screens untrusted external outputs, and applies the two-tier output budget.
 func (r *Registry) Execute(ctx context.Context, env ExecEnv, name string, args json.RawMessage) (BudgetedOutput, error) {
-	tool, ok := r.byName[name]
+	tool, ok := r.Get(name)
 	if !ok {
 		return BudgetedOutput{}, fmt.Errorf("%w: %s", ErrUnknownTool, name)
 	}

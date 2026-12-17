@@ -307,24 +307,88 @@ export function createToolDialogs(rootEl, store, api, bridge) {
   };
 }
 
+const COMPACT_READ_TOOLS = new Set([
+  "read_file",
+  "search_files",
+  "qwg_vault_query",
+  "qwg_vault_status",
+  "qwg_episodic_recover",
+  "qwg_status",
+]);
+
+export function isCompactReadTool(run) {
+  return Boolean(run && run.status === "succeeded" && COMPACT_READ_TOOLS.has(run.tool_name));
+}
+
+function summarizeRunDurationMs(runs) {
+  let total = 0;
+  for (const r of runs) {
+    if (!r.started_at || !r.finished_at) continue;
+    const d = Date.parse(r.finished_at) - Date.parse(r.started_at);
+    if (Number.isFinite(d) && d > 0) total += d;
+  }
+  return total > 0 ? `${Math.round(total)} ms` : "";
+}
+
+function summarizeBurstToolNames(runs) {
+  const counts = new Map();
+  for (const r of runs) {
+    const n = r.tool_name || "tool";
+    counts.set(n, (counts.get(n) || 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .map(([n, c]) => (c > 1 ? `${n} (${c})` : n))
+    .join(", ");
+}
+
+export function renderToolBurstGroup(runs, opts) {
+  const names = summarizeBurstToolNames(runs);
+  const totalDur = summarizeRunDurationMs(runs);
+  const groupKey = `burst:${runs.map((r) => r.id).join(",")}`;
+  const isOpen = opts.isOpenKey?.has(groupKey);
+
+  const summary = h(
+    "summary",
+    { className: "agent-compact-pill-summary" },
+    h(
+      "span",
+      { className: "agent-compact-pill-left" },
+      h("span", { className: "agent-pill-glyph is-succeeded", "aria-hidden": "true", text: "✓" }),
+      h("span", { className: "agent-pill-name mono", text: `${runs.length} tool calls` }),
+      h("span", { className: "agent-pill-preview mono", text: names })
+    ),
+    h(
+      "span",
+      { className: "agent-compact-pill-right" },
+      totalDur ? h("span", { className: "agent-pill-dur mono", text: totalDur }) : null,
+      h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: "▸" })
+    )
+  );
+
+  const body = h(
+    "div",
+    { className: "agent-compact-burst-list" },
+    runs.map((run) => renderToolCard(run, opts))
+  );
+
+  return h(
+    "details",
+    {
+      className: "agent-compact-pill is-tool-burst",
+      open: isOpen ? true : null,
+      on: { toggle: (ev) => opts.onToggleGroup?.(groupKey, Boolean(ev.currentTarget?.open)) },
+    },
+    summary,
+    body
+  );
+}
+
 export function renderToolCard(run, opts) {
   const status = run.status || "running";
   const meta = TOOL_STATUS_META[status] || TOOL_STATUS_META.running;
   const targetSummary = summarizeToolTarget(run);
   const duration = formatDuration(run.started_at, run.finished_at);
   const isSessionBusy = opts.sessionStatus === "running" || opts.sessionStatus === "awaiting_approval";
-
-  const metaItems = [
-    h("span", { className: `agent-status-badge is-${status}` }, h("span", { "aria-hidden": "true", text: meta.glyph }), ` ${meta.label}`),
-    h("code", { className: "agent-tool-name mono", text: run.tool_name || "tool" }),
-  ];
-  if (run.source === "mcp" && run.server_name) metaItems.push(h("span", { className: "knob-pill mono", text: `mcp:${run.server_name}` }));
-  if (targetSummary) metaItems.push(h("span", { className: "agent-tool-target mono", text: targetSummary }));
-  if (duration) metaItems.push(h("span", { className: "agent-tool-duration mono", text: duration }));
-  if (run.error_code) metaItems.push(h("span", { className: "agent-error-pill mono", text: run.error_code }));
-  if (run.undone_at) {
-    metaItems.push(h("span", { className: "agent-status-badge is-undone" }, h("span", { "aria-hidden": "true", text: "✓" }), " Undone"));
-  }
 
   const actions = [];
   const rawOutput = opts.liveOutput?.text !== undefined ? opts.liveOutput.text : String(run.output_inline || "");
@@ -361,6 +425,15 @@ export function renderToolCard(run, opts) {
   }
 
   const bodyNodes = [];
+  if (actions.length > 0 || run.error_code || run.undone_at || (run.source === "mcp" && run.server_name)) {
+    const subMeta = [];
+    if (run.source === "mcp" && run.server_name) subMeta.push(h("span", { className: "knob-pill mono", text: `mcp:${run.server_name}` }));
+    if (run.error_code) subMeta.push(h("span", { className: "agent-error-pill mono", text: run.error_code }));
+    if (run.undone_at) subMeta.push(h("span", { className: "agent-status-badge is-undone", text: "✓ Undone" }));
+    bodyNodes.push(
+      h("div", { className: "agent-compact-pill-actions" }, h("div", { className: "agent-tool-meta" }, subMeta), h("div", { className: "agent-tool-actions" }, actions))
+    );
+  }
   if (run.args && Object.keys(run.args).length > 0) {
     bodyNodes.push(
       h("pre", { className: "agent-tool-args mono", role: "region", tabindex: "0", "aria-label": `Arguments for ${run.tool_name || "tool"}` }, h("code", { text: JSON.stringify(run.args, null, 2) }))
@@ -378,34 +451,31 @@ export function renderToolCard(run, opts) {
     bodyNodes.push(h("p", { className: "agent-tool-note", text: "Shell filesystem changes cannot be undone automatically." }));
   }
 
-  const summaryLabel =
-    run.tool_name === "edit_file" && run.diff_unified
-      ? `Unified diff (${run.edit_action || "modify"}) & output preview`
-      : "Arguments & output preview";
+  const leftNodes = [
+    h("span", { className: `agent-pill-glyph is-${status}`, "aria-hidden": "true", text: meta.glyph }),
+    h("code", { className: "agent-pill-name mono", text: run.tool_name || "tool" }),
+  ];
+  if (targetSummary) leftNodes.push(h("span", { className: "agent-pill-preview mono", text: targetSummary }));
 
-  const detailsEl = h(
-    "details",
-    {
-      className: "agent-tool-details",
-      open: opts.isOpen ? true : null,
-      on: { toggle: (ev) => opts.onToggleOpen(run.id, Boolean(ev.currentTarget?.open)) },
-    },
-    h("summary", { className: "agent-tool-summary", text: summaryLabel }),
-    h("div", { className: "agent-tool-body" }, bodyNodes)
-  );
+  const rightNodes = [];
+  if (duration) rightNodes.push(h("span", { className: "agent-pill-dur mono", text: duration }));
+  if (status === "running") rightNodes.push(h("span", { className: "agent-pill-dur", text: "running" }));
+  rightNodes.push(h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: "▸" }));
 
   return h(
-    "article",
-    { className: "agent-tool-card", dataset: { toolRunId: run.id, status } },
+    "details",
+    {
+      className: `agent-compact-pill agent-tool-card is-${status}`,
+      dataset: { toolRunId: run.id, status },
+      open: opts.isOpen || status === "running" || status === "pending_approval" ? true : null,
+      on: { toggle: (ev) => opts.onToggleOpen(run.id, Boolean(ev.currentTarget?.open)) },
+    },
     h(
-      "div",
-      { className: "agent-tool-head" },
-      h("div", { className: "agent-tool-meta" }, metaItems),
-      actions.length > 0 ? h("div", { className: "agent-tool-actions" }, actions) : null
+      "summary",
+      { className: "agent-compact-pill-summary" },
+      h("span", { className: "agent-compact-pill-left" }, leftNodes),
+      h("span", { className: "agent-compact-pill-right" }, rightNodes)
     ),
-    status === "running"
-      ? h("progress", { className: "agent-inline-progress", "aria-label": `Running ${run.tool_name || "tool"}` })
-      : null,
-    detailsEl
+    h("div", { className: "agent-tool-body agent-compact-pill-body" }, bodyNodes)
   );
 }

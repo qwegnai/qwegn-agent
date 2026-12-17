@@ -3,47 +3,9 @@
  * and deterministic reducers for all 17 /v1/agent/sessions/:id/events SSE event types.
  */
 
-import { formatBytes } from "./dom.js";
+import { appendLiveOutput } from "./store-live.js";
 
 const MAX_WARNINGS = 8;
-const LIVE_HEAD_BYTES = 4096;
-const LIVE_TAIL_BYTES = 3584;
-const LIVE_LIMIT_BYTES = 8192;
-const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
-
-function concatUint8(a, b) {
-  const out = new Uint8Array(a.byteLength + b.byteLength);
-  out.set(a, 0);
-  out.set(b, a.byteLength);
-  return out;
-}
-
-function appendLiveOutput(prev, chunk, serverTruncated) {
-  const chunkBytes = utf8Encoder.encode(String(chunk || ""));
-  const entry = prev || { rawBytes: new Uint8Array(0), headBytes: null, tailBytes: new Uint8Array(0), totalBytes: 0, truncated: false, text: "" };
-  entry.totalBytes += chunkBytes.byteLength;
-  entry.truncated = entry.truncated || Boolean(serverTruncated);
-  if (!entry.headBytes) {
-    const combined = concatUint8(entry.rawBytes, chunkBytes);
-    if (combined.byteLength <= LIVE_LIMIT_BYTES) {
-      entry.rawBytes = combined;
-      entry.text = utf8Decoder.decode(combined);
-      return entry;
-    }
-    entry.headBytes = combined.slice(0, LIVE_HEAD_BYTES);
-    entry.tailBytes = combined.slice(combined.byteLength - LIVE_TAIL_BYTES);
-    entry.rawBytes = new Uint8Array(0);
-    entry.truncated = true;
-  } else {
-    const combinedTail = concatUint8(entry.tailBytes, chunkBytes);
-    entry.tailBytes = combinedTail.byteLength > LIVE_TAIL_BYTES ? combinedTail.slice(combinedTail.byteLength - LIVE_TAIL_BYTES) : combinedTail;
-    entry.truncated = true;
-  }
-  const omitted = Math.max(0, entry.totalBytes - entry.headBytes.byteLength - entry.tailBytes.byteLength);
-  entry.text = `${utf8Decoder.decode(entry.headBytes)}\n… [${formatBytes(omitted)} omitted — open View Full Output] …\n${utf8Decoder.decode(entry.tailBytes)}`;
-  return entry;
-}
 
 export function createAgentStore() {
   const state = {
@@ -55,6 +17,11 @@ export function createAgentStore() {
     dashboard: { model: null, connected: false },
 
     sessions: [],
+    projects: [],
+    presets: [],
+    skills: [],
+    mcpServers: [],
+    activeProjectId: null,
     nextCursor: null,
     filterQuery: "",
     sidebarCollapsed: false,
@@ -118,6 +85,9 @@ export function createAgentStore() {
     const prevId = state.activeSessionId;
     state.activeSessionId = detail.session.id;
     state.activeSession = { ...detail.session };
+    if (detail.session.project_id) {
+      state.activeProjectId = detail.session.project_id;
+    }
     state.messages = Array.isArray(detail.messages) ? detail.messages.slice() : [];
     state.toolRunsById = new Map(
       (Array.isArray(detail.tool_runs) ? detail.tool_runs : []).map((r) => [r.id, { ...r }])
@@ -444,6 +414,41 @@ export function createAgentStore() {
       for (const s of state.sessions) if (s.workspace_root) rememberWorkspace(s.workspace_root);
       emit("sessions");
     },
+    setProjects(projects) {
+      state.projects = Array.isArray(projects) ? projects.slice() : [];
+      for (const p of state.projects) if (p.workspace_root) rememberWorkspace(p.workspace_root);
+      if (!state.activeProjectId && state.projects.length > 0) {
+        state.activeProjectId = state.projects[0].id;
+      }
+      emit("projects");
+    },
+    upsertProject(project) {
+      if (!project?.id) return;
+      const idx = state.projects.findIndex((p) => p.id === project.id);
+      if (idx >= 0) state.projects[idx] = { ...state.projects[idx], ...project };
+      else state.projects.unshift(project);
+      if (project.workspace_root) rememberWorkspace(project.workspace_root);
+      emit("projects");
+    },
+    removeProject(projectId) {
+      state.projects = state.projects.filter((p) => p.id !== projectId);
+      if (state.activeProjectId === projectId) state.activeProjectId = state.projects[0]?.id || null;
+      emit("projects");
+    },
+    setActiveProjectId(projectId) {
+      state.activeProjectId = projectId || null;
+      emit("projects");
+    },
+    setPresets(presets) { state.presets = Array.isArray(presets) ? presets.slice() : []; emit("catalog"); },
+    setSkills(skills) { state.skills = Array.isArray(skills) ? skills.slice() : []; emit("catalog"); },
+    setMcpServers(servers) { state.mcpServers = Array.isArray(servers) ? servers.slice() : []; emit("mcp"); },
+    upsertMcpServer(server) {
+      if (!server?.id) return;
+      const idx = state.mcpServers.findIndex((s) => s.id === server.id || s.name === server.name);
+      if (idx >= 0) state.mcpServers[idx] = server;
+      else state.mcpServers.push(server);
+      emit("mcp");
+    },
     upsertSessionSummary,
     removeSession(sessionId) {
       const wasActive = state.activeSessionId === sessionId;
@@ -457,9 +462,10 @@ export function createAgentStore() {
     setSidebarCollapsed(collapsed) { state.sidebarCollapsed = Boolean(collapsed); emit("sidebar"); },
     setModeUpdating(updating) { state.modeUpdating = Boolean(updating); emit("mode"); },
     dismissRestartBanner() { state.restartBannerDismissed = true; emit("context"); },
-    addOptimisticUserMessage(tempId, content, attachments = []) {
+    addOptimisticUserMessage(tempId, content, attachments = [], contextRefs = []) {
       const parts = [];
-      if (content) parts.push({ id: `${tempId}-t`, seq: 1, kind: "text", text_body: content, payload: null, blob_id: null });
+      const payload = Array.isArray(contextRefs) && contextRefs.length > 0 ? { context_refs: contextRefs } : null;
+      if (content || payload) parts.push({ id: `${tempId}-t`, seq: 1, kind: "text", text_body: content || "", payload, blob_id: null });
       attachments.forEach((a, i) => parts.push({ id: `${tempId}-a-${i}`, seq: parts.length + 1, kind: "blob", text_body: null, payload: { mime: a.mime, name: a.name, preview_url: a.dataUrl }, blob_id: null }));
       state.messages.push({ id: tempId, seq: Number.MAX_SAFE_INTEGER, role: "user", compaction_state: "active", parts, usage: null, created_at: new Date().toISOString(), _optimistic: true });
       state.turnError = null;

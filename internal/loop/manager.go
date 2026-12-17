@@ -44,6 +44,7 @@ var (
 type TurnRequest struct {
 	Content        string
 	Attachments    []AttachmentInput
+	ContextRefs    []ContextRef
 	IdempotencyKey string
 }
 
@@ -359,8 +360,8 @@ func (m *Manager) StartTurn(ctx context.Context, sessionID string, req TurnReque
 }
 
 func validateTurnRequest(req TurnRequest) error {
-	if strings.TrimSpace(req.Content) == "" && len(req.Attachments) == 0 {
-		return fmt.Errorf("%w: content or attachments required", ErrInvalidTurnInput)
+	if strings.TrimSpace(req.Content) == "" && len(req.Attachments) == 0 && len(req.ContextRefs) == 0 {
+		return fmt.Errorf("%w: content, context_refs, or attachments required", ErrInvalidTurnInput)
 	}
 	return validateIdempotencyKey(req.IdempotencyKey)
 }
@@ -380,7 +381,7 @@ func (m *Manager) verifySessionAcceptsTurn(ctx context.Context, sessionID string
 }
 
 func (m *Manager) persistUserTurn(ctx context.Context, sessionID string, req TurnRequest) (store.Message, []store.MessagePart, error) {
-	parts, err := m.buildUserParts(ctx, req)
+	parts, err := m.buildUserParts(ctx, sessionID, req)
 	if err != nil {
 		return store.Message{}, nil, err
 	}
@@ -459,11 +460,18 @@ func (m *Manager) abortActiveRun(sessionID string, run *activeRun) {
 	close(run.done)
 }
 
-func (m *Manager) buildUserParts(ctx context.Context, req TurnRequest) ([]store.MessagePart, error) {
+func (m *Manager) buildUserParts(ctx context.Context, sessionID string, req TurnRequest) ([]store.MessagePart, error) {
 	parts := make([]store.MessagePart, 0, 1+len(req.Attachments))
-	if req.Content != "" {
+	var injected string
+	if len(req.ContextRefs) > 0 {
+		if sess, err := m.store.GetSession(ctx, sessionID); err == nil {
+			injected, _ = m.resolveUserContextRefs(ctx, sess, req.ContextRefs)
+		}
+	}
+	payloadJSON := encodeUserPartPayload(req.ContextRefs, injected)
+	if req.Content != "" || payloadJSON != nil {
 		text := req.Content
-		parts = append(parts, store.MessagePart{Kind: store.PartText, TextBody: &text})
+		parts = append(parts, store.MessagePart{Kind: store.PartText, TextBody: &text, PayloadJSON: payloadJSON})
 	}
 	if len(req.Attachments) > 0 {
 		attParts, err := decodeAndStoreAttachments(ctx, m.store, req.Attachments)

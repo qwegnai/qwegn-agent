@@ -454,7 +454,7 @@ func TestHealthSettingsWorkspaceAndImportBlobs(t *testing.T) {
 	var health map[string]any
 	_ = json.NewDecoder(hResp.Body).Decode(&health)
 	_ = hResp.Body.Close()
-	if hResp.StatusCode != http.StatusOK || health["status"] != "ok" || health["schema_version"] != float64(1) {
+	if hResp.StatusCode != http.StatusOK || health["status"] != "ok" || health["schema_version"] != float64(store.CurrentSchemaVersion) {
 		t.Fatalf("unexpected health response: status=%d body=%v", hResp.StatusCode, health)
 	}
 

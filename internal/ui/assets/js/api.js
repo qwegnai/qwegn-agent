@@ -4,6 +4,7 @@
  * X-Request-ID / X-Session-ID headers are handled explicitly.
  */
 
+import { createCatalogApiMethods } from "./api-catalog.js";
 import { isValidSha256, makeClientId } from "./dom.js";
 
 const RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000];
@@ -451,6 +452,7 @@ export function createAgentApi(bridge = null) {
     getSettings,
     patchSettings,
     validateWorkspace,
+    ...createCatalogApiMethods(requestJson),
     listSessions,
     createSession,
     importSessions,

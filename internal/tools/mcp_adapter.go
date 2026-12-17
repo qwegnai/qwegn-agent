@@ -358,3 +358,94 @@ func looksVaultUnauthorized(msg string) bool {
 	return strings.Contains(low, "outside allowed workspace roots") ||
 		(strings.Contains(low, "403") && strings.Contains(low, "workspace"))
 }
+
+type genericMCPBridgeTool struct {
+	caller MCPCaller
+	def    engine.ToolDef
+}
+
+func newGenericMCPBridgeTool(caller MCPCaller) Tool {
+	return &genericMCPBridgeTool{caller: caller, def: callMCPBridgeToolDef()}
+}
+
+func callMCPBridgeToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "call_mcp_tool",
+			Description: "Call any connected MCP server tool (from qwegn or configured external MCP servers) by server_name and tool_name.",
+			Parameters:  json.RawMessage(`{"type":"object","required":["server_name","tool_name"],"properties":{"server_name":{"type":"string"},"tool_name":{"type":"string"},"arguments":{"type":"object","additionalProperties":true}},"additionalProperties":false}`),
+		},
+	}
+}
+
+func (t *genericMCPBridgeTool) Name() string               { return "call_mcp_tool" }
+func (t *genericMCPBridgeTool) Source() store.ToolSource   { return store.ToolSourceMCP }
+func (t *genericMCPBridgeTool) ServerName() string         { return "mcp" }
+func (t *genericMCPBridgeTool) Definition() engine.ToolDef { return t.def }
+func (t *genericMCPBridgeTool) Mutating() bool             { return true }
+
+func (t *genericMCPBridgeTool) Execute(ctx context.Context, env ExecEnv, rawArgs json.RawMessage) (Output, error) {
+	if t.caller == nil {
+		return Output{}, errors.New("mcp tool: MCP registry unavailable")
+	}
+	argMap, err := decodeArgObject(rawArgs)
+	if err != nil {
+		return Output{}, err
+	}
+	srvName, _ := argMap["server_name"].(string)
+	toolName, _ := argMap["tool_name"].(string)
+	srvName = strings.TrimSpace(srvName)
+	toolName = strings.TrimSpace(toolName)
+	if srvName == "" || toolName == "" {
+		return Output{}, fmt.Errorf("%w: call_mcp_tool requires server_name and tool_name", ErrInvalidArgs)
+	}
+	innerArgs := json.RawMessage(`{}`)
+	if sub, ok := argMap["arguments"]; ok && sub != nil {
+		rawSub, err := json.Marshal(sub)
+		if err != nil {
+			return Output{}, fmt.Errorf("%w: marshal arguments: %w", ErrInvalidArgs, err)
+		}
+		innerArgs = rawSub
+	}
+	res, err := t.caller.CallTool(ctx, env.SessionID, env.RequestID, srvName+"/"+toolName, innerArgs)
+	if err != nil {
+		return Output{}, err
+	}
+	return buildMCPOutput(srvName+"/"+toolName, res, true)
+}
+
+type dynamicMCPTool struct {
+	serverName string
+	toolName   string
+	fullName   string
+	caller     MCPCaller
+}
+
+func (t *dynamicMCPTool) Name() string             { return t.fullName }
+func (t *dynamicMCPTool) Source() store.ToolSource { return store.ToolSourceMCP }
+func (t *dynamicMCPTool) ServerName() string       { return t.serverName }
+func (t *dynamicMCPTool) Definition() engine.ToolDef {
+	return engine.ToolDef{Type: "function", Function: engine.ToolFunction{Name: t.fullName}}
+}
+func (t *dynamicMCPTool) Mutating() bool { return true }
+
+func (t *dynamicMCPTool) Execute(ctx context.Context, env ExecEnv, rawArgs json.RawMessage) (Output, error) {
+	res, err := t.caller.CallTool(ctx, env.SessionID, env.RequestID, t.serverName+"/"+t.toolName, rawArgs)
+	if err != nil {
+		return Output{}, err
+	}
+	return buildMCPOutput(t.fullName, res, true)
+}
+
+func splitNamespacedMCPName(name string) (serverName, toolName string, ok bool) {
+	if s, t, found := strings.Cut(name, "/"); found && s != "" && t != "" {
+		return s, t, true
+	}
+	if rest, found := strings.CutPrefix(name, "mcp__"); found {
+		if s, t, ok2 := strings.Cut(rest, "__"); ok2 && s != "" && t != "" {
+			return s, t, true
+		}
+	}
+	return "", "", false
+}

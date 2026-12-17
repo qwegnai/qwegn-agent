@@ -21,6 +21,7 @@ func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Content        string                 `json:"content"`
 		Attachments    []loop.AttachmentInput `json:"attachments"`
+		ContextRefs    []loop.ContextRef      `json:"context_refs"`
 		IdempotencyKey string                 `json:"idempotency_key"`
 	}
 	if !decodeStrictJSON(w, r, largeMaxBodyBytes, false, &req) {
@@ -30,6 +31,7 @@ func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request) {
 	info, err := s.loop.StartTurn(r.Context(), id, loop.TurnRequest{
 		Content:        req.Content,
 		Attachments:    req.Attachments,
+		ContextRefs:    req.ContextRefs,
 		IdempotencyKey: req.IdempotencyKey,
 	})
 	if err != nil {

@@ -38,6 +38,9 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 	if !sess.ApprovalMode.Valid() {
 		sess.ApprovalMode = config.ModeSandboxAuto
 	}
+	if sess.PresetID == "" {
+		sess.PresetID = config.DefaultPresetID
+	}
 	if sess.ParamsJSON == "" {
 		sess.ParamsJSON = "{}"
 	}
@@ -82,6 +85,36 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	return sess, nil
 }
 
+func buildSessionListWhere(filter SessionListFilter) ([]string, []any, error) {
+	var where []string
+	var args []any
+	if !filter.IncludeArchived {
+		where = append(where, "status != 'archived'")
+	}
+	if filter.ProjectID != nil {
+		if *filter.ProjectID == "" {
+			where = append(where, "project_id IS NULL")
+		} else {
+			where = append(where, "project_id = ?")
+			args = append(args, *filter.ProjectID)
+		}
+	}
+	if q := strings.TrimSpace(filter.Query); q != "" {
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(q))
+		where = append(where, `LOWER(title) LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escaped+"%")
+	}
+	if filter.Cursor != "" {
+		ts, id, err := parseSessionCursor(filter.Cursor)
+		if err != nil {
+			return nil, nil, err
+		}
+		where = append(where, "(updated_at < ? OR (updated_at = ? AND id < ?))")
+		args = append(args, ts, ts, id)
+	}
+	return where, args, nil
+}
+
 // ListSessions returns sessions ordered by (updated_at DESC, id DESC) with keyset pagination.
 func (s *Store) ListSessions(ctx context.Context, filter SessionListFilter) (SessionListPage, error) {
 	limit := filter.Limit
@@ -92,23 +125,9 @@ func (s *Store) ListSessions(ctx context.Context, filter SessionListFilter) (Ses
 		limit = maxListSessionsLimit
 	}
 
-	var where []string
-	var args []any
-	if !filter.IncludeArchived {
-		where = append(where, "status != 'archived'")
-	}
-	if q := strings.TrimSpace(filter.Query); q != "" {
-		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.ToLower(q))
-		where = append(where, `LOWER(title) LIKE ? ESCAPE '\'`)
-		args = append(args, "%"+escaped+"%")
-	}
-	if filter.Cursor != "" {
-		ts, id, err := parseSessionCursor(filter.Cursor)
-		if err != nil {
-			return SessionListPage{}, err
-		}
-		where = append(where, "(updated_at < ? OR (updated_at = ? AND id < ?))")
-		args = append(args, ts, ts, id)
+	where, args, err := buildSessionListWhere(filter)
+	if err != nil {
+		return SessionListPage{}, err
 	}
 
 	query := sessionSelectSQL
@@ -258,10 +277,10 @@ func (s *Store) UpdateSession(ctx context.Context, id string, patch SessionPatch
 		applySessionPatch(&curr, patch, s.nowFn().UTC())
 		if _, err := tx.ExecContext(ctx, `
 UPDATE sessions
-SET title = ?, workspace_path = ?, approval_mode = ?, system_prompt = ?,
+SET title = ?, project_id = ?, preset_id = ?, workspace_path = ?, approval_mode = ?, system_prompt = ?,
     params_json = ?, status = ?, pause_reason = ?, updated_at = ?
 WHERE id = ?`,
-			curr.Title, curr.WorkspacePath, string(curr.ApprovalMode), curr.SystemPrompt,
+			curr.Title, curr.ProjectID, curr.PresetID, curr.WorkspacePath, string(curr.ApprovalMode), curr.SystemPrompt,
 			curr.ParamsJSON, string(curr.Status), nullablePause(curr.PauseReason),
 			curr.UpdatedAt.UnixMilli(), curr.ID,
 		); err != nil {
@@ -406,6 +425,9 @@ func normalizeImportedSession(sess *Session, now time.Time) {
 	if !sess.ApprovalMode.Valid() {
 		sess.ApprovalMode = config.ModeSandboxAuto
 	}
+	if sess.PresetID == "" {
+		sess.PresetID = config.DefaultPresetID
+	}
 	if sess.CreatedAt.IsZero() {
 		sess.CreatedAt = now
 	}
@@ -453,6 +475,7 @@ func applySessionPatch(curr *Session, patch SessionPatch, now time.Time) {
 			curr.Title = t
 		}
 	}
+	applyProjectAndPresetPatch(curr, patch)
 	if patch.WorkspacePath != nil {
 		curr.WorkspacePath = *patch.WorkspacePath
 	}
@@ -476,6 +499,23 @@ func applySessionPatch(curr *Session, patch SessionPatch, now time.Time) {
 	curr.UpdatedAt = now
 }
 
+func applyProjectAndPresetPatch(curr *Session, patch SessionPatch) {
+	if patch.ClearProject {
+		curr.ProjectID = nil
+	} else if patch.ProjectID != nil {
+		if pid := strings.TrimSpace(*patch.ProjectID); pid == "" {
+			curr.ProjectID = nil
+		} else {
+			curr.ProjectID = &pid
+		}
+	}
+	if patch.PresetID != nil {
+		if pr := strings.TrimSpace(*patch.PresetID); pr != "" {
+			curr.PresetID = pr
+		}
+	}
+}
+
 func nullablePause(p PauseReason) any {
 	if p == PauseReasonNone {
 		return nil
@@ -496,7 +536,7 @@ func parseSessionCursor(cursor string) (int64, string, error) {
 }
 
 const sessionSelectSQL = `
-SELECT id, parent_session_id, fork_from_seq, title, workspace_path, approval_mode,
+SELECT id, project_id, preset_id, parent_session_id, fork_from_seq, title, workspace_path, approval_mode,
        model_id, system_prompt, params_json, cache_salt, qwg_session_id, qwg_node_id,
        import_source_id, enabled_mcps_json, tokens_input, tokens_output, tokens_cache_read,
        last_prompt_tokens, summary_files, status, pause_reason, interrupted_on_restart,
@@ -506,13 +546,13 @@ FROM sessions`
 func insertSessionTx(ctx context.Context, tx *sql.Tx, sess Session) error {
 	_, err := tx.ExecContext(ctx, `
 INSERT INTO sessions (
-  id, parent_session_id, fork_from_seq, title, workspace_path, approval_mode,
+  id, project_id, preset_id, parent_session_id, fork_from_seq, title, workspace_path, approval_mode,
   model_id, system_prompt, params_json, cache_salt, qwg_session_id, qwg_node_id,
   import_source_id, enabled_mcps_json, tokens_input, tokens_output, tokens_cache_read,
   last_prompt_tokens, summary_files, status, pause_reason, interrupted_on_restart,
   created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.ParentSessionID, sess.ForkFromSeq, sess.Title, sess.WorkspacePath,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.ProjectID, sess.PresetID, sess.ParentSessionID, sess.ForkFromSeq, sess.Title, sess.WorkspacePath,
 		string(sess.ApprovalMode), sess.ModelID, sess.SystemPrompt, sess.ParamsJSON,
 		sess.CacheSalt, sess.QwgSessionID, sess.QwgNodeID, sess.ImportSourceID,
 		sess.EnabledMCPsJSON, sess.TokensInput, sess.TokensOutput, sess.TokensCacheRead,
@@ -533,6 +573,7 @@ type rowScanner interface {
 func scanSession(r rowScanner) (Session, error) {
 	var (
 		sess        Session
+		projectID   sql.NullString
 		parentID    sql.NullString
 		forkSeq     sql.NullInt64
 		mode        string
@@ -546,7 +587,7 @@ func scanSession(r rowScanner) (Session, error) {
 		updatedMS   int64
 	)
 	err := r.Scan(
-		&sess.ID, &parentID, &forkSeq, &sess.Title, &sess.WorkspacePath, &mode,
+		&sess.ID, &projectID, &sess.PresetID, &parentID, &forkSeq, &sess.Title, &sess.WorkspacePath, &mode,
 		&modelID, &sess.SystemPrompt, &sess.ParamsJSON, &sess.CacheSalt, &sess.QwgSessionID, &qwgNodeID,
 		&importID, &sess.EnabledMCPsJSON, &sess.TokensInput, &sess.TokensOutput, &sess.TokensCacheRead,
 		&sess.LastPromptTokens, &sess.SummaryFiles, &status, &pauseReason, &interrupted,
@@ -555,6 +596,7 @@ func scanSession(r rowScanner) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
+	sess.ProjectID = nullStringPtr(projectID)
 	sess.ParentSessionID = nullStringPtr(parentID)
 	sess.ForkFromSeq = nullIntPtr(forkSeq)
 	sess.ApprovalMode = config.ApprovalMode(mode)
