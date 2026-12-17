@@ -3,9 +3,11 @@
 package sandbox
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -52,7 +54,7 @@ func TestSeatbeltSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWorkspaceJail: %v", err)
 	}
-	defer func() { _ = jail.Close() }()
+	t.Cleanup(func() { _ = jail.Close() })
 
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -80,15 +82,52 @@ func TestSeatbeltSmoke(t *testing.T) {
 
 	for _, p := range probes {
 		t.Run(p.name, func(t *testing.T) {
-			if _, err := exec.LookPath(p.bin); err != nil {
+			t.Parallel()
+			binPath, err := exec.LookPath(p.bin)
+			if err != nil {
 				t.Skipf("%s not installed", p.bin)
 			}
 			req := baseReq
 			req.Command = p.cmd
+			configureExternalToolchain(t, &req, p.bin, binPath)
 			res, runErr := runner.RunShell(t.Context(), req)
 			if runErr != nil || res.ExitCode != 0 {
 				t.Fatalf("%s failed (rc=%d err=%v stdout=%q stderr=%q)", p.name, res.ExitCode, runErr, strings.TrimSpace(string(res.Stdout)), strings.TrimSpace(string(res.Stderr)))
 			}
 		})
 	}
+}
+
+func configureExternalToolchain(t *testing.T, req *ShellRequest, binName, binPath string) {
+	t.Helper()
+
+	binDir := filepath.Dir(binPath)
+	if resolved, err := filepath.EvalSymlinks(binDir); err == nil {
+		binDir = resolved
+	}
+	if slices.Contains(strings.Split(sandboxPATH, ":"), binDir) {
+		return
+	}
+
+	req.Command = fmt.Sprintf("PATH=%s:\"$PATH\" %s", shellSingleQuote(binDir), req.Command)
+
+	readRoot := binDir
+	if binName == "go" {
+		if out, err := exec.CommandContext(t.Context(), binPath, "env", "GOROOT").Output(); err == nil {
+			if goroot := strings.TrimSpace(string(out)); goroot != "" {
+				readRoot = goroot
+			} else {
+				readRoot = filepath.Dir(binDir)
+			}
+		} else {
+			readRoot = filepath.Dir(binDir)
+		}
+	}
+	if !slices.Contains(req.SandboxExtraReadPaths, readRoot) {
+		req.SandboxExtraReadPaths = append(req.SandboxExtraReadPaths, readRoot)
+	}
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

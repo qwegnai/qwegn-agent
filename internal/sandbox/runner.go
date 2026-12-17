@@ -25,7 +25,7 @@ const (
 	defaultMaxOutputBytes  = 16 * 1024 * 1024
 	killGracePeriod        = 3 * time.Second
 	streamDrainGrace       = 250 * time.Millisecond
-	sandboxPATH            = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+	sandboxPATH            = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/go/bin:/Library/Developer/CommandLineTools/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 )
 
 // ShellRequest configures one sandboxed /bin/sh -c -- command execution.
