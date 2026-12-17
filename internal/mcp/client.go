@@ -15,6 +15,18 @@ const mcpProtocolVersion = "2025-03-26"
 // ErrToolNotAllowed reports a call targeting a tool outside the curated allowlist.
 var ErrToolNotAllowed = errors.New("mcp: tool not in curated allowlist")
 
+type statefulTransport interface {
+	SessionGeneration() uint64
+}
+
+type busyTransport interface {
+	IsBusy() bool
+}
+
+type resettableTransport interface {
+	Reset()
+}
+
 // Client manages stateless MCP handshake, allowlist-filtered discovery, and tool calls.
 type Client struct {
 	transport Transport
@@ -23,6 +35,7 @@ type Client struct {
 	initMu      sync.Mutex
 	mu          sync.Mutex
 	initialized bool
+	initGen     uint64
 	cachedDefs  []ToolSchema
 }
 
@@ -44,7 +57,7 @@ func NewClient(transport Transport, allowlist []string) (*Client, error) {
 // in canonical allowlist order (guaranteeing 0% Radix KV tool-prefix drift).
 func (c *Client) CuratedDefinitions(ctx context.Context) ([]ToolSchema, error) {
 	c.mu.Lock()
-	if c.initialized && len(c.cachedDefs) > 0 {
+	if c.isInitializedLocked() && len(c.cachedDefs) > 0 {
 		out := slices.Clone(c.cachedDefs)
 		c.mu.Unlock()
 		return out, nil
@@ -61,12 +74,36 @@ func (c *Client) AllDefinitions(ctx context.Context) ([]ToolSchema, error) {
 	return all, err
 }
 
+// IsBusy reports whether the underlying transport currently has an in-flight RPC call.
+func (c *Client) IsBusy() bool {
+	if bt, ok := c.transport.(busyTransport); ok {
+		return bt.IsBusy()
+	}
+	return false
+}
+
 // Reset clears cached initialization state so the next call re-handshakes with the server.
 func (c *Client) Reset() {
 	c.mu.Lock()
 	c.initialized = false
+	c.initGen = 0
 	c.cachedDefs = nil
 	c.mu.Unlock()
+
+	if rt, ok := c.transport.(resettableTransport); ok {
+		rt.Reset()
+	}
+}
+
+func (c *Client) transportGen() uint64 {
+	if st, ok := c.transport.(statefulTransport); ok {
+		return st.SessionGeneration()
+	}
+	return 0
+}
+
+func (c *Client) isInitializedLocked() bool {
+	return c.initialized && c.initGen == c.transportGen()
 }
 
 func (c *Client) fetchCuratedDefinitions(ctx context.Context) ([]ToolSchema, error) {
@@ -182,7 +219,7 @@ func (c *Client) Close() error {
 
 func (c *Client) ensureInitialized(ctx context.Context) error {
 	c.mu.Lock()
-	already := c.initialized
+	already := c.isInitializedLocked()
 	c.mu.Unlock()
 	if already {
 		return nil
@@ -192,7 +229,7 @@ func (c *Client) ensureInitialized(ctx context.Context) error {
 	defer c.initMu.Unlock()
 
 	c.mu.Lock()
-	already = c.initialized
+	already = c.isInitializedLocked()
 	c.mu.Unlock()
 	if already {
 		return nil
@@ -216,6 +253,7 @@ func (c *Client) ensureInitialized(ctx context.Context) error {
 
 	c.mu.Lock()
 	c.initialized = true
+	c.initGen = c.transportGen()
 	c.mu.Unlock()
 	return nil
 }

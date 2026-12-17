@@ -289,6 +289,14 @@ func probeManagedServer(ctx context.Context, s *managedServer) config.MCPServerS
 		s.mu.Unlock()
 		return st
 	}
+	if s.client.IsBusy() {
+		s.mu.Lock()
+		st := copyServerStatus(s.status)
+		s.mu.Unlock()
+		if st.Status == config.MCPStatusConnected || st.Status == config.MCPStatusDegraded {
+			return st
+		}
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, defaultServerProbeTimeout)
 	defer cancel()
 

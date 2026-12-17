@@ -16,6 +16,16 @@ import (
 
 const maxStdioLineBytes = 4 * 1024 * 1024
 
+type rpcError struct {
+	code    int
+	method  string
+	message string
+}
+
+func (e *rpcError) Error() string {
+	return fmt.Sprintf("mcp stdio: error %d (%s): %s", e.code, e.method, e.message)
+}
+
 // StdioTransport implements newline-delimited JSON-RPC 2.0 over a child MCP subprocess.
 type StdioTransport struct {
 	command string
@@ -23,11 +33,15 @@ type StdioTransport struct {
 	env     map[string]string
 
 	nextID atomic.Int64
+	busy   atomic.Bool
+	gen    atomic.Uint64
+	sem    chan struct{}
 
 	mu        sync.Mutex
 	cmd       *exec.Cmd
 	cmdCancel context.CancelFunc
 	stdin     io.WriteCloser
+	stdout    io.ReadCloser
 	reader    *bufio.Reader
 }
 
@@ -41,19 +55,83 @@ func NewStdioTransport(command string, args []string, env map[string]string) (*S
 		command: trimmed,
 		args:    append([]string(nil), args...),
 		env:     env,
+		sem:     make(chan struct{}, 1),
 	}, nil
+}
+
+// SessionGeneration returns the current subprocess generation counter.
+func (t *StdioTransport) SessionGeneration() uint64 {
+	return t.gen.Load()
+}
+
+// IsBusy reports whether a JSON-RPC call currently owns the stdio subprocess.
+func (t *StdioTransport) IsBusy() bool {
+	return t.busy.Load()
+}
+
+// Reset tears down any active stdio subprocess so subsequent calls respawn cleanly.
+func (t *StdioTransport) Reset() {
+	t.reset()
 }
 
 // Call sends one JSON-RPC 2.0 message over stdin and awaits its matching response line.
 func (t *StdioTransport) Call(ctx context.Context, _, _, method string, params any) (json.RawMessage, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	if err := t.acquireSlot(ctx); err != nil {
+		return nil, err
+	}
+	defer func() {
+		t.busy.Store(false)
+		<-t.sem
+	}()
 
-	if err := t.ensureStartedLocked(); err != nil {
+	stdin, reader, err := t.prepareStreams()
+	if err != nil {
 		return nil, err
 	}
 
 	isNotification := strings.HasPrefix(method, "notifications/")
+	lineBytes, wantID, err := t.marshalRequest(method, params, isNotification)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := stdin.Write(lineBytes); err != nil {
+		t.reset()
+		return nil, fmt.Errorf("mcp stdio: write %s: %w", method, err)
+	}
+	if isNotification {
+		return nil, nil
+	}
+
+	return t.awaitResponse(ctx, reader, wantID, method)
+}
+
+func (t *StdioTransport) acquireSlot(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case t.sem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-t.sem
+		return err
+	}
+	t.busy.Store(true)
+	return nil
+}
+
+func (t *StdioTransport) prepareStreams() (io.WriteCloser, *bufio.Reader, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.ensureStartedLocked(); err != nil {
+		return nil, nil, err
+	}
+	return t.stdin, t.reader, nil
+}
+
+func (t *StdioTransport) marshalRequest(method string, params any, isNotification bool) ([]byte, int64, error) {
 	req := jsonRPCRequest{
 		JSONRPC: "2.0",
 		Method:  method,
@@ -64,37 +142,34 @@ func (t *StdioTransport) Call(ctx context.Context, _, _, method string, params a
 		wantID = t.nextID.Add(1)
 		req.ID = &wantID
 	}
-
 	lineBytes, err := json.Marshal(req)
 	if err != nil {
-		return nil, fmt.Errorf("mcp stdio: marshal %s: %w", method, err)
+		return nil, 0, fmt.Errorf("mcp stdio: marshal %s: %w", method, err)
 	}
-	lineBytes = append(lineBytes, '\n')
-	if _, err := t.stdin.Write(lineBytes); err != nil {
-		t.resetLocked()
-		return nil, fmt.Errorf("mcp stdio: write %s: %w", method, err)
-	}
-	if isNotification {
-		return nil, nil
-	}
+	return append(lineBytes, '\n'), wantID, nil
+}
 
+func (t *StdioTransport) awaitResponse(ctx context.Context, reader *bufio.Reader, wantID int64, method string) (json.RawMessage, error) {
 	type readOutcome struct {
 		result json.RawMessage
 		err    error
 	}
 	ch := make(chan readOutcome, 1)
 	go func(r *bufio.Reader, expectedID int64) {
-		res, err := readMatchingRPCResponse(r, expectedID, method)
-		ch <- readOutcome{result: res, err: err}
-	}(t.reader, wantID)
+		res, readErr := readMatchingRPCResponse(r, expectedID, method)
+		ch <- readOutcome{result: res, err: readErr}
+	}(reader, wantID)
 
 	select {
 	case <-ctx.Done():
-		t.resetLocked()
+		t.reset()
+		<-ch
 		return nil, ctx.Err()
 	case out := <-ch:
 		if out.err != nil {
-			t.resetLocked()
+			if _, isRPC := errors.AsType[*rpcError](out.err); !isRPC {
+				t.reset()
+			}
 			return nil, out.err
 		}
 		return out.result, nil
@@ -123,7 +198,7 @@ func readMatchingRPCResponse(r *bufio.Reader, wantID int64, method string) (json
 			continue
 		}
 		if resp.Error != nil {
-			return nil, fmt.Errorf("mcp stdio: error %d (%s): %s", resp.Error.Code, method, resp.Error.Message)
+			return nil, &rpcError{code: resp.Error.Code, method: method, message: resp.Error.Message}
 		}
 		return resp.Result, nil
 	}
@@ -181,11 +256,20 @@ func (t *StdioTransport) ensureStartedLocked() error {
 	t.cmd = cmd
 	t.cmdCancel = cancel
 	t.stdin = stdin
+	t.stdout = stdout
 	t.reader = bufio.NewReaderSize(stdout, 64*1024)
+	t.gen.Add(1)
 	return nil
 }
 
+func (t *StdioTransport) reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.resetLocked()
+}
+
 func (t *StdioTransport) resetLocked() {
+	hadProcess := t.cmd != nil || t.stdin != nil || t.stdout != nil || t.reader != nil || t.cmdCancel != nil
 	if t.cmdCancel != nil {
 		t.cmdCancel()
 	}
@@ -196,10 +280,17 @@ func (t *StdioTransport) resetLocked() {
 		_ = t.cmd.Process.Kill()
 		_ = t.cmd.Wait()
 	}
+	if t.stdout != nil {
+		_ = t.stdout.Close()
+	}
 	t.cmd = nil
 	t.cmdCancel = nil
 	t.stdin = nil
+	t.stdout = nil
 	t.reader = nil
+	if hadProcess {
+		t.gen.Add(1)
+	}
 }
 
 // Close terminates the external stdio child process if running.
