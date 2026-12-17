@@ -8,6 +8,7 @@ import { formatBytes, h, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
 import { renderApprovalCard } from "./approval-card.js";
 import { submitComposerOrQueue } from "./composer-actions.js";
+import { createComposerDraftStore, DEFAULT_COMPOSER_PLACEHOLDER } from "./composer-drafts.js";
 import { createComposerPalettes } from "./composer-palette.js";
 import { activateGoalMode, createComposerToolbar, toggleSessionAutopilot, toggleSessionPlanMode, toggleSessionWebAccess } from "./composer-toolbar.js";
 import { renderQuestionCard } from "./question-card.js";
@@ -33,13 +34,16 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   let autoFollowScroll = true;
   let pendingAttachments = [];
   let pendingContextRefs = [];
-  let sending = false;
+  const sendingSessionIds = new Set();
+  const draftStore = createComposerDraftStore();
   let stopping = false;
   let undoingTurn = false;
   let rafId = 0;
   let toolOutputRafId = 0;
   let lastAnnouncedApprovalId = "";
   let approvalCardCleanups = [];
+  const listenerCleanups = [];
+  const listen = (el, type, fn, opts) => { el.addEventListener(type, fn, opts); listenerCleanups.push(() => el.removeEventListener(type, fn, opts)); };
 
   const reasoningOpenById = new Set();
   const toolDetailsOpenById = new Set();
@@ -59,7 +63,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   const attachmentsStripEl = h("div", { id: "agent-attachments-strip", className: "chat-attachments-strip", hidden: true });
   const contextChipsEl = h("div", { id: "agent-context-chips", className: "chat-attachments-strip", hidden: true });
   const visionWarnEl = h("p", { id: "agent-vision-warn", className: "agent-vision-warn", role: "status", hidden: true, text: "Loaded model does not report vision support; image/video attachments may be ignored." });
-  const composerInput = h("textarea", { id: "agent-composer-input", name: "content", rows: "3", className: "input chat-composer-input", placeholder: "Ask anything… type / for skills & MCP tools, @ for files & chats" });
+  const composerInput = h("textarea", { id: "agent-composer-input", name: "content", rows: "3", className: "input chat-composer-input", placeholder: DEFAULT_COMPOSER_PLACEHOLDER });
   const fileInput = h("input", { id: "agent-file-input", type: "file", accept: "image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm", multiple: true, hidden: true });
   const composerStatusEl = h("span", { id: "agent-composer-status", className: "panel-sub mono", text: "Ready" });
   const effortSelect = h("select", { id: "agent-effort-select", name: "reasoning_effort", className: "select select-sm" }, EFFORT_CHOICES.map(([v, t]) => h("option", { value: v, text: t })));
@@ -91,22 +95,16 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       composerInput.value = item.content || "";
       pendingContextRefs = Array.isArray(item.context_refs) ? item.context_refs.slice() : [];
       renderContextChips();
+      persistActiveDraft();
       composerInput.focus();
     },
   });
 
   const composerForm = h(
-    "form",
-    { id: "agent-composer-form", className: "agent-composer", "aria-label": "Agent message composer" },
-    queueTray.el,
-    contextChipsEl,
-    attachmentsStripEl,
-    visionWarnEl,
-    h("label", { for: "agent-composer-input", className: "sr-only", text: "Message Agent" }),
-    composerInput,
-    h(
-      "div",
-      { className: "chat-composer-bar" },
+    "form", { id: "agent-composer-form", className: "agent-composer", "aria-label": "Agent message composer" },
+    queueTray.el, contextChipsEl, attachmentsStripEl, visionWarnEl,
+    h("label", { for: "agent-composer-input", className: "sr-only", text: "Message Agent" }), composerInput,
+    h("div", { className: "chat-composer-bar" },
       h("div", { className: "chat-composer-left" }, toolbar.el, fileInput, composerStatusEl),
       h("div", { className: "chat-composer-right" }, h("label", { for: "agent-effort-select", className: "chat-effort-label", text: "Effort" }), effortSelect, stopBtn, sendBtn)
     )
@@ -133,12 +131,10 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     jumpApprovalBtn.hidden = cardRect.bottom > viewRect.top + 16 && cardRect.top < viewRect.bottom - 16;
   }
 
-  const onWheel = (ev) => { if (ev.deltaY < 0) { autoFollowScroll = false; updateStickyIndicators(); } };
-  const onScroll = () => { if (isNearBottom()) autoFollowScroll = true; updateStickyIndicators(); };
-  transcriptEl.addEventListener("wheel", onWheel, { passive: true });
-  transcriptEl.addEventListener("scroll", onScroll, { passive: true });
-  scrollBottomBtn.addEventListener("click", () => { scrollToBottom(); updateStickyIndicators(); });
-  jumpApprovalBtn.addEventListener("click", () => {
+  listen(transcriptEl, "wheel", (ev) => { if (ev.deltaY < 0) { autoFollowScroll = false; updateStickyIndicators(); } }, { passive: true });
+  listen(transcriptEl, "scroll", () => { if (isNearBottom()) autoFollowScroll = true; updateStickyIndicators(); }, { passive: true });
+  listen(scrollBottomBtn, "click", () => { scrollToBottom(); updateStickyIndicators(); });
+  listen(jumpApprovalBtn, "click", () => {
     const card = transcriptEl.querySelector(".agent-approval-card.is-pending");
     if (!card) return;
     card.scrollIntoView({ behavior: "auto", block: "center" });
@@ -153,7 +149,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       contextChipsEl,
       pendingContextRefs.map((ref, idx) => h("span", { className: `agent-inline-chip is-${ref.kind}` }, ref.label, h("button", {
         type: "button", className: "agent-context-chip-x", "aria-label": `Remove ${ref.label}`, text: "×",
-        on: { click: () => { pendingContextRefs = pendingContextRefs.filter((_, i) => i !== idx); renderContextChips(); updateComposerState(store.getState()); } },
+        on: { click: () => { pendingContextRefs = pendingContextRefs.filter((_, i) => i !== idx); renderContextChips(); persistActiveDraft(); updateComposerState(store.getState()); } },
       })))
     );
   }
@@ -163,8 +159,25 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     if (!pendingContextRefs.some((r) => r.kind === ref.kind && r.label === ref.label)) {
       pendingContextRefs.push(ref);
       renderContextChips();
+      persistActiveDraft();
       updateComposerState(store.getState());
     }
+  }
+
+  const applyDraft = (d) => {
+    composerInput.value = d?.text || "";
+    pendingAttachments = Array.isArray(d?.attachments) ? d.attachments.slice() : [];
+    pendingContextRefs = Array.isArray(d?.refs) ? d.refs.slice() : [];
+    renderAttachmentsStrip(); renderContextChips();
+  };
+  const persistActiveDraft = () => {
+    const id = draftStore.getCurrentSessionId() || store.getState().activeSessionId;
+    if (id) draftStore.save(id, composerInput.value, pendingAttachments, pendingContextRefs);
+  };
+  function syncDraftSession(state) {
+    const next = draftStore.switchSession(state.activeSessionId, { text: composerInput.value, attachments: pendingAttachments, refs: pendingContextRefs });
+    if (!next) return;
+    palettes.close(); composerInput.placeholder = DEFAULT_COMPOSER_PLACEHOLDER; applyDraft(next);
   }
 
   palettes = createComposerPalettes(composerWrap, composerInput, store, api, {
@@ -181,18 +194,19 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     },
     onCommand: (cmd) => {
       composerInput.value = "";
+      persistActiveDraft();
       handleSlashCommand(cmd, {
         store, api, bridge, callbacks, palettes, composerInput,
         onToggleWeb: () => runToolbarToggle("web", toggleSessionWebAccess),
         onTogglePlan: () => runToolbarToggle("plan", toggleSessionPlanMode),
         onEnableGoal: () => runToolbarToggle("goal", activateGoalMode),
         onToggleAutopilot: () => runToolbarToggle("autopilot", toggleSessionAutopilot),
-        clearRefs: () => { pendingContextRefs = []; renderContextChips(); updateComposerState(store.getState()); },
+        clearRefs: () => { pendingContextRefs = []; renderContextChips(); persistActiveDraft(); updateComposerState(store.getState()); },
       });
     },
   });
 
-  composerInput.addEventListener("input", () => palettes.handleInput());
+  listen(composerInput, "input", () => { palettes.handleInput(); persistActiveDraft(); });
 
   function updateVisionWarning(state) {
     const caps = state.dashboard?.model?.capabilities;
@@ -203,24 +217,29 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     updateVisionWarning(store.getState());
     attachmentsStripEl.hidden = pendingAttachments.length === 0;
     if (pendingAttachments.length === 0) { attachmentsStripEl.replaceChildren(); return; }
-    replaceContent(attachmentsStripEl, pendingAttachments.map((att, idx) => h("span", { className: "agent-attachment-chip mono" }, `${att.name} (${formatBytes(att.size)})`, h("button", { type: "button", className: "agent-attachment-remove", "aria-label": `Remove attachment ${att.name}`, text: "×", on: { click: () => { pendingAttachments = pendingAttachments.filter((_, i) => i !== idx); renderAttachmentsStrip(); } } }))));
+    replaceContent(attachmentsStripEl, pendingAttachments.map((att, idx) => h("span", { className: "agent-attachment-chip mono" }, `${att.name} (${formatBytes(att.size)})`, h("button", { type: "button", className: "agent-attachment-remove", "aria-label": `Remove attachment ${att.name}`, text: "×", on: { click: () => { pendingAttachments = pendingAttachments.filter((_, i) => i !== idx); persistActiveDraft(); renderAttachmentsStrip(); } } }))));
   }
 
   async function addFiles(fileList) {
-    pendingAttachments = await collectMediaAttachments(fileList, pendingAttachments, bridge);
+    const targetId = store.getState().activeSessionId;
+    const base = targetId && targetId !== draftStore.getCurrentSessionId() ? draftStore.get(targetId).attachments : pendingAttachments;
+    const next = await collectMediaAttachments(fileList, base, bridge);
+    if (targetId && store.getState().activeSessionId !== targetId) {
+      const stored = draftStore.get(targetId);
+      draftStore.save(targetId, stored.text, next, stored.refs);
+      return;
+    }
+    pendingAttachments = next;
+    persistActiveDraft();
     renderAttachmentsStrip();
   }
 
-  const onFileChange = async () => { await addFiles(fileInput.files); fileInput.value = ""; };
-  const onPaste = async (ev) => { if (ev.clipboardData?.files?.length) { ev.preventDefault(); await addFiles(ev.clipboardData.files); } };
-  const onDragOver = (ev) => { if (ev.dataTransfer?.types?.includes("Files")) ev.preventDefault(); };
-  const onDrop = async (ev) => { if (ev.dataTransfer?.files?.length) { ev.preventDefault(); await addFiles(ev.dataTransfer.files); } };
-  fileInput.addEventListener("change", onFileChange);
-  composerInput.addEventListener("paste", onPaste);
-  composerForm.addEventListener("dragover", onDragOver);
-  composerForm.addEventListener("drop", onDrop);
+  listen(fileInput, "change", async () => { await addFiles(fileInput.files); fileInput.value = ""; });
+  listen(composerInput, "paste", async (ev) => { if (ev.clipboardData?.files?.length) { ev.preventDefault(); await addFiles(ev.clipboardData.files); } });
+  listen(composerForm, "dragover", (ev) => { if (ev.dataTransfer?.types?.includes("Files")) ev.preventDefault(); });
+  listen(composerForm, "drop", async (ev) => { if (ev.dataTransfer?.files?.length) { ev.preventDefault(); await addFiles(ev.dataTransfer.files); } });
 
-  const onEffortChange = async () => {
+  listen(effortSelect, "change", async () => {
     const session = store.getState().activeSession;
     if (!session) return;
     const prev = session.params?.reasoning_effort || "inherit";
@@ -233,10 +252,9 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       effortSelect.value = prev;
       bridge?.showToast?.(err?.message || "Failed to update reasoning effort.", true);
     }
-  };
-  effortSelect.addEventListener("change", onEffortChange);
+  });
 
-  const onStopClick = async () => {
+  listen(stopBtn, "click", async () => {
     const session = store.getState().activeSession;
     if (!session || stopping) return;
     stopping = true;
@@ -250,32 +268,30 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       stopping = false;
       stopBtn.removeAttribute("aria-disabled");
     }
-  };
-  stopBtn.addEventListener("click", onStopClick);
+  });
 
   function submitComposer(queueMode = "queue") {
-    if (sending) return;
+    const sid = store.getState().activeSessionId;
+    if (!sid || sendingSessionIds.has(sid)) return;
     return submitComposerOrQueue({
       store, api, bridge, callbacks, composerInput, queueMode,
       getDraft: () => ({ text: composerInput.value.trim(), attachments: pendingAttachments.slice(), refs: pendingContextRefs.slice() }),
-      clearDraft: () => { composerInput.value = ""; pendingAttachments = []; pendingContextRefs = []; renderAttachmentsStrip(); renderContextChips(); },
-      restoreDraft: (t, a, r) => { composerInput.value = t; pendingAttachments = a; pendingContextRefs = r; renderAttachmentsStrip(); renderContextChips(); },
-      setSending: (v) => { sending = v; },
-      setAutoFollow: (v) => { autoFollowScroll = v; },
+      clearDraft: () => { draftStore.clear(sid); if (sid === draftStore.getCurrentSessionId()) applyDraft({ text: "", attachments: [], refs: [] }); },
+      restoreDraft: (t, a, r) => { draftStore.save(sid, t, a, r); if (sid === draftStore.getCurrentSessionId()) applyDraft({ text: t, attachments: a, refs: r }); },
+      setSending: (v) => (v ? sendingSessionIds.add(sid) : sendingSessionIds.delete(sid)),
+      setAutoFollow: (v) => { if (store.getState().activeSessionId === sid) autoFollowScroll = v; },
       updateComposer: updateComposerState,
     });
   }
 
-  const onFormSubmit = (ev) => { ev.preventDefault(); submitComposer("queue"); };
-  const onComposerKeydown = (ev) => {
+  listen(composerForm, "submit", (ev) => { ev.preventDefault(); submitComposer("queue"); });
+  listen(composerInput, "keydown", (ev) => {
     if (palettes.handleKeydown(ev)) return;
     if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229 && !ev.shiftKey) {
       ev.preventDefault();
       submitComposer((ev.metaKey || ev.ctrlKey) ? "steer" : "queue");
     }
-  };
-  composerForm.addEventListener("submit", onFormSubmit);
-  composerInput.addEventListener("keydown", onComposerKeydown);
+  });
 
   function buildToolCardOpts(state) {
     return {
@@ -309,7 +325,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     if (undoingTurn) return;
     await executeUndoLastTurn({
       api, store, bridge, rootEl: callbacks.rootEl, composerInput, callbacks,
-      setRefs: (refs) => { pendingContextRefs = refs; renderContextChips(); },
+      setRefs: (refs) => { pendingContextRefs = refs; renderContextChips(); persistActiveDraft(); },
       setBusy: (b) => { undoingTurn = b; if (!b) updateComposerState(store.getState()); },
     });
   }
@@ -425,7 +441,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     sendBtn.hidden = false;
     sendBtn.textContent = isActiveTurn ? "Queue" : "Send";
     sendBtn.title = isActiveTurn ? "Enter to queue · ⌘+Enter to steer after current tool" : "Send message";
-    sendBtn.disabled = !session || sending;
+    sendBtn.disabled = !session || sendingSessionIds.has(session.id);
     effortSelect.disabled = !session;
     effortSelect.value = session?.params?.reasoning_effort || "inherit";
     toolbar.update({ session, settings: state.settings, presets: state.presets });
@@ -437,6 +453,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       if (reason === "dashboard") { updateVisionWarning(state); return; }
       if (reason === "delta") { if (!rafId) rafId = window.requestAnimationFrame(() => { rafId = 0; patchLiveTurnInPlace(store.getState()); }); return; }
       if (reason === "tool-output") { if (!toolOutputRafId) toolOutputRafId = window.requestAnimationFrame(() => { toolOutputRafId = 0; patchLiveToolOutputsInPlace(store.getState()); }); return; }
+      syncDraftSession(state);
       updateComposerState(state);
       sessionPanels.update(state, reason);
       if (reason === "init" || reason === "hydrate" || reason === "session" || reason === "queue") queueTray.update(state);
@@ -457,28 +474,25 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     prefillFromSmokeProbe(promptText, probeRaw) {
       const summary = probeRaw ? `\n\n---\nSmoke Probe Output:\n${String(probeRaw).slice(0, 1200)}` : "";
       composerInput.value = `${String(promptText || "").trim()}${summary}`.trim();
+      persistActiveDraft();
       composerInput.focus();
+    },
+    clearSessionDraft(ids) {
+      if (draftStore.drop(ids)) applyDraft({ text: "", attachments: [], refs: [] });
     },
     focusComposer: () => composerInput.focus(),
     destroy() {
       window.cancelAnimationFrame(rafId);
       window.cancelAnimationFrame(toolOutputRafId);
       window.clearInterval(elapsedTimerId);
+      draftStore.reset();
       for (const fn of approvalCardCleanups) fn();
       approvalCardCleanups = [];
       palettes.destroy();
       toolbar.destroy();
       queueTray.destroy();
-      transcriptEl.removeEventListener("wheel", onWheel);
-      transcriptEl.removeEventListener("scroll", onScroll);
-      fileInput.removeEventListener("change", onFileChange);
-      composerInput.removeEventListener("paste", onPaste);
-      composerInput.removeEventListener("keydown", onComposerKeydown);
-      composerForm.removeEventListener("dragover", onDragOver);
-      composerForm.removeEventListener("drop", onDrop);
-      composerForm.removeEventListener("submit", onFormSubmit);
-      effortSelect.removeEventListener("change", onEffortChange);
-      stopBtn.removeEventListener("click", onStopClick);
+      for (const fn of listenerCleanups) fn();
+      listenerCleanups.length = 0;
       container.replaceChildren();
     },
   };

@@ -66,6 +66,7 @@ func TestAssetsManifestAndOfflineInvariants(t *testing.T) {
 		"js/components/approval-card.js",
 		"js/components/context-meter.js",
 		"js/components/settings-drawer.js",
+		"js/components/composer-drafts.js",
 		"js/components/transcript.js",
 	}
 	for _, rel := range expectedAssets {
@@ -159,6 +160,13 @@ func TestHandlerServesHardenedAssets(t *testing.T) {
 			name:     "nested component JS GET",
 			method:   http.MethodGet,
 			path:     "/ui/agent/js/components/tool-card.js",
+			wantCode: http.StatusOK,
+			wantType: "application/javascript; charset=utf-8",
+		},
+		{
+			name:     "composer drafts JS GET",
+			method:   http.MethodGet,
+			path:     "/ui/agent/js/components/composer-drafts.js",
 			wantCode: http.StatusOK,
 			wantType: "application/javascript; charset=utf-8",
 		},

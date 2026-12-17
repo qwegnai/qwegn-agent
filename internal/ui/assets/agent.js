@@ -233,11 +233,14 @@ export function mountAgentApp(rootEl, bridge = {}) {
       if (isProj) {
         const resp = await api.deleteProject(id, true);
         if (destroyed) return;
+        const deletedIds = new Set([...(resp?.deleted_session_ids || []), ...st.sessions.filter((s) => s.project_id === id).map((s) => s.id)]);
+        transcript.clearSessionDraft(Array.from(deletedIds));
         store.removeProject(id, resp?.deleted_session_ids || []);
         announce(rootEl, `Project ${item.name || ""} deleted`);
       } else {
         await api.deleteSession(id, true);
         if (destroyed) return;
+        transcript.clearSessionDraft(id);
         store.removeSession(id);
         announce(rootEl, "Session deleted");
       }

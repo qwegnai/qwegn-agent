@@ -73,8 +73,10 @@ export async function submitComposerOrQueue(opts) {
     }
     const tempId = makeClientId("opt");
     clearDraft();
-    store.addOptimisticUserMessage(tempId, text, draft.attachments, draft.refs);
-    setAutoFollow(true);
+    if (store.getState().activeSessionId === session.id) {
+      store.addOptimisticUserMessage(tempId, text, draft.attachments, draft.refs);
+      setAutoFollow(true);
+    }
     const resp = await api.submitTurn(session.id, {
       content: text,
       attachments: draft.attachments.map((a) => ({ mime: a.mime, name: a.name, data_base64: a.data_base64 })),
@@ -82,7 +84,9 @@ export async function submitComposerOrQueue(opts) {
       idempotency_key: makeClientId("turn"),
     });
     if (resp?.session_title) store.upsertSessionSummary({ id: session.id, title: resp.session_title });
-    store.reconcileOptimisticMessage(tempId, resp?.user_message || null);
+    if (store.getState().activeSessionId === session.id) {
+      store.reconcileOptimisticMessage(tempId, resp?.user_message || null);
+    }
   } catch (err) {
     restoreDraft(draft.text, draft.attachments, draft.refs);
     const msg = err?.message || "Failed to send message.";
