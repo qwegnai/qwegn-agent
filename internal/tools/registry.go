@@ -26,19 +26,22 @@ type Tool interface {
 type RegistryDeps struct {
 	Runner        sandbox.Runner
 	Blobs         BlobStore
+	Plans         PlanStore
 	MCP           MCPCaller
+	MCPSearch     MCPSearcher
 	Screener      ScreenClient
 	WebHTTPClient *http.Client
 }
 
 // Registry owns the 8 deterministic v1.0 tools plus on-demand MCP catalog invocation.
 type Registry struct {
-	order    []string
-	byName   map[string]Tool
-	frozen   []engine.ToolDef
-	blobs    BlobStore
-	screener ScreenClient
-	mcp      MCPCaller
+	order     []string
+	byName    map[string]Tool
+	frozen    []engine.ToolDef
+	blobs     BlobStore
+	screener  ScreenClient
+	mcp       MCPCaller
+	mcpSearch MCPSearcher
 }
 
 type builtinTool struct {
@@ -116,13 +119,21 @@ func NewRegistry(deps RegistryDeps) (*Registry, error) {
 		},
 	}
 
+	searcher := deps.MCPSearch
+	if searcher == nil {
+		if ms, ok := deps.MCP.(MCPSearcher); ok {
+			searcher = ms
+		}
+	}
+
 	r := &Registry{
-		order:    make([]string, 0, len(list)),
-		byName:   make(map[string]Tool, len(list)+1),
-		frozen:   make([]engine.ToolDef, 0, len(list)),
-		blobs:    deps.Blobs,
-		screener: deps.Screener,
-		mcp:      deps.MCP,
+		order:     make([]string, 0, len(list)),
+		byName:    make(map[string]Tool, len(list)+8),
+		frozen:    make([]engine.ToolDef, 0, len(list)),
+		blobs:     deps.Blobs,
+		screener:  deps.Screener,
+		mcp:       deps.MCP,
+		mcpSearch: searcher,
 	}
 	for _, t := range list {
 		r.order = append(r.order, t.Name())
@@ -130,6 +141,11 @@ func NewRegistry(deps RegistryDeps) (*Registry, error) {
 		r.frozen = append(r.frozen, t.Definition())
 	}
 	r.byName["call_mcp_tool"] = newGenericMCPBridgeTool(deps.MCP)
+	r.byName["load_skill"] = newLoadSkillTool()
+	r.byName["update_plan"] = newUpdatePlanTool(deps.Plans)
+	r.byName["ask_user"] = newAskUserTool()
+	r.byName["search_mcp_tools"] = newSearchMCPTool(searcher)
+	r.byName["delegate_task"] = newDelegateTaskTool()
 	for _, wt := range buildWebTools(deps.WebHTTPClient) {
 		r.byName[wt.Name()] = wt
 	}
@@ -172,6 +188,30 @@ func WebToolDefs() []engine.ToolDef {
 		webFetchToolDef(),
 		downloadFileToolDef(),
 	}
+}
+
+// PlanningToolDefs returns the structured planning and human-in-the-loop tool definitions
+// appended deterministically after the frozen 8-tool prefix.
+func PlanningToolDefs() []engine.ToolDef {
+	return []engine.ToolDef{
+		updatePlanToolDef(),
+		askUserToolDef(),
+	}
+}
+
+// SearchMCPToolsDef returns the deferred MCP catalog search schema.
+func SearchMCPToolsDef() engine.ToolDef {
+	return searchMCPToolsDef()
+}
+
+// DelegateTaskToolDef returns the subagent/DAG orchestration tool schema.
+func DelegateTaskToolDef() engine.ToolDef {
+	return delegateTaskToolDef()
+}
+
+// HasMCPSearch reports whether an MCP catalog searcher is wired into the registry.
+func (r *Registry) HasMCPSearch() bool {
+	return r.mcpSearch != nil
 }
 
 // CallMCPToolDef returns the on-demand schema for invoking any connected external or catalog MCP tool.
@@ -273,7 +313,7 @@ func runShellToolDef() engine.ToolDef {
 		Function: engine.ToolFunction{
 			Name:        "run_shell",
 			Description: "Run a POSIX shell command inside a network-isolated macOS Seatbelt sandbox rooted at the workspace.",
-			Parameters:  json.RawMessage(`{"type":"object","required":["command"],"properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"additionalProperties":false}`),
+			Parameters:  json.RawMessage(`{"type":"object","required":["command"],"properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional shorter timeout cap in seconds; omit to use the user's configured Tool Timeout setting."}},"additionalProperties":false}`),
 		},
 	}
 }

@@ -75,3 +75,45 @@ func TestRunShell_TimeoutClampingAndErrorCode(t *testing.T) {
 		t.Errorf("missing tag in output: %q", string(out.Raw))
 	}
 }
+
+func TestRunShell_UsesConfiguredTimeoutWhenOmittedAndHintsSmallerExplicitCap(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	jail, err := sandbox.OpenWorkspaceJail(wsDir, filepath.Join(tmp, "scratch", testUUIDv7), filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("OpenWorkspaceJail: %v", err)
+	}
+	defer func() { _ = jail.Close() }()
+
+	runner := &fakeRunner{res: sandbox.ShellResult{ExitCode: 0}}
+	env := ExecEnv{
+		SessionID:     testUUIDv7,
+		WorkspaceRoot: jail.WorkspacePath(),
+		AgentDataDir:  filepath.Join(tmp, "qwg"),
+		RealHomeDir:   "/Users/alice",
+		Jail:          jail,
+		ToolTimeout:   300 * time.Second,
+	}
+
+	if _, err := executeRunShell(t.Context(), runner, env, json.RawMessage(`{"command":"sleep 1"}`)); err != nil {
+		t.Fatalf("executeRunShell omitted timeout: %v", err)
+	}
+	if runner.lastReq.Timeout != 300*time.Second {
+		t.Fatalf("expected omitted timeout_seconds to use 300s ToolTimeout, got %s", runner.lastReq.Timeout)
+	}
+
+	runner.res = sandbox.ShellResult{ExitCode: -1, ErrorCode: "TIMEOUT"}
+	runner.err = sandbox.ErrTimeout
+	out, err := executeRunShell(t.Context(), runner, env, json.RawMessage(`{"command":"sleep 90","timeout_seconds":60}`))
+	if !errors.Is(err, sandbox.ErrTimeout) {
+		t.Fatalf("expected ErrTimeout, got %v", err)
+	}
+	if !strings.Contains(string(out.Raw), "omit timeout_seconds to use the configured 300s tool timeout") {
+		t.Fatalf("expected timeout hint in output, got %q", string(out.Raw))
+	}
+}

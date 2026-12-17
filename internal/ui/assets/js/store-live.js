@@ -60,3 +60,107 @@ export function rebuildRecentWorkspaces(state) {
   state.recentWorkspaces = next.slice(0, 16);
   return prev.length !== state.recentWorkspaces.length || prev.some((v, i) => v !== state.recentWorkspaces[i]);
 }
+
+export function clearPlanAndQuestions(state) {
+  state.plan = null;
+  state.queue = [];
+  state.questionsById = new Map();
+  state.subagents = [];
+  state.agentEdges = [];
+}
+
+export function hydratePlanAndQuestions(state, detail) {
+  state.plan = detail?.plan ? { ...detail.plan, items: Array.isArray(detail.plan.items) ? detail.plan.items.slice() : [] } : null;
+  state.queue = Array.isArray(detail?.queue) ? detail.queue.map((q) => ({ ...q })) : [];
+  const qs = Array.isArray(detail?.pending_questions) ? detail.pending_questions : [];
+  state.questionsById = new Map(qs.map((q) => [q.id, { ...q }]));
+  state.subagents = Array.isArray(detail?.subagents) ? detail.subagents.map((r) => ({ ...r })) : [];
+  state.agentEdges = Array.isArray(detail?.agent_edges) ? detail.agent_edges.map((e) => ({ ...e })) : [];
+}
+
+export function applyPlanSse(state, data) {
+  if (!data?.plan) return;
+  state.plan = { ...data.plan, items: Array.isArray(data.plan.items) ? data.plan.items.slice() : [] };
+}
+
+export function applyQuestionSse(state, eventName, data, upsertSessionSummary) {
+  if (eventName === "question.requested" && data?.question?.id) {
+    state.questionsById.set(data.question.id, { ...data.question });
+    if (state.activeSession) {
+      state.activeSession = { ...state.activeSession, status: "awaiting_approval" };
+      upsertSessionSummary(state.activeSession, true);
+    }
+    return;
+  }
+  if (eventName === "question.resolved" && data?.question_id && state.questionsById.has(data.question_id)) {
+    const prev = state.questionsById.get(data.question_id);
+    state.questionsById.set(data.question_id, {
+      ...prev,
+      status: data.status || prev.status,
+      answer: data.answer ?? prev.answer,
+      selected_option: data.selected_option ?? prev.selected_option,
+      answered_at: data.answered_at || new Date().toISOString(),
+    });
+    if (state.activeSession?.status === "awaiting_approval" && state.liveTurn) {
+      const pendingQ = Array.from(state.questionsById.values()).some((q) => (q.status || "pending") === "pending");
+      const pendingA = Array.from(state.approvalsById.values()).some((a) => (a.decision || "pending") === "pending");
+      if (!pendingQ && !pendingA) {
+        state.activeSession = { ...state.activeSession, status: "running" };
+        upsertSessionSummary(state.activeSession, true);
+      }
+    }
+  }
+}
+
+export function applySubagentSse(state, eventName, data) {
+  if (eventName === "subagent.started") {
+    const incoming = Array.isArray(data?.runs) ? data.runs : [];
+    const byId = new Map((state.subagents || []).map((r) => [r.id, r]));
+    for (const r of incoming) if (r?.id) byId.set(r.id, { ...r });
+    state.subagents = Array.from(byId.values());
+    const edges = Array.isArray(data?.edges) ? data.edges : [];
+    const edgeById = new Map((state.agentEdges || []).map((e) => [e.id, e]));
+    for (const e of edges) if (e?.id) edgeById.set(e.id, { ...e });
+    state.agentEdges = Array.from(edgeById.values());
+    return;
+  }
+  if (eventName === "subagent.progress" && data?.subagent_id) {
+    state.subagents = (state.subagents || []).map((r) =>
+      r.id === data.subagent_id ? { ...r, status: data.status || "running", steps_used: data.step ?? r.steps_used } : r
+    );
+    return;
+  }
+  if (eventName === "subagent.completed" && data?.run?.id) {
+    const idx = (state.subagents || []).findIndex((r) => r.id === data.run.id);
+    if (idx >= 0) {
+      state.subagents[idx] = { ...state.subagents[idx], ...data.run };
+      state.subagents = state.subagents.slice();
+    } else {
+      state.subagents = [...(state.subagents || []), { ...data.run }];
+    }
+  }
+}
+
+export function applyQueueSse(state, data) {
+  state.queue = Array.isArray(data?.queue) ? data.queue.map((q) => ({ ...q })) : [];
+}
+
+export function applyMessageCreatedSse(state, data) {
+  const msg = data?.message;
+  if (!msg?.id) return;
+  if (!state.messages.some((m) => m.id === msg.id)) {
+    state.messages = [...state.messages, { ...msg }];
+  }
+}
+
+export function syncActiveSessionFromSettings(state, settings, upsertSessionSummary) {
+  if (!state.activeSession || !settings?.ergonomic) return false;
+  const isAp = Boolean(state.activeSession.params?.autopilot || state.activeSession.params?.goal_mode);
+  state.activeSession = {
+    ...state.activeSession,
+    compaction_threshold_ratio: settings.ergonomic.compaction_threshold_ratio ?? state.activeSession.compaction_threshold_ratio,
+    max_steps: isAp ? state.activeSession.max_steps : (settings.ergonomic.max_steps_per_turn ?? state.activeSession.max_steps),
+  };
+  upsertSessionSummary(state.activeSession, true);
+  return true;
+}

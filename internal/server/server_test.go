@@ -155,6 +155,103 @@ func (f *fakeLoop) ResolveApproval(ctx context.Context, approvalID string, decis
 	return f.st.ResolveApproval(ctx, approvalID, decision, time.Now().UTC())
 }
 
+func (f *fakeLoop) AnswerQuestion(ctx context.Context, questionID, answer, selectedOption string) (store.UserQuestion, error) {
+	q, err := f.st.GetUserQuestion(ctx, questionID)
+	if err != nil {
+		return store.UserQuestion{}, err
+	}
+	ans := strings.TrimSpace(answer)
+	sel := strings.TrimSpace(selectedOption)
+	if sel != "" && len(q.Options) > 0 && !slices.Contains(q.Options, sel) {
+		return store.UserQuestion{}, loop.ErrInvalidQuestionAnswer
+	}
+	if !q.AllowFreeform && len(q.Options) > 0 && sel == "" {
+		if slices.Contains(q.Options, ans) {
+			sel = ans
+		} else {
+			return store.UserQuestion{}, loop.ErrInvalidQuestionAnswer
+		}
+	}
+	if ans == "" && sel != "" {
+		ans = sel
+	}
+	if ans == "" {
+		return store.UserQuestion{}, loop.ErrInvalidQuestionAnswer
+	}
+	return f.st.AnswerUserQuestion(ctx, questionID, ans, sel, time.Now().UTC())
+}
+
+func (f *fakeLoop) StopSubagent(ctx context.Context, runID string) (store.AgentRun, error) {
+	run, err := f.st.GetAgentRun(ctx, runID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.AgentRun{}, loop.ErrSubagentNotFound
+		}
+		return store.AgentRun{}, err
+	}
+	if run.Status == store.AgentRunQueued || run.Status == store.AgentRunRunning {
+		now := time.Now().UTC()
+		msg := "stopped by user"
+		run.Status = store.AgentRunCancelled
+		run.ErrorText = &msg
+		run.FinishedAt = &now
+		_ = f.st.UpdateAgentRun(ctx, run)
+	}
+	return run, nil
+}
+
+func (f *fakeLoop) MergeSubagent(ctx context.Context, runID string, force bool) (store.AgentRun, loop.SubagentMergeDTO, error) {
+	run, err := f.st.GetAgentRun(ctx, runID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.AgentRun{}, loop.SubagentMergeDTO{}, loop.ErrSubagentNotFound
+		}
+		return store.AgentRun{}, loop.SubagentMergeDTO{}, err
+	}
+	if run.WorktreePath == "" {
+		return store.AgentRun{}, loop.SubagentMergeDTO{}, loop.ErrNoWorktree
+	}
+	if run.WorktreePath == "conflict" && !force {
+		return store.AgentRun{}, loop.SubagentMergeDTO{}, &loop.WorktreeConflictError{Conflicts: []string{"seed.txt"}}
+	}
+	run.WorktreePath = ""
+	_ = f.st.UpdateAgentRun(ctx, run)
+	return run, loop.SubagentMergeDTO{Created: []string{}, Modified: []string{"seed.txt"}, Deleted: []string{}}, nil
+}
+
+func (f *fakeLoop) DiscardSubagent(ctx context.Context, runID string) (store.AgentRun, error) {
+	run, err := f.st.GetAgentRun(ctx, runID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.AgentRun{}, loop.ErrSubagentNotFound
+		}
+		return store.AgentRun{}, err
+	}
+	run.WorktreePath = ""
+	_ = f.st.UpdateAgentRun(ctx, run)
+	return run, nil
+}
+
+func (f *fakeLoop) SubagentDiff(ctx context.Context, runID string) (loop.SubagentDiffDTO, error) {
+	run, err := f.st.GetAgentRun(ctx, runID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return loop.SubagentDiffDTO{}, loop.ErrSubagentNotFound
+		}
+		return loop.SubagentDiffDTO{}, err
+	}
+	if run.WorktreePath == "" {
+		return loop.SubagentDiffDTO{SubagentID: runID, Created: []string{}, Modified: []string{}, Deleted: []string{}}, nil
+	}
+	return loop.SubagentDiffDTO{
+		SubagentID:  runID,
+		Created:     []string{"new.go"},
+		Modified:    []string{"seed.txt"},
+		Deleted:     []string{},
+		DiffUnified: "--- a/seed.txt\n+++ b/seed.txt\n@@ -1 +1 @@\n-old\n+new\n",
+	}, nil
+}
+
 func (f *fakeLoop) UndoToolRun(_ context.Context, toolRunID string, force bool) (loop.UndoResult, error) {
 	if f.undoErr != nil {
 		return loop.UndoResult{}, f.undoErr
@@ -236,9 +333,27 @@ func (f *fakeLoop) SessionSnapshot(ctx context.Context, sessionID string) (loop.
 	if err != nil {
 		return loop.SessionSnapshot{}, err
 	}
-	aps, err := f.st.ListPendingApprovals(ctx, sessionID)
+	aps, err := f.st.ListPendingApprovalsForSubtree(ctx, sessionID)
 	if err != nil {
 		return loop.SessionSnapshot{}, err
+	}
+	qs, err := f.st.ListPendingUserQuestions(ctx, sessionID)
+	if err != nil {
+		return loop.SessionSnapshot{}, err
+	}
+	subs, err := f.st.ListAgentRuns(ctx, sessionID)
+	if err != nil {
+		return loop.SessionSnapshot{}, err
+	}
+	edges, err := f.st.ListAgentEdges(ctx, sessionID)
+	if err != nil {
+		return loop.SessionSnapshot{}, err
+	}
+	var planPtr *store.SessionPlan
+	if pl, ok, pErr := f.st.GetSessionPlan(ctx, sessionID); pErr != nil {
+		return loop.SessionSnapshot{}, pErr
+	} else if ok {
+		planPtr = &pl
 	}
 	comps, err := f.st.ListCompactions(ctx, sessionID)
 	if err != nil {
@@ -250,6 +365,10 @@ func (f *fakeLoop) SessionSnapshot(ctx context.Context, sessionID string) (loop.
 		PartsByMessage:   parts,
 		ToolRuns:         runs,
 		PendingApprovals: aps,
+		PendingQuestions: qs,
+		Plan:             planPtr,
+		Subagents:        subs,
+		AgentEdges:       edges,
 		Compactions:      comps,
 		SnapshotSeq:      snapSeq,
 		RingOldestSeq:    oldest,
@@ -844,5 +963,207 @@ func TestValidateWorkspaceTildeVaultRoot(t *testing.T) {
 	_ = wsResp.Body.Close()
 	if wsResp.StatusCode != http.StatusOK || wsOut["agent_allowed"] != true || wsOut["vault_authorized"] != true {
 		t.Fatalf("expected tilde vault root ~/Developer/ai to authorize %q, got %v", subRepo, wsOut)
+	}
+}
+
+func TestSessionPlanSnapshotAndAnswerQuestionRoute(t *testing.T) {
+	t.Parallel()
+	env := newServerTestEnv(t, 4)
+
+	createResp := env.doReq(t, http.MethodPost, "/v1/agent/sessions", `{"title":"PlanQ","approval_mode":"read-only"}`, nil)
+	var created struct {
+		Session struct {
+			ID string `json:"id"`
+		} `json:"session"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&created)
+	_ = createResp.Body.Close()
+	sessID := created.Session.ID
+
+	if _, err := env.st.UpsertSessionPlan(t.Context(), store.SessionPlan{
+		SessionID: sessID,
+		Title:     "Rollout",
+		Items:     []store.PlanItem{{ID: "1", Title: "Verify", Status: store.PlanItemInProgress}},
+	}); err != nil {
+		t.Fatalf("UpsertSessionPlan: %v", err)
+	}
+	msg, _ := env.st.AppendMessage(t.Context(), store.Message{SessionID: sessID, Role: store.RoleAssistant}, nil)
+	tr1, _ := env.st.CreateToolRun(t.Context(), store.ToolRun{
+		ToolCallID: "call_q_srv", SessionID: sessID, MessageID: msg.ID,
+		ToolName: "ask_user", ArgsJSON: `{"question":"Approve?"}`, GuardVerdict: store.GuardVerdictSkipped,
+		Status: store.ToolRunRunning,
+	})
+	qActive, err := env.st.CreateUserQuestion(t.Context(), store.UserQuestion{
+		SessionID: sessID, ToolRunID: tr1.ID, Question: "Target env?",
+		Options: []string{"dev", "prod"}, AllowFreeform: false, ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateUserQuestion active: %v", err)
+	}
+	tr2, _ := env.st.CreateToolRun(t.Context(), store.ToolRun{
+		ToolCallID: "call_q_exp", SessionID: sessID, MessageID: msg.ID,
+		ToolName: "ask_user", ArgsJSON: `{"question":"Old?"}`, GuardVerdict: store.GuardVerdictSkipped,
+		Status: store.ToolRunRunning,
+	})
+	qExpired, _ := env.st.CreateUserQuestion(t.Context(), store.UserQuestion{
+		SessionID: sessID, ToolRunID: tr2.ID, Question: "Expired?",
+		AllowFreeform: true, ExpiresAt: time.Now().UTC().Add(-time.Minute),
+	})
+
+	getResp := env.doReq(t, http.MethodGet, "/v1/agent/sessions/"+sessID, "", nil)
+	var snapBody struct {
+		Plan             *loop.PlanDTO      `json:"plan"`
+		PendingQuestions []loop.QuestionDTO `json:"pending_questions"`
+	}
+	_ = json.NewDecoder(getResp.Body).Decode(&snapBody)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || snapBody.Plan == nil || snapBody.Plan.Title != "Rollout" || len(snapBody.PendingQuestions) != 2 {
+		t.Fatalf("unexpected session snapshot plan/questions: status=%d body=%+v", getResp.StatusCode, snapBody)
+	}
+
+	// 404 unknown question
+	r404 := env.doReq(t, http.MethodPost, "/v1/agent/questions/nonexistent/answer", `{"answer":"yes"}`, nil)
+	_ = r404.Body.Close()
+	if r404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", r404.StatusCode)
+	}
+
+	// 400 invalid choice
+	r400 := env.doReq(t, http.MethodPost, "/v1/agent/questions/"+qActive.ID+"/answer", `{"answer":"custom"}`, nil)
+	_ = r400.Body.Close()
+	if r400.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for disallowed freeform, got %d", r400.StatusCode)
+	}
+
+	// 200 valid choice
+	r200 := env.doReq(t, http.MethodPost, "/v1/agent/questions/"+qActive.ID+"/answer", `{"selected_option":"dev"}`, nil)
+	var ansOut struct {
+		Question loop.QuestionDTO `json:"question"`
+	}
+	_ = json.NewDecoder(r200.Body).Decode(&ansOut)
+	_ = r200.Body.Close()
+	if r200.StatusCode != http.StatusOK || ansOut.Question.Status != "answered" || ansOut.Question.SelectedOpt == nil || *ansOut.Question.SelectedOpt != "dev" {
+		t.Fatalf("expected 200 answered, got %d %+v", r200.StatusCode, ansOut)
+	}
+
+	// 409 already resolved
+	r409Dup := env.doReq(t, http.MethodPost, "/v1/agent/questions/"+qActive.ID+"/answer", `{"selected_option":"prod"}`, nil)
+	_ = r409Dup.Body.Close()
+	if r409Dup.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 already answered, got %d", r409Dup.StatusCode)
+	}
+
+	// 409 expired
+	r409Exp := env.doReq(t, http.MethodPost, "/v1/agent/questions/"+qExpired.ID+"/answer", `{"answer":"late"}`, nil)
+	_ = r409Exp.Body.Close()
+	if r409Exp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 expired, got %d", r409Exp.StatusCode)
+	}
+}
+
+func TestSessionSubagentsSnapshotAndStopRoute(t *testing.T) {
+	t.Parallel()
+	env := newServerTestEnv(t, 4)
+
+	cResp := env.doReq(t, http.MethodPost, "/v1/agent/sessions", `{"title":"GraphParent","approval_mode":"sandbox-auto"}`, nil)
+	var created struct {
+		Session struct {
+			ID string `json:"id"`
+		} `json:"session"`
+		Subagents []loop.AgentRunDTO `json:"subagents"`
+	}
+	_ = json.NewDecoder(cResp.Body).Decode(&created)
+	_ = cResp.Body.Close()
+	sessID := created.Session.ID
+
+	child1, _ := env.st.CreateSession(t.Context(), store.Session{Title: "c1", ParentSessionID: &sessID})
+	child2, _ := env.st.CreateSession(t.Context(), store.Session{Title: "c2", ParentSessionID: &sessID})
+	r1, _ := env.st.CreateAgentRun(t.Context(), store.AgentRun{
+		ParentSessionID: sessID, ChildSessionID: child1.ID, NodeKey: "scan",
+		Role: store.AgentRoleResearch, Goal: "Scan", Status: store.AgentRunRunning,
+	})
+	r2, _ := env.st.CreateAgentRun(t.Context(), store.AgentRun{
+		ParentSessionID: sessID, ChildSessionID: child2.ID, NodeKey: "edit",
+		Role: store.AgentRoleCoder, Goal: "Edit", Status: store.AgentRunQueued,
+	})
+	_, _ = env.st.CreateAgentEdge(t.Context(), store.AgentEdge{
+		ParentSessionID: sessID, FromRunID: r1.ID, ToRunID: r2.ID,
+	})
+
+	snapResp := env.doReq(t, http.MethodGet, "/v1/agent/sessions/"+sessID, "", nil)
+	var snapBody struct {
+		Subagents  []loop.AgentRunDTO  `json:"subagents"`
+		AgentEdges []loop.AgentEdgeDTO `json:"agent_edges"`
+	}
+	_ = json.NewDecoder(snapResp.Body).Decode(&snapBody)
+	_ = snapResp.Body.Close()
+	if snapResp.StatusCode != http.StatusOK || len(snapBody.Subagents) != 2 || len(snapBody.AgentEdges) != 1 {
+		t.Fatalf("unexpected subagents snapshot: %d %+v", snapResp.StatusCode, snapBody)
+	}
+
+	s404 := env.doReq(t, http.MethodPost, "/v1/agent/subagents/missing/stop", `{}`, nil)
+	_ = s404.Body.Close()
+	if s404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown subagent stop, got %d", s404.StatusCode)
+	}
+
+	s200 := env.doReq(t, http.MethodPost, "/v1/agent/subagents/"+r1.ID+"/stop", `{}`, nil)
+	var stopOut struct {
+		Subagent loop.AgentRunDTO `json:"subagent"`
+	}
+	_ = json.NewDecoder(s200.Body).Decode(&stopOut)
+	_ = s200.Body.Close()
+	if s200.StatusCode != http.StatusOK || stopOut.Subagent.Status != "cancelled" {
+		t.Fatalf("expected 200 cancelled subagent, got %d %+v", s200.StatusCode, stopOut)
+	}
+
+	// Stage 2 worktree endpoints: diff, merge conflict -> 409, force merge -> 200, discard -> 200.
+	child3, _ := env.st.CreateSession(t.Context(), store.Session{Title: "c3", ParentSessionID: &sessID})
+	wtRun, _ := env.st.CreateAgentRun(t.Context(), store.AgentRun{
+		ParentSessionID: sessID, ChildSessionID: child3.ID, NodeKey: "wt1",
+		Role: store.AgentRoleCoder, Goal: "Patch in worktree", Status: store.AgentRunSucceeded,
+		WorkspaceMode: "worktree", WorktreePath: "conflict",
+	})
+	dResp := env.doReq(t, http.MethodGet, "/v1/agent/subagents/"+wtRun.ID+"/diff", "", nil)
+	var diffBody loop.SubagentDiffDTO
+	_ = json.NewDecoder(dResp.Body).Decode(&diffBody)
+	_ = dResp.Body.Close()
+	if dResp.StatusCode != http.StatusOK || len(diffBody.Modified) != 1 || diffBody.DiffUnified == "" {
+		t.Fatalf("unexpected subagent diff: %d %+v", dResp.StatusCode, diffBody)
+	}
+
+	mConflict := env.doReq(t, http.MethodPost, "/v1/agent/subagents/"+wtRun.ID+"/merge", `{}`, nil)
+	_ = mConflict.Body.Close()
+	if mConflict.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 WORKTREE_CONFLICT, got %d", mConflict.StatusCode)
+	}
+
+	mForce := env.doReq(t, http.MethodPost, "/v1/agent/subagents/"+wtRun.ID+"/merge", `{"force":true}`, nil)
+	var mergeOut struct {
+		Subagent loop.AgentRunDTO      `json:"subagent"`
+		Merged   loop.SubagentMergeDTO `json:"merged"`
+	}
+	_ = json.NewDecoder(mForce.Body).Decode(&mergeOut)
+	_ = mForce.Body.Close()
+	if mForce.StatusCode != http.StatusOK || mergeOut.Subagent.HasWorktree || len(mergeOut.Merged.Modified) != 1 {
+		t.Fatalf("unexpected force merge response: %d %+v", mForce.StatusCode, mergeOut)
+	}
+
+	mEmpty := env.doReq(t, http.MethodPost, "/v1/agent/subagents/"+wtRun.ID+"/merge", `{}`, nil)
+	_ = mEmpty.Body.Close()
+	if mEmpty.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 NO_WORKTREE after merge, got %d", mEmpty.StatusCode)
+	}
+
+	child4, _ := env.st.CreateSession(t.Context(), store.Session{Title: "c4", ParentSessionID: &sessID})
+	wtDiscard, _ := env.st.CreateAgentRun(t.Context(), store.AgentRun{
+		ParentSessionID: sessID, ChildSessionID: child4.ID, NodeKey: "wt2",
+		Role: store.AgentRoleCoder, Goal: "Discardable", Status: store.AgentRunSucceeded,
+		WorkspaceMode: "worktree", WorktreePath: "ready",
+	})
+	discResp := env.doReq(t, http.MethodPost, "/v1/agent/subagents/"+wtDiscard.ID+"/discard", `{}`, nil)
+	_ = discResp.Body.Close()
+	if discResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on discard, got %d", discResp.StatusCode)
 	}
 }

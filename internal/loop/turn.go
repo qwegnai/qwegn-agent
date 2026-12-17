@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -31,27 +32,44 @@ type assembledAssistant struct {
 	finishReason string
 	usage        *engine.ChatUsage
 	requestID    string
+	steerCount   int
 }
 
 func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal string, maxSteps int) {
 	defer m.cleanupActiveRun(run)
 
 	settings := m.settings.Get()
-	maxSteps, maxConsecErrors := resolveTurnLimits(settings, maxSteps)
 	budget := m.probeContextBudget(turnCtx)
+	initSess, err := m.store.GetSession(turnCtx, run.sessionID)
+	if err != nil {
+		m.finishError(run, "STORE_ERROR", err.Error(), false, 1, max(maxSteps, 1), budget)
+		return
+	}
+	explicitMaxSteps := maxSteps
+	maxSteps, _ = m.initTurnLimitsAndAutopilot(run, initSess, settings, explicitMaxSteps)
+	var maxConsecErrors int
 	consecToolErrors := 0
 	var lastUsage *engine.ChatUsage
 
-	for step := 1; step <= maxSteps; step++ {
+	for step := 1; ; step++ {
 		if turnCtx.Err() != nil {
 			m.finishStopped(run, budget, step, maxSteps)
 			return
 		}
+		settings = m.settings.Get()
+		maxSteps, maxConsecErrors = refreshStepLimits(run, settings, explicitMaxSteps, maxSteps)
+		if step > maxSteps {
+			m.finishCompleted(run, store.SessionPaused, store.PauseReasonMaxSteps, "max_steps", maxSteps, maxSteps, budget, lastUsage)
+			return
+		}
+		if m.checkAutopilotTimeBudget(run, step, maxSteps, budget, lastUsage) {
+			return
+		}
 		resetRunStep(run, step)
+		m.emitSubagentStepProgress(run, step, maxSteps)
 
-		sess, err := m.store.GetSession(turnCtx, run.sessionID)
-		if err != nil {
-			m.finishError(run, "STORE_ERROR", err.Error(), false, step, maxSteps, budget)
+		sess, ok := m.loadStepSession(turnCtx, run, initSess, step, maxSteps, budget)
+		if !ok {
 			return
 		}
 		m.emitSessionStatus(sess.ID, store.SessionRunning, store.PauseReasonNone, step, maxSteps, sess.LastPromptTokens, budget)
@@ -61,6 +79,8 @@ func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal 
 			m.handleStepStreamError(turnCtx, run, err, step, maxSteps, budget)
 			return
 		}
+		run.ap.clearNudges()
+		run.consumeSteers(assembled.steerCount)
 		if assembled.usage != nil {
 			lastUsage = assembled.usage
 		}
@@ -71,25 +91,82 @@ func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal 
 			return
 		}
 		if len(assembled.toolCalls) == 0 {
-			finishReason := assembled.finishReason
-			if finishReason == "" {
-				finishReason = "stop"
+			if m.handleNoToolCallsStep(turnCtx, run, sess, assembled.finishReason, step, maxSteps, budget, lastUsage) {
+				continue
 			}
-			m.finishCompleted(run, store.SessionIdle, store.PauseReasonNone, finishReason, step, maxSteps, budget, lastUsage)
 			return
 		}
-
-		if paused, stopped := m.runStepTools(turnCtx, run, sess, assistantMsg.ID, userGoal, step, maxSteps, budget, maxConsecErrors, assembled.toolCalls, &consecToolErrors); stopped {
-			m.finishStopped(run, budget, step, maxSteps)
-			return
-		} else if paused {
-			m.finishCompleted(run, store.SessionPaused, store.PauseReasonRepeatedToolErrors, "repeated_tool_errors", step, maxSteps, budget, lastUsage)
+		if !m.handleToolCallsStep(turnCtx, run, sess, assistantMsg.ID, userGoal, step, maxSteps, budget, maxConsecErrors, assembled.toolCalls, &consecToolErrors, lastUsage) {
 			return
 		}
-		m.maybeAutoCompact(turnCtx, run.sessionID, budget)
 	}
+}
 
-	m.finishCompleted(run, store.SessionPaused, store.PauseReasonMaxSteps, "max_steps", maxSteps, maxSteps, budget, lastUsage)
+func (m *Manager) loadStepSession(turnCtx context.Context, run *activeRun, initSess store.Session, step, maxSteps, budget int) (store.Session, bool) {
+	if step <= 1 {
+		return initSess, true
+	}
+	sess, err := m.store.GetSession(turnCtx, run.sessionID)
+	if err != nil {
+		m.finishError(run, "STORE_ERROR", err.Error(), false, step, maxSteps, budget)
+		return store.Session{}, false
+	}
+	return sess, true
+}
+
+func (m *Manager) handleNoToolCallsStep(
+	turnCtx context.Context,
+	run *activeRun,
+	sess store.Session,
+	finishReason string,
+	step, maxSteps, budget int,
+	lastUsage *engine.ChatUsage,
+) bool {
+	if len(run.peekSteers()) > 0 {
+		return true
+	}
+	if run.subagentDepth == 0 && m.drainSteerMessages(turnCtx, sess.ID, run.turnID) {
+		return true
+	}
+	if m.maybeContinueAutopilotVerification(turnCtx, run, sess, step, maxSteps) {
+		return true
+	}
+	if finishReason == "" {
+		finishReason = "stop"
+	}
+	m.finishCompleted(run, store.SessionIdle, store.PauseReasonNone, finishReason, step, maxSteps, budget, lastUsage)
+	if run.subagentDepth == 0 {
+		m.maybeStartNextQueuedTurn(run.sessionID)
+	}
+	return false
+}
+
+func (m *Manager) handleToolCallsStep(
+	turnCtx context.Context,
+	run *activeRun,
+	sess store.Session,
+	assistantMsgID, userGoal string,
+	step, maxSteps, budget, maxConsecErrors int,
+	toolCalls []engine.ToolCall,
+	consecToolErrors *int,
+	lastUsage *engine.ChatUsage,
+) bool {
+	if paused, stopped := m.runStepTools(turnCtx, run, sess, assistantMsgID, userGoal, step, maxSteps, budget, maxConsecErrors, toolCalls, consecToolErrors); stopped {
+		m.finishStopped(run, budget, step, maxSteps)
+		return false
+	} else if paused {
+		if detail := run.ap.takeIdenticalFailDetail(); detail != "" {
+			m.finishPausedWithDetail(run, store.PauseReasonRepeatedToolErrors, "repeated_tool_errors", detail, step, maxSteps, budget, lastUsage)
+			return false
+		}
+		m.finishCompleted(run, store.SessionPaused, store.PauseReasonRepeatedToolErrors, "repeated_tool_errors", step, maxSteps, budget, lastUsage)
+		return false
+	}
+	if run.subagentDepth == 0 {
+		m.drainSteerMessages(turnCtx, sess.ID, run.turnID)
+	}
+	compacted := m.maybeAutoCompact(turnCtx, run.sessionID, budget)
+	return !m.runAutopilotPostStepChecks(turnCtx, run, sess, step, maxSteps, budget, compacted, lastUsage)
 }
 
 func (m *Manager) cleanupActiveRun(run *activeRun) {
@@ -104,18 +181,6 @@ func (m *Manager) releaseActiveRunMapping(run *activeRun) {
 		delete(m.activeRuns, run.sessionID)
 	}
 	m.mu.Unlock()
-}
-
-func resolveTurnLimits(settings config.Settings, maxSteps int) (steps, maxErrs int) {
-	steps = maxSteps
-	if steps <= 0 {
-		steps = settings.Ergonomic.MaxStepsPerTurn
-	}
-	maxErrs = settings.Ergonomic.MaxConsecutiveToolErrors
-	if maxErrs <= 0 {
-		maxErrs = config.DefaultMaxConsecutiveToolErrors
-	}
-	return steps, maxErrs
 }
 
 func resetRunStep(run *activeRun, step int) {
@@ -160,6 +225,9 @@ func (m *Manager) runStepTools(
 		if ctx.Err() != nil {
 			return false, true
 		}
+		if run.ap.takeIdenticalFailDetail() != "" {
+			return true, false
+		}
 		if toolErrored {
 			*consecToolErrors++
 			if *consecToolErrors >= maxConsecErrors {
@@ -172,10 +240,10 @@ func (m *Manager) runStepTools(
 	return false, false
 }
 
-func (m *Manager) maybeAutoCompact(ctx context.Context, sessionID string, budget int) {
+func (m *Manager) maybeAutoCompact(ctx context.Context, sessionID string, budget int) bool {
 	refreshed, err := m.store.GetSession(ctx, sessionID)
 	if err != nil {
-		return
+		return false
 	}
 	ratio := m.settings.Get().Ergonomic.CompactionThresholdRatio
 	if ratio <= 0 {
@@ -185,8 +253,11 @@ func (m *Manager) maybeAutoCompact(ctx context.Context, sessionID string, budget
 	if refreshed.LastPromptTokens >= threshold && threshold > 0 {
 		if _, cErr := m.compactSession(ctx, refreshed, defaultKeepTailCount, "auto_75pct", budget); cErr != nil {
 			m.logger.Warn("auto-compaction failed", "session_id", refreshed.ID, "error", cErr)
+			return false
 		}
+		return true
 	}
+	return false
 }
 
 func (m *Manager) runLLMStepWithOverflowRetry(
@@ -250,9 +321,16 @@ func (m *Manager) streamOneAssistantStep(
 	settings config.Settings,
 	budget int,
 ) (assembledAssistant, error) {
-	chatMsgs, appendMCPBridge, err := m.buildChatMessages(ctx, sess, settings)
+	chatMsgs, promptFlags, err := m.buildChatMessages(ctx, sess, settings)
 	if err != nil {
 		return assembledAssistant{}, err
+	}
+	for _, nudge := range run.ap.peekNudges() {
+		chatMsgs = append(chatMsgs, engine.ChatMessage{Role: "user", Content: nudge})
+	}
+	steers := run.peekSteers()
+	for _, steer := range steers {
+		chatMsgs = append(chatMsgs, engine.ChatMessage{Role: "user", Content: steer})
 	}
 
 	temp, effort := ParseSessionParams(sess.ParamsJSON)
@@ -263,13 +341,7 @@ func (m *Manager) streamOneAssistantStep(
 		effort = settings.Ergonomic.DefaultReasoningEffort
 	}
 
-	turnTools := m.tools.FrozenDefinitions()
-	if ResolveSessionWebEnabled(sess.ParamsJSON, settings) {
-		turnTools = append(turnTools, tools.WebToolDefs()...)
-	}
-	if appendMCPBridge {
-		turnTools = append(turnTools, tools.CallMCPToolDef())
-	}
+	turnTools := m.resolveTurnTools(run, sess, settings, promptFlags)
 
 	maxTok := resolveStepMaxTokens(sess.ParamsJSON, budget)
 	req := engine.ChatRequest{
@@ -329,7 +401,61 @@ func (m *Manager) streamOneAssistantStep(
 	out.reasoning = reasBuf.String()
 	out.content = textBuf.String()
 	out.toolCalls = finalizeToolCalls(tcByIdx)
+	out.steerCount = len(steers)
 	return out, nil
+}
+
+func (m *Manager) resolveTurnTools(
+	run *activeRun,
+	sess store.Session,
+	settings config.Settings,
+	promptFlags turnPromptFlags,
+) []engine.ToolDef {
+	defs := m.tools.FrozenDefinitions()
+	if run != nil && run.allowedTools != nil && !run.forkedPrefix {
+		if ResolveSessionWebEnabled(sess.ParamsJSON, settings) {
+			defs = append(defs, tools.WebToolDefs()...)
+		}
+		return filterToolDefs(defs, run.allowedTools)
+	}
+
+	turnTools := make([]engine.ToolDef, 0, len(defs)+8)
+	turnTools = append(turnTools, defs...)
+	turnTools = append(turnTools, tools.PlanningToolDefs()...)
+	if run == nil || run.forkedPrefix || run.subagentDepth < defaultSubagentMaxDepth {
+		turnTools = append(turnTools, tools.DelegateTaskToolDef())
+	}
+	needMCPBridge := promptFlags.appendMCPBridge
+	if sc, ok := m.tools.(interface{ HasMCPSearch() bool }); ok && sc.HasMCPSearch() {
+		turnTools = append(turnTools, tools.SearchMCPToolsDef())
+		needMCPBridge = true
+	}
+	if ResolveSessionWebEnabled(sess.ParamsJSON, settings) {
+		turnTools = append(turnTools, tools.WebToolDefs()...)
+	}
+	if needMCPBridge {
+		turnTools = append(turnTools, tools.CallMCPToolDef())
+	}
+	if promptFlags.appendLoadSkill {
+		turnTools = append(turnTools, tools.LoadSkillToolDef())
+	}
+	return turnTools
+}
+
+func filterToolDefs(defs []engine.ToolDef, allowed []string) []engine.ToolDef {
+	out := make([]engine.ToolDef, 0, len(allowed))
+	for _, d := range defs {
+		if slices.Contains(allowed, d.Function.Name) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func (m *Manager) emitSubagentStepProgress(run *activeRun, step, maxSteps int) {
+	if run != nil && run.parentSessionID != "" && run.subagentRunID != "" {
+		m.emitSubagentProgress(run.parentSessionID, run.subagentRunID, step, maxSteps)
+	}
 }
 
 func mergeToolCallDeltas(tcByIdx map[int]*engine.ToolCall, deltas []engine.ToolCallDelta) {
@@ -455,23 +581,32 @@ func (m *Manager) persistAssistantMessage(
 	return msg, nil
 }
 
+type turnPromptFlags struct {
+	appendMCPBridge bool
+	appendLoadSkill bool
+}
+
 func (m *Manager) buildChatMessages(
 	ctx context.Context,
 	sess store.Session,
 	settings config.Settings,
-) ([]engine.ChatMessage, bool, error) {
+) ([]engine.ChatMessage, turnPromptFlags, error) {
 	msgs, partsByMsg, err := m.store.ListMessages(ctx, sess.ID)
 	if err != nil {
-		return nil, false, err
+		return nil, turnPromptFlags{}, err
 	}
 	comp, hasComp, err := m.store.LatestCompaction(ctx, sess.ID)
 	if err != nil {
-		return nil, false, err
+		return nil, turnPromptFlags{}, err
 	}
 
-	sysPrompt := resolveSystemPrompt(sess.PresetID, sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, comp.SummaryText, hasComp)
+	skillsSection, hasSkills := buildSystemSkillsSection(sess.WorkspacePath, m.realHomeDir)
+	apEnabled := ResolveSessionAutopilot(sess.ParamsJSON).Enabled
+	planMode := ResolveSessionPlanMode(sess.ParamsJSON)
+	goalMode := ResolveSessionGoalMode(sess.ParamsJSON)
+	sysPrompt := resolveSystemPrompt(sess.PresetID, sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, skillsSection, apEnabled || goalMode, planMode, goalMode, comp.SummaryText, hasComp)
 	out := []engine.ChatMessage{{Role: "system", Content: sysPrompt}}
-	appendMCPBridge := false
+	flags := turnPromptFlags{appendLoadSkill: hasSkills}
 	for _, msg := range msgs {
 		if msg.CompactionState != store.CompactionActive {
 			continue
@@ -479,17 +614,17 @@ func (m *Manager) buildChatMessages(
 		if msg.Role == store.RoleUser {
 			_, usesMCP := extractInjectedContext(partsByMsg[msg.ID])
 			if usesMCP {
-				appendMCPBridge = true
+				flags.appendMCPBridge = true
 			}
 		}
 		if cm, ok := m.buildOneChatMessage(ctx, msg, partsByMsg[msg.ID]); ok {
 			out = append(out, cm)
 		}
 	}
-	return out, appendMCPBridge, nil
+	return out, flags, nil
 }
 
-func resolveSystemPrompt(presetID, sessPrompt, defaultPrompt, compSummary string, hasComp bool) string {
+func resolveSystemPrompt(presetID, sessPrompt, defaultPrompt, skillsSection string, autopilot, planMode, goalMode bool, compSummary string, hasComp bool) string {
 	var sysPrompt string
 	if strings.TrimSpace(presetID) != "" {
 		sysPrompt = config.ResolveSystemPrompt(presetID, sessPrompt)
@@ -500,6 +635,19 @@ func resolveSystemPrompt(presetID, sessPrompt, defaultPrompt, compSummary string
 		}
 		if sysPrompt == "" {
 			sysPrompt = defaultAgentSystemPrompt
+		}
+	}
+	if strings.TrimSpace(skillsSection) != "" {
+		sysPrompt += "\n\n" + strings.TrimSpace(skillsSection)
+	}
+	if planMode {
+		sysPrompt += "\n\n" + planModeSystemPromptSection()
+	} else {
+		if autopilot {
+			sysPrompt += "\n\n" + autopilotSystemPromptSection()
+		}
+		if goalMode {
+			sysPrompt += "\n\n" + goalModeSystemPromptSection()
 		}
 	}
 	if hasComp && strings.TrimSpace(compSummary) != "" {

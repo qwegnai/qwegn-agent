@@ -37,6 +37,8 @@ type Manager struct {
 	dataDir      string
 	settingsPath string
 	current      Settings
+	lastModTime  time.Time
+	lastSize     int64
 	now          func() time.Time
 }
 
@@ -70,14 +72,39 @@ func NewManager(dataDir string, opts ...Option) (*Manager, error) {
 		return nil, err
 	}
 	m.current = loaded
+	m.recordDiskStatLocked()
 	return m, nil
 }
 
-// Get returns a defensive deep copy of the current Settings snapshot.
+// Get returns a defensive deep copy of the current Settings snapshot,
+// automatically reloading if settings.json changed on disk.
 func (m *Manager) Get() Settings {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	info, err := os.Stat(m.settingsPath)
+	if err != nil || (info.ModTime().Equal(m.lastModTime) && info.Size() == m.lastSize) {
+		snap := cloneSettings(m.current)
+		m.mu.RUnlock()
+		return snap
+	}
+	m.mu.RUnlock()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if info2, err2 := os.Stat(m.settingsPath); err2 == nil && (!info2.ModTime().Equal(m.lastModTime) || info2.Size() != m.lastSize) {
+		if loaded, readErr := m.readFromDisk(); readErr == nil {
+			m.current = loaded
+			m.lastModTime = info2.ModTime()
+			m.lastSize = info2.Size()
+		}
+	}
 	return cloneSettings(m.current)
+}
+
+func (m *Manager) recordDiskStatLocked() {
+	if info, err := os.Stat(m.settingsPath); err == nil {
+		m.lastModTime = info.ModTime()
+		m.lastSize = info.Size()
+	}
 }
 
 // Path returns the filesystem path to settings.json.
@@ -95,6 +122,7 @@ func (m *Manager) Reload() (Settings, error) {
 		return Settings{}, err
 	}
 	m.current = loaded
+	m.recordDiskStatLocked()
 	return cloneSettings(m.current), nil
 }
 
@@ -134,6 +162,7 @@ func (m *Manager) PatchErgonomic(ctx context.Context, patch SettingsPatch) (Sett
 		return Settings{}, err
 	}
 	m.current = next
+	m.recordDiskStatLocked()
 	return cloneSettings(m.current), nil
 }
 

@@ -168,6 +168,72 @@ ALTER TABLE sessions ADD COLUMN preset_id TEXT NOT NULL DEFAULT 'coding-agent';
 CREATE INDEX idx_sessions_project ON sessions(project_id, updated_at DESC);
 `
 
+const schemaV3DDL = `
+CREATE TABLE session_plans (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  title      TEXT NOT NULL DEFAULT '',
+  items_json TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE user_questions (
+  id             TEXT PRIMARY KEY,
+  session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  tool_run_id    TEXT NOT NULL UNIQUE REFERENCES tool_runs(id) ON DELETE CASCADE,
+  question       TEXT NOT NULL,
+  options_json   TEXT NOT NULL DEFAULT '[]',
+  allow_freeform INTEGER NOT NULL DEFAULT 1 CHECK (allow_freeform IN (0, 1)),
+  status         TEXT NOT NULL CHECK (status IN ('pending','answered','cancelled','expired')),
+  answer_text    TEXT,
+  selected_opt   TEXT,
+  created_at     INTEGER NOT NULL,
+  answered_at    INTEGER,
+  expires_at     INTEGER NOT NULL
+);
+
+CREATE INDEX idx_user_questions_pending ON user_questions(session_id, status) WHERE status = 'pending';
+`
+
+const schemaV4DDL = `
+CREATE TABLE agent_runs (
+  id                TEXT PRIMARY KEY,
+  parent_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  child_session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  parent_run_id     TEXT,
+  group_id          TEXT NOT NULL DEFAULT '',
+  node_key          TEXT NOT NULL DEFAULT '',
+  role              TEXT NOT NULL CHECK (role IN ('research','coder','verifier')),
+  goal              TEXT NOT NULL,
+  depth             INTEGER NOT NULL DEFAULT 1 CHECK (depth >= 1),
+  status            TEXT NOT NULL CHECK (status IN ('queued','running','succeeded','failed','cancelled','blocked')),
+  workspace_mode    TEXT NOT NULL DEFAULT 'inherit',
+  worktree_path     TEXT NOT NULL DEFAULT '',
+  output_summary    TEXT,
+  output_blob_id    TEXT REFERENCES blobs(sha256) ON DELETE SET NULL,
+  error_text        TEXT,
+  steps_used        INTEGER NOT NULL DEFAULT 0 CHECK (steps_used >= 0),
+  tokens_input      INTEGER NOT NULL DEFAULT 0 CHECK (tokens_input >= 0),
+  tokens_output     INTEGER NOT NULL DEFAULT 0 CHECK (tokens_output >= 0),
+  created_at        INTEGER NOT NULL,
+  started_at        INTEGER,
+  finished_at       INTEGER
+);
+
+CREATE INDEX idx_agent_runs_parent ON agent_runs(parent_session_id, created_at ASC, id ASC);
+
+CREATE TABLE agent_edges (
+  id                TEXT PRIMARY KEY,
+  parent_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  from_run_id       TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+  to_run_id         TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+  edge_kind         TEXT NOT NULL DEFAULT 'depends_on',
+  created_at        INTEGER NOT NULL,
+  UNIQUE(from_run_id, to_run_id, edge_kind)
+);
+
+CREATE INDEX idx_agent_edges_parent ON agent_edges(parent_session_id);
+`
+
 func (s *Store) migrate(ctx context.Context) error {
 	var version int
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
@@ -187,25 +253,41 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 
 	return s.withImmediateTx(ctx, func(tx *sql.Tx) error {
-		if version == 0 {
-			if _, err := tx.ExecContext(ctx, schemaV1DDL); err != nil {
-				return fmt.Errorf("store: apply v1 schema: %w", err)
-			}
-			version = 1
-		}
-		if version == 1 {
-			if _, err := tx.ExecContext(ctx, schemaV2DDL); err != nil {
-				return fmt.Errorf("store: apply v2 schema: %w", err)
-			}
-			if err := s.migrateSessionsToProjectsTx(ctx, tx); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
-				return fmt.Errorf("store: set user_version: %w", err)
-			}
-		}
-		return nil
+		return s.applyPendingMigrationsTx(ctx, tx, version)
 	})
+}
+
+func (s *Store) applyPendingMigrationsTx(ctx context.Context, tx *sql.Tx, version int) error {
+	if version == 0 {
+		if _, err := tx.ExecContext(ctx, schemaV1DDL); err != nil {
+			return fmt.Errorf("store: apply v1 schema: %w", err)
+		}
+		version = 1
+	}
+	if version == 1 {
+		if _, err := tx.ExecContext(ctx, schemaV2DDL); err != nil {
+			return fmt.Errorf("store: apply v2 schema: %w", err)
+		}
+		if err := s.migrateSessionsToProjectsTx(ctx, tx); err != nil {
+			return err
+		}
+		version = 2
+	}
+	if version == 2 {
+		if _, err := tx.ExecContext(ctx, schemaV3DDL); err != nil {
+			return fmt.Errorf("store: apply v3 schema: %w", err)
+		}
+		version = 3
+	}
+	if version == 3 {
+		if _, err := tx.ExecContext(ctx, schemaV4DDL); err != nil {
+			return fmt.Errorf("store: apply v4 schema: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 4"); err != nil {
+			return fmt.Errorf("store: set user_version: %w", err)
+		}
+	}
+	return nil
 }
 
 type workspaceGroup struct {

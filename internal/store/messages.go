@@ -200,3 +200,63 @@ WHERE id = ?`,
 	}
 	return int(removed), nil
 }
+
+// CloneActiveMessages copies active messages and their ordered parts from srcSessionID into dstSessionID
+// and records sessions.fork_from_seq on dstSessionID for Radix KV prefix reuse.
+func (s *Store) CloneActiveMessages(ctx context.Context, srcSessionID, dstSessionID string) (int, error) {
+	msgs, partsByMsg, err := s.ListMessages(ctx, srcSessionID)
+	if err != nil {
+		return 0, err
+	}
+
+	maxSeq := 0
+	err = s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		for _, m := range msgs {
+			if m.CompactionState != CompactionActive {
+				continue
+			}
+			if m.Seq > maxSeq {
+				maxSeq = m.Seq
+			}
+			srcParts := partsByMsg[m.ID]
+			clonedParts := make([]MessagePart, 0, len(srcParts))
+			for _, p := range srcParts {
+				clonedParts = append(clonedParts, MessagePart{
+					ID:          NewID(),
+					Seq:         p.Seq,
+					Kind:        p.Kind,
+					TextBody:    p.TextBody,
+					PayloadJSON: p.PayloadJSON,
+					BlobID:      p.BlobID,
+				})
+			}
+			clonedMsg := Message{
+				ID:              NewID(),
+				SessionID:       dstSessionID,
+				Seq:             m.Seq,
+				Role:            m.Role,
+				QwgNodeID:       m.QwgNodeID,
+				QwgResponseID:   m.QwgResponseID,
+				CompactionState: CompactionActive,
+				UsageJSON:       m.UsageJSON,
+				CreatedAt:       m.CreatedAt,
+			}
+			if err := insertMessageAndPartsTx(ctx, tx, clonedMsg, clonedParts); err != nil {
+				return err
+			}
+		}
+		if maxSeq > 0 {
+			if _, err := tx.ExecContext(ctx,
+				"UPDATE sessions SET fork_from_seq = ?, updated_at = ? WHERE id = ?",
+				maxSeq, s.nowMS(), dstSessionID,
+			); err != nil {
+				return fmt.Errorf("store: update fork_from_seq: %w", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return maxSeq, nil
+}

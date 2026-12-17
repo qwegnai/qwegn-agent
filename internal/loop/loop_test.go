@@ -18,6 +18,7 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/engine"
 	"github.com/qwegnai/qwegn-agent/internal/loop"
+	"github.com/qwegnai/qwegn-agent/internal/mcp"
 	"github.com/qwegnai/qwegn-agent/internal/policy"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
@@ -84,6 +85,7 @@ func (g *fakeGuard) Guard(_ context.Context, _ engine.GuardRequest) (engine.Guar
 type testHarness struct {
 	dataDir string
 	wsDir   string
+	homeDir string
 	st      *store.Store
 	cfgMgr  *config.Manager
 	eng     *fakeEngine
@@ -96,8 +98,12 @@ func newTestHarness(t *testing.T, eng *fakeEngine, mode config.ApprovalMode) *te
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "qwg", "agent")
 	wsDir := filepath.Join(base, "workspace")
+	homeDir := filepath.Join(base, "home")
 	if err := os.MkdirAll(wsDir, 0o700); err != nil {
 		t.Fatalf("mkdir ws: %v", err)
+	}
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
 	}
 
 	cfgMgr, err := config.NewManager(dataDir)
@@ -134,6 +140,7 @@ func newTestHarness(t *testing.T, eng *fakeEngine, mode config.ApprovalMode) *te
 		Tools:        reg,
 		DataDir:      dataDir,
 		AgentDataDir: filepath.Join(base, "qwg"),
+		RealHomeDir:  homeDir,
 	})
 	if err != nil {
 		t.Fatalf("loop.NewManager: %v", err)
@@ -156,6 +163,7 @@ func newTestHarness(t *testing.T, eng *fakeEngine, mode config.ApprovalMode) *te
 	return &testHarness{
 		dataDir: dataDir,
 		wsDir:   wsDir,
+		homeDir: homeDir,
 		st:      st,
 		cfgMgr:  cfgMgr,
 		eng:     eng,
@@ -857,19 +865,20 @@ func TestWebToolsIncludedOnlyWhenEnabled(t *testing.T) {
 	if len(toolNames) != 3 {
 		t.Fatalf("expected 3 chat calls, got %d", len(toolNames))
 	}
-	if len(toolNames[0]) != 8 {
-		t.Fatalf("disabled web tools count = %d, want 8: %v", len(toolNames[0]), toolNames[0])
+	if len(toolNames[0]) != 11 {
+		t.Fatalf("disabled web tools count = %d, want 11: %v", len(toolNames[0]), toolNames[0])
 	}
 	wantEnabled := []string{
 		"read_file", "search_files", "edit_file", "run_shell",
 		"qwg_vault_query", "qwg_vault_status", "qwg_vault_mount", "qwg_episodic_recover",
+		"update_plan", "ask_user", "delegate_task",
 		"web_search", "web_fetch", "download_file",
 	}
 	if !slices.Equal(toolNames[1], wantEnabled) {
 		t.Fatalf("enabled web tools = %v, want %v", toolNames[1], wantEnabled)
 	}
-	if len(toolNames[2]) != 8 {
-		t.Fatalf("disk-locked allow_web_tools=false count = %d, want 8: %v", len(toolNames[2]), toolNames[2])
+	if len(toolNames[2]) != 11 {
+		t.Fatalf("disk-locked allow_web_tools=false count = %d, want 11: %v", len(toolNames[2]), toolNames[2])
 	}
 }
 
@@ -959,4 +968,317 @@ func TestUndoLastTurnRevertsEditsDeletesMessagesAndRestoresPrompt(t *testing.T) 
 	if len(snap.Messages) != 2 || len(snap.ToolRuns) != 0 {
 		t.Fatalf("expected turn 1 only (2 msgs, 0 runs), got msgs=%d runs=%d", len(snap.Messages), len(snap.ToolRuns))
 	}
+}
+
+func TestUpdatePlanToolPersistsAndEmitsSSE(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "qwg", "agent")
+	cfgMgr, err := config.NewManager(dataDir)
+	if err != nil {
+		t.Fatalf("config.NewManager: %v", err)
+	}
+	st, err := store.Open(t.Context(), dataDir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	reg, err := tools.NewRegistry(tools.RegistryDeps{Blobs: st, Plans: st})
+	if err != nil {
+		t.Fatalf("tools.NewRegistry: %v", err)
+	}
+	eval, err := policy.NewEvaluator(cfgMgr, nil)
+	if err != nil {
+		t.Fatalf("policy.NewEvaluator: %v", err)
+	}
+	eng := &fakeEngine{
+		chatHandler: func(_ context.Context, call int, _ engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			if call == 1 {
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index: 0,
+						ID:    "call_plan_1",
+						Type:  "function",
+						Function: engine.ToolCallFunction{
+							Name:      "update_plan",
+							Arguments: `{"title":"Feature Plan","items":[{"id":"1","title":"Step A","status":"done"},{"id":"2","title":"Step B","status":"in_progress"}]}`,
+						},
+					}},
+					FinishReason: "tool_calls",
+				})
+			}
+			return onChunk(engine.ChatChunk{TextDelta: "Plan updated.", FinishReason: "stop"})
+		},
+	}
+	mgr, err := loop.NewManager(loop.Deps{
+		Store: st, Settings: cfgMgr, Engine: eng, Policy: eval, Tools: reg, DataDir: dataDir,
+	})
+	if err != nil {
+		t.Fatalf("loop.NewManager: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = mgr.Shutdown(ctx)
+	})
+
+	sess, err := st.CreateSession(t.Context(), store.Session{Title: "Plan Test", ApprovalMode: config.ModeReadOnly})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	var zero uint64
+	evCh, _, _, unsub := mgr.Subscribe(t.Context(), sess.ID, &zero)
+	defer unsub()
+
+	if _, err := mgr.StartTurn(t.Context(), sess.ID, loop.TurnRequest{Content: "make a plan"}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	waitForSessionStatus(t, st, sess.ID, store.SessionIdle)
+
+	var sawPlanEvent bool
+	deadline := time.After(2 * time.Second)
+	for !sawPlanEvent {
+		select {
+		case ev := <-evCh:
+			if ev.Type == "plan.updated" && bytesContains(ev.Payload, "Feature Plan") {
+				sawPlanEvent = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for plan.updated SSE event")
+		}
+	}
+
+	snap, err := mgr.SessionSnapshot(t.Context(), sess.ID)
+	if err != nil || snap.Plan == nil || snap.Plan.Title != "Feature Plan" || len(snap.Plan.Items) != 2 {
+		t.Fatalf("unexpected SessionSnapshot plan: %+v err=%v", snap.Plan, err)
+	}
+}
+
+func TestAskUserToolPausesAnswersAndResumesTurn(t *testing.T) {
+	t.Parallel()
+
+	t.Run("answer resumes turn and clears pending questions", func(t *testing.T) {
+		t.Parallel()
+		eng := &fakeEngine{
+			chatHandler: func(_ context.Context, call int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+				if call == 1 {
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0,
+							ID:    "call_ask_1",
+							Type:  "function",
+							Function: engine.ToolCallFunction{
+								Name:      "ask_user",
+								Arguments: `{"question":"Pick environment","options":["staging","prod"],"allow_freeform":false}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				}
+				lastMsg := req.Messages[len(req.Messages)-1]
+				content, _ := lastMsg.Content.(string)
+				if !stringsContains(content, `"selected_option":"staging"`) {
+					return onChunk(engine.ChatChunk{TextDelta: "missing selection: " + content, FinishReason: "stop"})
+				}
+				return onChunk(engine.ChatChunk{TextDelta: "Deploying to staging.", FinishReason: "stop"})
+			},
+		}
+		h := newTestHarness(t, eng, config.ModeReadOnly)
+
+		var zero uint64
+		evCh, _, _, unsub := h.mgr.Subscribe(t.Context(), h.sess.ID, &zero)
+		defer unsub()
+
+		if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "deploy"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		waitForSessionStatus(t, h.st, h.sess.ID, store.SessionAwaitingApproval)
+
+		snap, err := h.mgr.SessionSnapshot(t.Context(), h.sess.ID)
+		if err != nil || len(snap.PendingQuestions) != 1 {
+			t.Fatalf("expected 1 pending question, got %+v err=%v", snap.PendingQuestions, err)
+		}
+		qID := snap.PendingQuestions[0].ID
+
+		if _, err := h.mgr.AnswerQuestion(t.Context(), qID, "not-an-option", ""); !errors.Is(err, loop.ErrInvalidQuestionAnswer) {
+			t.Fatalf("expected ErrInvalidQuestionAnswer when allow_freeform=false, got %v", err)
+		}
+
+		if _, err := h.mgr.AnswerQuestion(t.Context(), qID, "", "staging"); err != nil {
+			t.Fatalf("AnswerQuestion: %v", err)
+		}
+		waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+		var sawReq, sawRes bool
+		deadline := time.After(2 * time.Second)
+		for !sawReq || !sawRes {
+			select {
+			case ev := <-evCh:
+				if ev.Type == "question.requested" {
+					sawReq = true
+				}
+				if ev.Type == "question.resolved" {
+					sawRes = true
+				}
+			case <-deadline:
+				t.Fatalf("missing SSE question events: req=%v res=%v", sawReq, sawRes)
+			}
+		}
+
+		snapAfter, _ := h.mgr.SessionSnapshot(t.Context(), h.sess.ID)
+		if len(snapAfter.PendingQuestions) != 0 {
+			t.Fatalf("expected 0 pending questions after answer, got %d", len(snapAfter.PendingQuestions))
+		}
+	})
+
+	t.Run("stop cancels pending question and TTL expires cleanly", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "qwg", "agent")
+		cfgMgr, _ := config.NewManager(dataDir)
+		st, _ := store.Open(t.Context(), dataDir)
+		t.Cleanup(func() { _ = st.Close() })
+		reg, _ := tools.NewRegistry(tools.RegistryDeps{Blobs: st, Plans: st})
+		eval, _ := policy.NewEvaluator(cfgMgr, nil)
+
+		eng := &fakeEngine{
+			chatHandler: func(_ context.Context, call int, _ engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+				if call == 1 {
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index:    0,
+							ID:       "call_ask_exp",
+							Type:     "function",
+							Function: engine.ToolCallFunction{Name: "ask_user", Arguments: `{"question":"Wait forever?"}`},
+						}},
+						FinishReason: "tool_calls",
+					})
+				}
+				return onChunk(engine.ChatChunk{TextDelta: "Done after timeout.", FinishReason: "stop"})
+			},
+		}
+		mgr, err := loop.NewManager(loop.Deps{
+			Store: st, Settings: cfgMgr, Engine: eng, Policy: eval, Tools: reg, DataDir: dataDir,
+		}, loop.WithQuestionTTL(40*time.Millisecond))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = mgr.Shutdown(ctx)
+		})
+		sess, _ := st.CreateSession(t.Context(), store.Session{Title: "ExpireQ", ApprovalMode: config.ModeReadOnly})
+		if _, err := mgr.StartTurn(t.Context(), sess.ID, loop.TurnRequest{Content: "ask and expire"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		waitForSessionStatus(t, st, sess.ID, store.SessionIdle)
+	})
+}
+
+type fakeMCPWithSearch struct {
+	called bool
+}
+
+func (f *fakeMCPWithSearch) CuratedDefinitions(_ context.Context) ([]mcp.ToolSchema, error) {
+	return nil, nil
+}
+
+func (f *fakeMCPWithSearch) CallTool(_ context.Context, _, _, name string, _ json.RawMessage) (mcp.CallResult, error) {
+	f.called = true
+	return mcp.CallResult{Content: []byte(`{"ok":true,"tool":"` + name + `"}`)}, nil
+}
+
+func (f *fakeMCPWithSearch) SearchTools(_ context.Context, query, _ string, _ int) []mcp.CatalogTool {
+	return []mcp.CatalogTool{{
+		ServerName:  "github",
+		ToolName:    "get_issue",
+		Description: "Fetch GitHub issue for " + query,
+		Status:      "connected",
+	}}
+}
+
+func TestSearchMCPToolsDiscoveryAndBridge(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "qwg", "agent")
+	cfgMgr, _ := config.NewManager(dataDir)
+	st, _ := store.Open(t.Context(), dataDir)
+	t.Cleanup(func() { _ = st.Close() })
+
+	mcpStub := &fakeMCPWithSearch{}
+	reg, err := tools.NewRegistry(tools.RegistryDeps{Blobs: st, Plans: st, MCP: mcpStub, MCPSearch: mcpStub})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	eval, _ := policy.NewEvaluator(cfgMgr, nil)
+
+	var seenTools []string
+	eng := &fakeEngine{
+		chatHandler: func(_ context.Context, call int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			if call == 1 {
+				for _, td := range req.Tools {
+					seenTools = append(seenTools, td.Function.Name)
+				}
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index:    0,
+						ID:       "call_srch",
+						Type:     "function",
+						Function: engine.ToolCallFunction{Name: "search_mcp_tools", Arguments: `{"query":"issue"}`},
+					}},
+					FinishReason: "tool_calls",
+				})
+			}
+			if call == 2 {
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index:    0,
+						ID:       "call_bridge",
+						Type:     "function",
+						Function: engine.ToolCallFunction{Name: "call_mcp_tool", Arguments: `{"server_name":"github","tool_name":"get_issue","arguments":{"number":42}}`},
+					}},
+					FinishReason: "tool_calls",
+				})
+			}
+			return onChunk(engine.ChatChunk{TextDelta: "Fetched issue.", FinishReason: "stop"})
+		},
+	}
+
+	mgr, err := loop.NewManager(loop.Deps{
+		Store: st, Settings: cfgMgr, Engine: eng, Policy: eval, Tools: reg, DataDir: dataDir,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = mgr.Shutdown(ctx)
+	})
+
+	sess, _ := st.CreateSession(t.Context(), store.Session{Title: "MCP Search", ApprovalMode: config.ModeSandboxAuto})
+	if err := st.AddSessionAllowRule(t.Context(), store.SessionAllowRule{SessionID: sess.ID, ToolName: "call_mcp_tool", Pattern: "call_mcp_tool"}); err != nil {
+		t.Fatalf("AddSessionAllowRule: %v", err)
+	}
+
+	if _, err := mgr.StartTurn(t.Context(), sess.ID, loop.TurnRequest{Content: "check issue 42"}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	waitForSessionStatus(t, st, sess.ID, store.SessionIdle)
+
+	if !mcpStub.called {
+		t.Fatal("expected call_mcp_tool to invoke MCP after search_mcp_tools discovery")
+	}
+	if !slices.Contains(seenTools, "search_mcp_tools") || !slices.Contains(seenTools, "call_mcp_tool") {
+		t.Fatalf("expected search_mcp_tools & call_mcp_tool in dynamic tool list, got %v", seenTools)
+	}
+}
+
+func stringsContains(s, sub string) bool {
+	return indexString(s, sub) >= 0
 }

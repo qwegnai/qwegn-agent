@@ -25,5 +25,23 @@ export function createCatalogApiMethods(requestJson) {
       requestJson("GET", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/mentions/sessions?q=${encodeURIComponent(q)}`),
     undoLastTurn: (sessionId, force = false) =>
       requestJson("POST", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/undo-last-turn`, { force }),
+    answerQuestion: (questionId, payload = {}) =>
+      requestJson("POST", `/v1/agent/questions/${encodeURIComponent(questionId)}/answer`, payload),
+    stopSubagent: (runId) =>
+      requestJson("POST", `/v1/agent/subagents/${encodeURIComponent(runId)}/stop`, {}),
+    getSubagentDiff: (runId) =>
+      requestJson("GET", `/v1/agent/subagents/${encodeURIComponent(runId)}/diff`),
+    mergeSubagent: (runId, force = false) =>
+      requestJson("POST", `/v1/agent/subagents/${encodeURIComponent(runId)}/merge`, { force: Boolean(force) }),
+    discardSubagent: (runId) =>
+      requestJson("POST", `/v1/agent/subagents/${encodeURIComponent(runId)}/discard`, {}),
+    listQueue: (sessionId) =>
+      requestJson("GET", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/queue`),
+    enqueueMessage: (sessionId, payload = {}) =>
+      requestJson("POST", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/queue`, payload),
+    updateQueuedMessage: (sessionId, itemId, payload = {}) =>
+      requestJson("PATCH", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`, payload),
+    deleteQueuedMessage: (sessionId, itemId) =>
+      requestJson("DELETE", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`),
   };
 }

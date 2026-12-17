@@ -1,0 +1,124 @@
+/**
+ * Composer submission, busy Queue/Steer dispatch, /plan & /goal prefix handling,
+ * and Plan Panel Approve & Execute / Approve & Goal handoffs.
+ */
+
+import { makeClientId } from "../dom.js";
+import { announce } from "../platform.js";
+import { activateGoalMode, toggleSessionPlanMode } from "./composer-toolbar.js";
+
+/**
+ * Parses leading "/plan <task>" or "/goal <task>" slash commands from user input.
+ * @param {string} raw
+ * @returns {{ mode: "plan" | "goal" | "", prompt: string }}
+ */
+export function parseComposerSlashPrefix(raw) {
+  const trimmed = String(raw || "").trim();
+  const planMatch = trimmed.match(/^\/plan(?:\s+([\s\S]*))?$/i);
+  if (planMatch) return { mode: "plan", prompt: (planMatch[1] || "").trim() };
+  const goalMatch = trimmed.match(/^\/goal(?:\s+([\s\S]*))?$/i);
+  if (goalMatch) return { mode: "goal", prompt: (goalMatch[1] || "").trim() };
+  return { mode: "", prompt: trimmed };
+}
+
+/**
+ * Submits a composer message: when busy (and no attachments), enqueues as "queue" or "steer";
+ * when idle, applies /plan or /goal prefix transitions and starts an immediate turn.
+ */
+export async function submitComposerOrQueue(opts) {
+  const {
+    store, api, bridge, callbacks, composerInput, getDraft, clearDraft,
+    restoreDraft, setSending, setAutoFollow, updateComposer, queueMode = "queue",
+  } = opts;
+  const session = store.getState().activeSession;
+  if (!session) return;
+
+  const isBusy = session.status === "running" || session.status === "awaiting_approval";
+  const draft = getDraft();
+  const parsed = parseComposerSlashPrefix(draft.text);
+  let text = parsed.prompt;
+  if (!text && draft.attachments.length === 0 && draft.refs.length === 0 && !parsed.mode) return;
+
+  if (isBusy) {
+    if (draft.attachments.length > 0) {
+      bridge?.showToast?.("Wait for active turn or stop before sending media attachments.", true);
+      return;
+    }
+    const qText = parsed.mode ? draft.text : text;
+    if (!qText && draft.refs.length === 0) return;
+    setSending(true);
+    clearDraft();
+    try {
+      const resp = await api.enqueueMessage(session.id, { content: qText, mode: queueMode, context_refs: draft.refs });
+      if (resp?.queue) store.applySseEvent("queue.updated", { session_id: session.id, queue: resp.queue });
+      announce(callbacks.rootEl, queueMode === "steer" ? "Queued to steer after current tool" : "Message queued");
+    } catch (err) {
+      restoreDraft(draft.text, draft.attachments, draft.refs);
+      bridge?.showToast?.(err?.message || "Failed to queue message.", true);
+    } finally {
+      setSending(false);
+      updateComposer(store.getState());
+    }
+    return;
+  }
+
+  setSending(true);
+  try {
+    if (parsed.mode === "plan") {
+      await toggleSessionPlanMode({ store, api, bridge, rootEl: callbacks.rootEl, forceEnable: true, quiet: Boolean(text) });
+      if (!text) { clearDraft(); return; }
+    } else if (parsed.mode === "goal") {
+      await activateGoalMode({ store, api, bridge, rootEl: callbacks.rootEl, quiet: Boolean(text) });
+      if (!text) { clearDraft(); return; }
+    }
+    const tempId = makeClientId("opt");
+    clearDraft();
+    store.addOptimisticUserMessage(tempId, text, draft.attachments, draft.refs);
+    setAutoFollow(true);
+    const resp = await api.submitTurn(session.id, {
+      content: text,
+      attachments: draft.attachments.map((a) => ({ mime: a.mime, name: a.name, data_base64: a.data_base64 })),
+      context_refs: draft.refs,
+      idempotency_key: makeClientId("turn"),
+    });
+    if (resp?.session_title) store.upsertSessionSummary({ id: session.id, title: resp.session_title });
+    store.reconcileOptimisticMessage(tempId, resp?.user_message || null);
+  } catch (err) {
+    restoreDraft(draft.text, draft.attachments, draft.refs);
+    const msg = err?.message || "Failed to send message.";
+    bridge?.showToast?.(msg, true);
+    announce(callbacks.rootEl, msg, "assertive");
+  } finally {
+    setSending(false);
+    updateComposer(store.getState());
+  }
+}
+
+/**
+ * Handles Plan Panel action buttons: Approve & Execute, Approve & Run /goal, or Exit Plan.
+ */
+export async function executePlanPanelAction({ action, store, api, bridge, rootEl }) {
+  const sess = store.getState().activeSession;
+  if (!sess || sess.status === "running" || sess.status === "awaiting_approval") return;
+  try {
+    if (action === "exit") {
+      await toggleSessionPlanMode({ store, api, bridge, rootEl, forceEnable: false });
+      return;
+    }
+    if (action === "goal") {
+      await activateGoalMode({ store, api, bridge, rootEl, quiet: true });
+      await api.submitTurn(sess.id, {
+        content: "Execute the approved plan autonomously, keep checklist statuses updated with update_plan, and verify every change before finishing.",
+        idempotency_key: makeClientId("plan_goal"),
+      });
+      return;
+    }
+    await toggleSessionPlanMode({ store, api, bridge, rootEl, forceEnable: false, quiet: true });
+    await api.submitTurn(sess.id, {
+      content: "Execute the approved plan step by step, updating statuses with update_plan and verifying the result.",
+      idempotency_key: makeClientId("plan_exec"),
+    });
+  } catch (err) {
+    bridge?.showToast?.(err?.message || "Plan action failed.", true);
+  }
+}

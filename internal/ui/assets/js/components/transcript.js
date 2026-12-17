@@ -4,16 +4,21 @@
  * sticky approval jump pill, attachments (<= 8, <= 16 MiB), Effort PATCH, and Decisions handoff.
  */
 
-import { formatBytes, h, makeClientId, replaceContent } from "../dom.js";
+import { formatBytes, h, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
 import { renderApprovalCard } from "./approval-card.js";
+import { executePlanPanelAction, submitComposerOrQueue } from "./composer-actions.js";
 import { createComposerPalettes } from "./composer-palette.js";
-import { createComposerToolbar, toggleSessionWebAccess } from "./composer-toolbar.js";
+import { activateGoalMode, createComposerToolbar, toggleSessionAutopilot, toggleSessionPlanMode, toggleSessionWebAccess } from "./composer-toolbar.js";
+import { createPlanPanel } from "./plan-panel.js";
+import { renderQuestionCard } from "./question-card.js";
+import { createQueueTray } from "./queue-tray.js";
+import { createSubagentPanel } from "./subagent-panel.js";
 import { renderToolCard } from "./tool-card.js";
 import {
-  buildMessageActionsFooter, collectMediaAttachments, createLiveTurnArticle, executeUndoLastTurn,
-  handleSlashCommand, patchLiveToolOutputs, patchUndoBusyGuardsDOM, renderEmptyConversationStage,
-  renderMarkdownInto, renderMessagePartsGrouped,
+  buildMessageActionsFooter, collectMediaAttachments, computeTurnDurationsByMsgId, createLiveTurnArticle,
+  executeUndoLastTurn, formatTurnStatusText, handleSlashCommand, mountQuestionCards, patchLiveToolOutputs,
+  patchUndoBusyGuardsDOM, renderEmptyConversationStage, renderMarkdownInto, renderMessagePartsGrouped,
 } from "./transcript-render.js";
 
 const SCROLL_LATCH_PX = 48;
@@ -23,9 +28,7 @@ const EFFORT_CHOICES = [
   ["xhigh", "Extra High"], ["high", "High"], ["medium", "Medium"], ["low", "Low"],
 ];
 
-const HISTORY_REASONS = new Set([
-  "init", "hydrate", "session", "transcript", "tool", "approval", "warning", "error", "turn-end",
-]);
+const HISTORY_REASONS = new Set(["init", "hydrate", "session", "transcript", "tool", "approval", "question", "warning", "error", "turn-end"]);
 
 export function createTranscript(container, store, api, bridge, callbacks) {
   let autoFollowScroll = true;
@@ -43,6 +46,14 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   const toolDetailsOpenById = new Set();
   const burstOpenKeys = new Set();
 
+  const announcedQuestions = new Set();
+  const runPlanAction = (action) => executePlanPanelAction({ action, store, api, bridge, rootEl: callbacks.rootEl });
+  const planPanel = createPlanPanel({
+    onApproveExecute: () => runPlanAction("execute"),
+    onApproveGoal: () => runPlanAction("goal"),
+    onExitPlan: () => runPlanAction("exit"),
+  });
+  const subagentPanel = createSubagentPanel({ api, bridge, rootEl: callbacks.rootEl });
   const emptyStageEl = h("div", { id: "agent-empty-stage", className: "agent-empty-stage", hidden: true });
   const historyHostEl = h("div", { className: "agent-history-host" });
   const liveHostEl = h("div", { className: "agent-live-host" });
@@ -50,7 +61,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
 
   const jumpApprovalBtn = h("button", { id: "agent-jump-approval-btn", type: "button", className: "btn btn-primary btn-sm agent-jump-approval-btn", hidden: true }, h("span", { "aria-hidden": "true", text: "⚠" }), " Jump to Pending Approval");
   const scrollBottomBtn = h("button", { id: "agent-scroll-bottom-btn", type: "button", className: "btn btn-sm chat-scroll-bottom-btn", "aria-label": "Jump to latest messages", hidden: true, text: "↓ Latest" });
-  const transcriptWrapEl = h("div", { className: "agent-transcript-wrap" }, transcriptEl, jumpApprovalBtn, scrollBottomBtn);
+  const transcriptWrapEl = h("div", { className: "agent-transcript-wrap" }, planPanel.el, subagentPanel.el, transcriptEl, jumpApprovalBtn, scrollBottomBtn);
 
   const attachmentsStripEl = h("div", { id: "agent-attachments-strip", className: "chat-attachments-strip", hidden: true });
   const contextChipsEl = h("div", { id: "agent-context-chips", className: "chat-attachments-strip", hidden: true });
@@ -63,12 +74,12 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   const sendBtn = h("button", { id: "agent-send-btn", type: "submit", className: "btn btn-primary btn-sm", text: "Send" });
 
   let palettes = null;
-  let togglingWeb = false;
-  async function toggleSessionWeb() {
-    if (togglingWeb) return;
-    togglingWeb = true;
-    try { await toggleSessionWebAccess({ store, api, bridge, rootEl: callbacks.rootEl }); }
-    finally { togglingWeb = false; }
+  let togglingKey = "";
+  async function runToolbarToggle(key, fn) {
+    if (togglingKey === key) return;
+    togglingKey = key;
+    try { await fn({ store, api, bridge, rootEl: callbacks.rootEl }); }
+    finally { togglingKey = ""; }
   }
 
   const toolbar = createComposerToolbar({
@@ -76,13 +87,25 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     onOpenSlash: () => palettes?.openSlash(),
     onOpenMention: () => palettes?.openMention(),
     onAttachClick: () => fileInput.click(),
-    onToggleWeb: () => toggleSessionWeb(),
+    onToggleWeb: () => runToolbarToggle("web", toggleSessionWebAccess),
+    onTogglePlan: () => runToolbarToggle("plan", toggleSessionPlanMode),
+    onToggleAutopilot: () => runToolbarToggle("autopilot", toggleSessionAutopilot),
     onOpenPresets: () => palettes?.openPresets(),
+  });
+  const queueTray = createQueueTray({
+    api, store, bridge, rootEl: callbacks.rootEl,
+    onEditItem: (item) => {
+      composerInput.value = item.content || "";
+      pendingContextRefs = Array.isArray(item.context_refs) ? item.context_refs.slice() : [];
+      renderContextChips();
+      composerInput.focus();
+    },
   });
 
   const composerForm = h(
     "form",
     { id: "agent-composer-form", className: "agent-composer", "aria-label": "Agent message composer" },
+    queueTray.el,
     contextChipsEl,
     attachmentsStripEl,
     visionWarnEl,
@@ -99,10 +122,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
 
   container.replaceChildren(transcriptWrapEl, composerWrap);
 
-  let liveArticleEl = null;
-  let liveReasoningDetails = null;
-  let liveReasoningBody = null;
-  let liveContentEl = null;
+  let liveArticleEl = null, liveStreamingPillEl = null, liveReasoningDetails = null, liveReasoningBody = null, liveContentEl = null, elapsedTimerId = 0;
 
   const isNearBottom = () => transcriptEl.scrollHeight - transcriptEl.scrollTop - transcriptEl.clientHeight <= SCROLL_LATCH_PX;
   const scrollToBottom = () => {
@@ -138,26 +158,10 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     if (pendingContextRefs.length === 0) { contextChipsEl.replaceChildren(); return; }
     replaceContent(
       contextChipsEl,
-      pendingContextRefs.map((ref, idx) =>
-        h(
-          "span",
-          { className: `agent-inline-chip is-${ref.kind}` },
-          ref.label,
-          h("button", {
-            type: "button",
-            className: "agent-context-chip-x",
-            "aria-label": `Remove ${ref.label}`,
-            text: "×",
-            on: {
-              click: () => {
-                pendingContextRefs = pendingContextRefs.filter((_, i) => i !== idx);
-                renderContextChips();
-                updateComposerState(store.getState());
-              },
-            },
-          })
-        )
-      )
+      pendingContextRefs.map((ref, idx) => h("span", { className: `agent-inline-chip is-${ref.kind}` }, ref.label, h("button", {
+        type: "button", className: "agent-context-chip-x", "aria-label": `Remove ${ref.label}`, text: "×",
+        on: { click: () => { pendingContextRefs = pendingContextRefs.filter((_, i) => i !== idx); renderContextChips(); updateComposerState(store.getState()); } },
+      })))
     );
   }
 
@@ -185,8 +189,11 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     onCommand: (cmd) => {
       composerInput.value = "";
       handleSlashCommand(cmd, {
-        store, api, bridge, callbacks, palettes,
-        onToggleWeb: () => toggleSessionWeb(),
+        store, api, bridge, callbacks, palettes, composerInput,
+        onToggleWeb: () => runToolbarToggle("web", toggleSessionWebAccess),
+        onTogglePlan: () => runToolbarToggle("plan", toggleSessionPlanMode),
+        onEnableGoal: () => runToolbarToggle("goal", activateGoalMode),
+        onToggleAutopilot: () => runToolbarToggle("autopilot", toggleSessionAutopilot),
         clearRefs: () => { pendingContextRefs = []; renderContextChips(); updateComposerState(store.getState()); },
       });
     },
@@ -253,54 +260,25 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   };
   stopBtn.addEventListener("click", onStopClick);
 
-  async function submitComposer() {
-    const session = store.getState().activeSession;
-    if (sending || !session || session.status === "running" || session.status === "awaiting_approval") return;
-    const text = composerInput.value.trim();
-    if (!text && pendingAttachments.length === 0 && pendingContextRefs.length === 0) return;
-
-    const attachmentsToSend = pendingAttachments.slice();
-    const refsToSend = pendingContextRefs.slice();
-    const tempId = makeClientId("opt");
-    sending = true;
-    composerInput.value = "";
-    pendingAttachments = [];
-    pendingContextRefs = [];
-    renderAttachmentsStrip();
-    renderContextChips();
-    store.addOptimisticUserMessage(tempId, text, attachmentsToSend, refsToSend);
-    autoFollowScroll = true;
-
-    try {
-      const resp = await api.submitTurn(session.id, {
-        content: text,
-        attachments: attachmentsToSend.map((a) => ({ mime: a.mime, name: a.name, data_base64: a.data_base64 })),
-        context_refs: refsToSend,
-        idempotency_key: makeClientId("turn"),
-      });
-      store.reconcileOptimisticMessage(tempId, resp?.user_message || null);
-    } catch (err) {
-      store.rollbackOptimisticMessage(tempId);
-      composerInput.value = text;
-      pendingAttachments = attachmentsToSend;
-      pendingContextRefs = refsToSend;
-      renderAttachmentsStrip();
-      renderContextChips();
-      const msg = err?.message || "Failed to send message.";
-      bridge?.showToast?.(msg, true);
-      announce(callbacks.rootEl, msg, "assertive");
-    } finally {
-      sending = false;
-      updateComposerState(store.getState());
-    }
+  function submitComposer(queueMode = "queue") {
+    if (sending) return;
+    return submitComposerOrQueue({
+      store, api, bridge, callbacks, composerInput, queueMode,
+      getDraft: () => ({ text: composerInput.value.trim(), attachments: pendingAttachments.slice(), refs: pendingContextRefs.slice() }),
+      clearDraft: () => { composerInput.value = ""; pendingAttachments = []; pendingContextRefs = []; renderAttachmentsStrip(); renderContextChips(); },
+      restoreDraft: (t, a, r) => { composerInput.value = t; pendingAttachments = a; pendingContextRefs = r; renderAttachmentsStrip(); renderContextChips(); },
+      setSending: (v) => { sending = v; },
+      setAutoFollow: (v) => { autoFollowScroll = v; },
+      updateComposer: updateComposerState,
+    });
   }
 
-  const onFormSubmit = (ev) => { ev.preventDefault(); submitComposer(); };
+  const onFormSubmit = (ev) => { ev.preventDefault(); submitComposer("queue"); };
   const onComposerKeydown = (ev) => {
     if (palettes.handleKeydown(ev)) return;
     if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229 && !ev.shiftKey) {
       ev.preventDefault();
-      submitComposer();
+      submitComposer((ev.metaKey || ev.ctrlKey) ? "steer" : "queue");
     }
   };
   composerForm.addEventListener("submit", onFormSubmit);
@@ -353,6 +331,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     }
 
     const isBusy = state.activeSession.status === "running" || state.activeSession.status === "awaiting_approval";
+    const turnElapsedByMsgId = computeTurnDurationsByMsgId(state.messages, isBusy);
     let lastUserMsgId = "";
     for (let i = state.messages.length - 1; i >= 0; i--) {
       if (state.messages[i].role === "user" && !state.messages[i]._optimistic) { lastUserMsgId = state.messages[i].id; break; }
@@ -383,6 +362,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       const parts = renderMessagePartsGrouped(msg, state, renderDeps, mountedRunIds, mountedApprovalIds);
       const footer = msg._optimistic ? null : buildMessageActionsFooter(msg, {
         isUser, isLastUser: isUser && msg.id === lastUserMsgId, isBusy, msgText,
+        turnElapsed: turnElapsedByMsgId.get(msg.id) || "",
         onUndoLastTurn: () => triggerUndoLastTurn(false), rootEl: callbacks.rootEl, bridge,
       });
       const article = h("article", { className: isUser ? "agent-msg is-user" : "agent-msg is-assistant", dataset: { messageId: msg.id, compaction: msg.compaction_state || "active" } }, h("div", { className: "agent-msg-head" }, head), h("div", { className: "agent-msg-body" }, parts), isUser ? null : footer);
@@ -397,6 +377,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
         announce(callbacks.rootEl, `Approval required for ${appr.tool_name || "tool"}: ${appr.risk_summary || "review action"}`, "assertive");
       }
     }
+    mountQuestionCards(nodes, state, renderQuestionCard, { rootEl: callbacks.rootEl, api, store, bridge, onSyncSession: callbacks.onSyncSession }, approvalCardCleanups, announcedQuestions);
     for (const w of state.warnings) nodes.push(h("div", { className: "agent-inline-warning", role: "status" }, h("span", { "aria-hidden": "true", text: "⚠" }), ` ${w.code}: ${w.message}`));
     if (state.turnError) nodes.push(h("div", { className: "agent-inline-error", role: "alert" }, h("span", { "aria-hidden": "true", text: "✕" }), ` ${state.turnError.code}: ${state.turnError.message}`));
     replaceContent(historyHostEl, nodes);
@@ -406,15 +387,13 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     const live = state.liveTurn;
     if (!live || (!live.reasoning && !live.content && state.activeSession?.status !== "running")) {
       liveHostEl.replaceChildren();
-      liveArticleEl = null;
+      liveArticleEl = null; liveStreamingPillEl = null;
       return;
     }
     if (!liveArticleEl) {
       const built = createLiveTurnArticle(reasoningOpenById);
-      liveArticleEl = built.articleEl;
-      liveReasoningDetails = built.reasoningDetails;
-      liveReasoningBody = built.reasoningBody;
-      liveContentEl = built.contentEl;
+      liveArticleEl = built.articleEl; liveStreamingPillEl = built.streamingPillEl;
+      liveReasoningDetails = built.reasoningDetails; liveReasoningBody = built.reasoningBody; liveContentEl = built.contentEl;
       liveHostEl.replaceChildren(liveArticleEl);
     }
     liveReasoningDetails.hidden = !live.reasoning;
@@ -434,16 +413,30 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     patchUndoBusyGuardsDOM(historyHostEl, state);
   }
 
+  function syncLiveElapsed(state) {
+    const info = formatTurnStatusText(state.activeSession, state.liveTurn, state.messages, state.questionsById);
+    if (typeof info === "string") {
+      composerStatusEl.textContent = info;
+      if (elapsedTimerId) { window.clearInterval(elapsedTimerId); elapsedTimerId = 0; }
+      return;
+    }
+    composerStatusEl.textContent = info.text;
+    if (liveStreamingPillEl) liveStreamingPillEl.textContent = info.elapsed ? `Streaming… · ${info.elapsed}` : "Streaming…";
+    if (!elapsedTimerId) elapsedTimerId = window.setInterval(() => syncLiveElapsed(store.getState()), 250);
+  }
+
   function updateComposerState(state) {
     const session = state.activeSession;
     const isActiveTurn = session?.status === "running" || session?.status === "awaiting_approval";
     stopBtn.hidden = !isActiveTurn;
-    sendBtn.hidden = isActiveTurn;
+    sendBtn.hidden = false;
+    sendBtn.textContent = isActiveTurn ? "Queue" : "Send";
+    sendBtn.title = isActiveTurn ? "Enter to queue · ⌘+Enter to steer after current tool" : "Send message";
     sendBtn.disabled = !session || sending;
     effortSelect.disabled = !session;
     effortSelect.value = session?.params?.reasoning_effort || "inherit";
     toolbar.update({ session, settings: state.settings, presets: state.presets });
-    composerStatusEl.textContent = !session ? "No session" : isActiveTurn ? (session.status === "awaiting_approval" ? "Awaiting approval…" : `Running (step ${session.step_count || 1}/${session.max_steps || 25})…`) : "Ready";
+    syncLiveElapsed(state);
   }
 
   return {
@@ -452,6 +445,9 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       if (reason === "delta") { if (!rafId) rafId = window.requestAnimationFrame(() => { rafId = 0; patchLiveTurnInPlace(store.getState()); }); return; }
       if (reason === "tool-output") { if (!toolOutputRafId) toolOutputRafId = window.requestAnimationFrame(() => { toolOutputRafId = 0; patchLiveToolOutputsInPlace(store.getState()); }); return; }
       updateComposerState(state);
+      if (reason === "init" || reason === "hydrate" || reason === "session" || reason === "plan") planPanel.update(state);
+      if (reason === "init" || reason === "hydrate" || reason === "session" || reason === "queue") queueTray.update(state);
+      if (reason === "init" || reason === "hydrate" || reason === "session" || reason === "subagent") subagentPanel.update(state);
       if (HISTORY_REASONS.has(reason) || reason === "projects" || reason === "catalog") {
         renderHistory(state);
         patchLiveTurnInPlace(state);
@@ -475,10 +471,12 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     destroy() {
       window.cancelAnimationFrame(rafId);
       window.cancelAnimationFrame(toolOutputRafId);
+      window.clearInterval(elapsedTimerId);
       for (const fn of approvalCardCleanups) fn();
       approvalCardCleanups = [];
       palettes.destroy();
       toolbar.destroy();
+      queueTray.destroy();
       transcriptEl.removeEventListener("wheel", onWheel);
       transcriptEl.removeEventListener("scroll", onScroll);
       fileInput.removeEventListener("change", onFileChange);

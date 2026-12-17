@@ -25,8 +25,19 @@ type managedServer struct {
 	allowlist []string
 	builtin   bool
 
-	mu     sync.Mutex
-	status config.MCPServerStatus
+	mu         sync.Mutex
+	status     config.MCPServerStatus
+	cachedDefs []ToolSchema
+}
+
+// CatalogTool describes one discovered tool from a connected MCP server for deferred search.
+type CatalogTool struct {
+	ServerName  string          `json:"server_name"`
+	ToolName    string          `json:"tool_name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	Origin      string          `json:"origin,omitempty"`
+	Status      string          `json:"status"`
 }
 
 // Registry manages the built-in Qwegn MCP client plus optional external MCP servers,
@@ -253,10 +264,16 @@ func probeManagedServer(ctx context.Context, s *managedServer) config.MCPServerS
 	}
 
 	summaries := make([]config.MCPToolSummary, 0, len(defs))
+	allowedDefs := make([]ToolSchema, 0, len(defs))
 	for _, d := range defs {
 		if len(s.allowlist) > 0 && !slices.Contains(s.allowlist, d.Name) {
 			continue
 		}
+		allowedDefs = append(allowedDefs, ToolSchema{
+			Name:        d.Name,
+			Description: strings.TrimSpace(d.Description),
+			InputSchema: d.InputSchema,
+		})
 		summaries = append(summaries, config.MCPToolSummary{
 			Name:        d.Name,
 			Description: strings.TrimSpace(d.Description),
@@ -268,7 +285,164 @@ func probeManagedServer(ctx context.Context, s *managedServer) config.MCPServerS
 	s.status.Tools = summaries
 	s.status.TotalTools = len(summaries)
 	s.status.LatencyMS = latency
+	s.cachedDefs = allowedDefs
 	return copyServerStatus(s.status)
+}
+
+// SearchTools discovers MCP tools across registered servers (lazily probing unprobed servers),
+// ranking matches across tool name, server name, description, and input schema.
+func (r *Registry) SearchTools(ctx context.Context, query, serverFilter string, limit int) []CatalogTool {
+	if limit <= 0 {
+		limit = 10
+	} else {
+		limit = min(limit, 25)
+	}
+	srvFilter := strings.ToLower(strings.TrimSpace(serverFilter))
+	r.probeConnectingServers(ctx, srvFilter)
+
+	rawQuery := strings.ToLower(strings.TrimSpace(query))
+	tokens := tokenizeCatalogQuery(rawQuery)
+	matches := r.rankCatalogTools(srvFilter, rawQuery, tokens)
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+
+	out := make([]CatalogTool, len(matches))
+	for i, m := range matches {
+		out[i] = m.tool
+	}
+	return out
+}
+
+type rankedCatalogTool struct {
+	tool  CatalogTool
+	score int
+}
+
+func (r *Registry) probeConnectingServers(ctx context.Context, srvFilter string) {
+	var needProbe []*managedServer
+	for _, srv := range r.servers {
+		if srvFilter != "" && strings.ToLower(srv.name) != srvFilter {
+			continue
+		}
+		srv.mu.Lock()
+		connecting := srv.client != nil && srv.status.Status == config.MCPStatusConnecting
+		srv.mu.Unlock()
+		if connecting {
+			needProbe = append(needProbe, srv)
+		}
+	}
+	if len(needProbe) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, srv := range needProbe {
+		wg.Add(1)
+		go func(s *managedServer) {
+			defer wg.Done()
+			_ = probeManagedServer(ctx, s)
+		}(srv)
+	}
+	wg.Wait()
+}
+
+func (r *Registry) rankCatalogTools(srvFilter, rawQuery string, tokens []string) []rankedCatalogTool {
+	var matches []rankedCatalogTool
+	for _, srv := range r.servers {
+		if srvFilter != "" && strings.ToLower(srv.name) != srvFilter {
+			continue
+		}
+		srv.mu.Lock()
+		st := string(srv.status.Status)
+		defs := slices.Clone(srv.cachedDefs)
+		origin := srv.origin
+		srv.mu.Unlock()
+
+		for _, d := range defs {
+			score := scoreCatalogTool(srv.name, d, rawQuery, tokens)
+			if rawQuery != "" && score == 0 {
+				continue
+			}
+			matches = append(matches, rankedCatalogTool{
+				tool: CatalogTool{
+					ServerName:  srv.name,
+					ToolName:    d.Name,
+					Description: d.Description,
+					InputSchema: d.InputSchema,
+					Origin:      origin,
+					Status:      st,
+				},
+				score: score,
+			})
+		}
+	}
+	slices.SortFunc(matches, func(a, b rankedCatalogTool) int {
+		if a.score != b.score {
+			return b.score - a.score
+		}
+		if a.tool.ServerName != b.tool.ServerName {
+			return strings.Compare(a.tool.ServerName, b.tool.ServerName)
+		}
+		return strings.Compare(a.tool.ToolName, b.tool.ToolName)
+	})
+	return matches
+}
+
+func tokenizeCatalogQuery(q string) []string {
+	if q == "" {
+		return nil
+	}
+	fields := strings.FieldsFunc(q, func(r rune) bool {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return false
+		}
+		return r != '_' && r != '-' && r != '/'
+	})
+	seen := make(map[string]struct{}, len(fields))
+	tokens := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if f == "" {
+			continue
+		}
+		if _, ok := seen[f]; !ok {
+			seen[f] = struct{}{}
+			tokens = append(tokens, f)
+		}
+	}
+	return tokens
+}
+
+func scoreCatalogTool(serverName string, d ToolSchema, rawQuery string, tokens []string) int {
+	if rawQuery == "" {
+		return 1
+	}
+	srvLow := strings.ToLower(serverName)
+	nameLow := strings.ToLower(d.Name)
+	fullLow := srvLow + "/" + nameLow
+	descLow := strings.ToLower(d.Description)
+	schemaLow := strings.ToLower(string(d.InputSchema))
+
+	score := 0
+	if nameLow == rawQuery || fullLow == rawQuery {
+		score += 100
+	} else if strings.Contains(nameLow, rawQuery) || strings.Contains(fullLow, rawQuery) {
+		score += 40
+	}
+	for _, tok := range tokens {
+		if strings.Contains(nameLow, tok) {
+			score += 20
+		}
+		if strings.Contains(srvLow, tok) {
+			score += 12
+		}
+		if strings.Contains(descLow, tok) {
+			score += 8
+		}
+		if strings.Contains(schemaLow, tok) {
+			score += 4
+		}
+	}
+	return score
 }
 
 func copyServerStatus(st config.MCPServerStatus) config.MCPServerStatus {

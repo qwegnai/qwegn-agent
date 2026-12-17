@@ -5,6 +5,8 @@
     "/ui/agent/agent.css",
     "/ui/agent/css/agent-cards.css",
     "/ui/agent/css/agent-compact.css",
-    "/ui/agent/css/agent-palette.css"
+    "/ui/agent/css/agent-palette.css",
+    "/ui/agent/css/agent-plan.css",
+    "/ui/agent/css/agent-subagents.css"
   ]
 }

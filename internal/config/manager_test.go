@@ -159,3 +159,35 @@ func TestManager_PatchUnrelatedErgonomicFieldWhileDiskAutoModeActive(t *testing.
 		t.Fatalf("PatchErgonomic(default_approval_mode=auto) err = %v, want ErrLockedSetting", err)
 	}
 }
+
+func TestGetAutoReloadsOnExternalDiskEdit(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if got := mgr.Get().Ergonomic.ToolTimeoutSeconds; got != DefaultToolTimeoutSeconds {
+		t.Fatalf("initial ToolTimeoutSeconds = %d, want %d", got, DefaultToolTimeoutSeconds)
+	}
+
+	// Simulate editing ~/.qwg/agent/settings.json directly on disk with another tool/editor.
+	s := mgr.Get()
+	s.Ergonomic.ToolTimeoutSeconds = 300
+	raw, err := json.MarshalIndent(diskSettings{
+		Version:   s.Version,
+		Ergonomic: s.Ergonomic,
+		Locked:    s.Locked,
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent: %v", err)
+	}
+	if err := os.WriteFile(mgr.Path(), append(raw, '\n'), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	if got := mgr.Get().Ergonomic.ToolTimeoutSeconds; got != 300 {
+		t.Fatalf("expected Get() to auto-reload ToolTimeoutSeconds=300 from disk, got %d", got)
+	}
+}

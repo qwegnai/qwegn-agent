@@ -15,6 +15,7 @@ import (
 
 	"github.com/qwegnai/qwegn-agent/internal/engine"
 	"github.com/qwegnai/qwegn-agent/internal/policy"
+	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
 )
@@ -50,11 +51,12 @@ type TurnRequest struct {
 
 // TurnInfo summarizes an accepted turn or resumed paused run.
 type TurnInfo struct {
-	TurnID      string
-	SessionID   string
-	UserMessage store.Message
-	UserParts   []store.MessagePart
-	SnapshotSeq uint64
+	TurnID       string
+	SessionID    string
+	SessionTitle string
+	UserMessage  store.Message
+	UserParts    []store.MessagePart
+	SnapshotSeq  uint64
 }
 
 // LiveTurnSnapshot captures in-flight streaming turn progress for reload hydration.
@@ -74,6 +76,10 @@ type SessionSnapshot struct {
 	PartsByMessage   map[string][]store.MessagePart
 	ToolRuns         []store.ToolRun
 	PendingApprovals []store.ApprovalView
+	PendingQuestions []store.UserQuestion
+	Plan             *store.SessionPlan
+	Subagents        []store.AgentRun
+	AgentEdges       []store.AgentEdge
 	Compactions      []store.Compaction
 	LiveTurn         *LiveTurnSnapshot
 	SnapshotSeq      uint64
@@ -84,6 +90,7 @@ type SessionSnapshot struct {
 
 // SessionStore is the narrow store contract consumed by Manager.
 type SessionStore interface {
+	CreateSession(ctx context.Context, sess store.Session) (store.Session, error)
 	GetSession(ctx context.Context, id string) (store.Session, error)
 	UpdateSessionStatus(ctx context.Context, id string, status store.SessionStatus, pauseReason store.PauseReason, interruptedOnRestart *bool) error
 	UpdateSessionQwgSessionID(ctx context.Context, id, qwgSessionID string) error
@@ -91,6 +98,7 @@ type SessionStore interface {
 	IncrementSummaryFiles(ctx context.Context, id string, delta int) error
 	AppendMessage(ctx context.Context, msg store.Message, parts []store.MessagePart) (store.Message, error)
 	ListMessages(ctx context.Context, sessionID string) ([]store.Message, map[string][]store.MessagePart, error)
+	CloneActiveMessages(ctx context.Context, srcSessionID, dstSessionID string) (int, error)
 	DeleteMessagesFromSeq(ctx context.Context, sessionID string, fromSeq int) (int, error)
 	CreateToolRun(ctx context.Context, run store.ToolRun) (store.ToolRun, error)
 	UpdateToolRun(ctx context.Context, run store.ToolRun) error
@@ -102,6 +110,20 @@ type SessionStore interface {
 	ResolveApproval(ctx context.Context, id string, decision store.ApprovalStatus, resolvedAt time.Time) (store.ApprovalView, error)
 	CancelPendingApproval(ctx context.Context, id string, cancelledAt time.Time) error
 	ListPendingApprovals(ctx context.Context, sessionID string) ([]store.ApprovalView, error)
+	ListPendingApprovalsForSubtree(ctx context.Context, sessionID string) ([]store.ApprovalView, error)
+	CreateAgentRun(ctx context.Context, run store.AgentRun) (store.AgentRun, error)
+	UpdateAgentRun(ctx context.Context, run store.AgentRun) error
+	GetAgentRun(ctx context.Context, id string) (store.AgentRun, error)
+	ListAgentRuns(ctx context.Context, parentSessionID string) ([]store.AgentRun, error)
+	CreateAgentEdge(ctx context.Context, edge store.AgentEdge) (store.AgentEdge, error)
+	ListAgentEdges(ctx context.Context, parentSessionID string) ([]store.AgentEdge, error)
+	UpsertSessionPlan(ctx context.Context, plan store.SessionPlan) (store.SessionPlan, error)
+	GetSessionPlan(ctx context.Context, sessionID string) (store.SessionPlan, bool, error)
+	CreateUserQuestion(ctx context.Context, q store.UserQuestion) (store.UserQuestion, error)
+	GetUserQuestion(ctx context.Context, id string) (store.UserQuestion, error)
+	AnswerUserQuestion(ctx context.Context, id, answerText, selectedOpt string, answeredAt time.Time) (store.UserQuestion, error)
+	ResolveUserQuestionStatus(ctx context.Context, id string, status store.QuestionStatus, resolvedAt time.Time) (store.UserQuestion, error)
+	ListPendingUserQuestions(ctx context.Context, sessionID string) ([]store.UserQuestion, error)
 	AddSessionAllowRule(ctx context.Context, rule store.SessionAllowRule) error
 	ListSessionAllowRules(ctx context.Context, sessionID string) ([]store.SessionAllowRule, error)
 	CommitCompaction(ctx context.Context, sessionID string, summarizedMsgIDs, droppedMsgIDs []string, c store.Compaction) (store.Compaction, error)
@@ -160,6 +182,17 @@ func WithClock(fn func() time.Time) Option {
 	}
 }
 
+// WithQuestionTTL overrides the timeout duration for ask_user prompts (primarily for tests).
+func WithQuestionTTL(d time.Duration) Option {
+	return func(m *Manager) error {
+		if d <= 0 {
+			return errors.New("loop: question TTL must be positive")
+		}
+		m.questionTTLOverride = d
+		return nil
+	}
+}
+
 type pendingApprovalMeta struct {
 	canApproveSession bool
 	allowPattern      string
@@ -167,17 +200,25 @@ type pendingApprovalMeta struct {
 }
 
 type activeRun struct {
-	turnID     string
-	sessionID  string
-	cancel     context.CancelFunc
-	done       chan struct{}
-	stopReason atomic.Value // "user_stop" | "shutdown"
+	turnID          string
+	sessionID       string
+	parentSessionID string
+	subagentRunID   string
+	subagentRole    store.AgentRole
+	subagentDepth   int
+	forkedPrefix    bool
+	allowedTools    []string
+	ap              *autopilotState
+	cancel          context.CancelFunc
+	done            chan struct{}
+	stopReason      atomic.Value // "user_stop" | "shutdown"
 
 	mu              sync.Mutex
 	step            int
 	reasoning       strings.Builder
 	content         strings.Builder
 	activeToolOrder []string
+	steers          []string
 	startedAt       time.Time
 }
 
@@ -214,30 +255,72 @@ func (r *activeRun) removeActiveTool(id string) {
 	r.activeToolOrder = out
 }
 
+func (r *activeRun) pushSteer(msg string) {
+	if r == nil || strings.TrimSpace(msg) == "" {
+		return
+	}
+	r.mu.Lock()
+	r.steers = append(r.steers, msg)
+	r.mu.Unlock()
+}
+
+func (r *activeRun) peekSteers() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.steers) == 0 {
+		return nil
+	}
+	out := make([]string, len(r.steers))
+	copy(out, r.steers)
+	return out
+}
+
+func (r *activeRun) consumeSteers(count int) {
+	if r == nil || count <= 0 {
+		return
+	}
+	r.mu.Lock()
+	if count >= len(r.steers) {
+		r.steers = nil
+	} else {
+		r.steers = append([]string(nil), r.steers[count:]...)
+	}
+	r.mu.Unlock()
+}
+
 // Manager orchestrates decoupled session turns, approvals, compaction, undo, and live SSE streaming.
 type Manager struct {
-	store        SessionStore
-	settings     policy.SettingsProvider
-	engine       EngineClient
-	policy       PolicyEvaluator
-	broker       *policy.ApprovalBroker
-	tools        ToolExecutor
-	hub          *EventHub
-	dataDir      string
-	agentDataDir string
-	realHomeDir  string
-	logger       *slog.Logger
-	nowFn        func() time.Time
+	store               SessionStore
+	settings            policy.SettingsProvider
+	engine              EngineClient
+	policy              PolicyEvaluator
+	broker              *policy.ApprovalBroker
+	qBroker             *questionBroker
+	subagents           *subagentCoordinator
+	tools               ToolExecutor
+	hub                 *EventHub
+	dataDir             string
+	agentDataDir        string
+	realHomeDir         string
+	logger              *slog.Logger
+	nowFn               func() time.Time
+	questionTTLOverride time.Duration
 
 	wg sync.WaitGroup
 
-	mu           sync.Mutex
-	closed       bool
-	activeRuns   map[string]*activeRun
-	busySessions map[string]struct{}
-	pendingMeta  map[string]pendingApprovalMeta
-	wsLocks      map[string]*sync.Mutex
-	idem         *idempotencyCache
+	mu            sync.Mutex
+	closed        bool
+	activeRuns    map[string]*activeRun
+	busySessions  map[string]struct{}
+	pendingMeta   map[string]pendingApprovalMeta
+	wsLocks       map[string]*sync.Mutex
+	idem          *idempotencyCache
+	queueMu       sync.Mutex
+	queueLaunchMu sync.Mutex
+	queues        map[string][]*QueuedMessage
 }
 
 func validateManagerDeps(deps Deps) error {
@@ -293,6 +376,7 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error) {
 		engine:       deps.Engine,
 		policy:       deps.Policy,
 		broker:       broker,
+		qBroker:      newQuestionBroker(),
 		tools:        deps.Tools,
 		hub:          hub,
 		dataDir:      filepath.Clean(deps.DataDir),
@@ -304,7 +388,9 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error) {
 		busySessions: make(map[string]struct{}),
 		pendingMeta:  make(map[string]pendingApprovalMeta),
 		wsLocks:      make(map[string]*sync.Mutex),
+		queues:       make(map[string][]*QueuedMessage),
 	}
+	m.subagents = newSubagentCoordinator(m)
 	for _, opt := range opts {
 		if err := opt(m); err != nil {
 			return nil, err
@@ -327,7 +413,8 @@ func (m *Manager) StartTurn(ctx context.Context, sessionID string, req TurnReque
 		return cached, nil
 	}
 
-	if err := m.verifySessionAcceptsTurn(ctx, sessionID); err != nil {
+	sess, err := m.verifySessionAcceptsTurn(ctx, sessionID)
+	if err != nil {
 		return TurnInfo{}, err
 	}
 
@@ -342,15 +429,17 @@ func (m *Manager) StartTurn(ctx context.Context, sessionID string, req TurnReque
 		return TurnInfo{}, err
 	}
 
-	maxSteps := m.settings.Get().Ergonomic.MaxStepsPerTurn
-	snapshotSeq := m.publishTurnStarted(sessionID, run, userMsg.Seq)
+	maxSteps := 0
+	autoTitle := m.maybeAutoCaptionSession(ctx, sess, userMsg.Seq, req)
+	snapshotSeq := m.publishTurnStarted(sessionID, run, userMsg.Seq, autoTitle)
 
 	info := TurnInfo{
-		TurnID:      run.turnID,
-		SessionID:   sessionID,
-		UserMessage: userMsg,
-		UserParts:   parts,
-		SnapshotSeq: snapshotSeq,
+		TurnID:       run.turnID,
+		SessionID:    sessionID,
+		SessionTitle: autoTitle,
+		UserMessage:  userMsg,
+		UserParts:    parts,
+		SnapshotSeq:  snapshotSeq,
 	}
 	m.idem.put(sessionID, req.IdempotencyKey, payloadHash, info)
 
@@ -367,18 +456,18 @@ func validateTurnRequest(req TurnRequest) error {
 	return validateIdempotencyKey(req.IdempotencyKey)
 }
 
-func (m *Manager) verifySessionAcceptsTurn(ctx context.Context, sessionID string) error {
+func (m *Manager) verifySessionAcceptsTurn(ctx context.Context, sessionID string) (store.Session, error) {
 	sess, err := m.store.GetSession(ctx, sessionID)
 	if err != nil {
-		return err
+		return store.Session{}, err
 	}
 	if sess.Status == store.SessionArchived {
-		return fmt.Errorf("%w: archived session cannot accept turns", ErrSessionBusy)
+		return store.Session{}, fmt.Errorf("%w: archived session cannot accept turns", ErrSessionBusy)
 	}
 	if sess.Status == store.SessionRunning || sess.Status == store.SessionAwaitingApproval {
-		return ErrSessionBusy
+		return store.Session{}, ErrSessionBusy
 	}
-	return nil
+	return sess, nil
 }
 
 func (m *Manager) persistUserTurn(ctx context.Context, sessionID string, req TurnRequest) (store.Message, []store.MessagePart, error) {
@@ -461,14 +550,28 @@ func (m *Manager) abortActiveRun(sessionID string, run *activeRun) {
 	close(run.done)
 }
 
-func (m *Manager) buildUserParts(ctx context.Context, sessionID string, req TurnRequest) ([]store.MessagePart, error) {
-	parts := make([]store.MessagePart, 0, 1+len(req.Attachments))
-	var injected string
+func (m *Manager) resolveTurnUserInjected(ctx context.Context, sessionID string, req TurnRequest) string {
+	sess, err := m.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return ""
+	}
+	var injectedBlocks []string
 	if len(req.ContextRefs) > 0 {
-		if sess, err := m.store.GetSession(ctx, sessionID); err == nil {
-			injected, _ = m.resolveUserContextRefs(ctx, sess, req.ContextRefs)
+		if refBlock, _ := m.resolveUserContextRefs(ctx, sess, req.ContextRefs); refBlock != "" {
+			injectedBlocks = append(injectedBlocks, refBlock)
 		}
 	}
+	if sel, ok := m.engine.(SkillSelector); ok {
+		if skillBlock := selectTurnGlobalSkillsBlock(ctx, sel, sess.WorkspacePath, m.realHomeDir, req.Content, req.ContextRefs); skillBlock != "" {
+			injectedBlocks = append(injectedBlocks, skillBlock)
+		}
+	}
+	return strings.Join(injectedBlocks, "\n\n")
+}
+
+func (m *Manager) buildUserParts(ctx context.Context, sessionID string, req TurnRequest) ([]store.MessagePart, error) {
+	parts := make([]store.MessagePart, 0, 1+len(req.Attachments))
+	injected := m.resolveTurnUserInjected(ctx, sessionID, req)
 	payloadJSON := encodeUserPartPayload(req.ContextRefs, injected)
 	if req.Content != "" || payloadJSON != nil {
 		text := req.Content
@@ -490,12 +593,16 @@ func (m *Manager) buildUserParts(ctx context.Context, sessionID string, req Turn
 	return parts, nil
 }
 
-func (m *Manager) publishTurnStarted(sessionID string, run *activeRun, userMsgSeq int) uint64 {
-	startPayload, _ := json.Marshal(map[string]any{
+func (m *Manager) publishTurnStarted(sessionID string, run *activeRun, userMsgSeq int, sessionTitle string) uint64 {
+	payloadMap := map[string]any{
 		"turn_id":          run.turnID,
 		"user_message_seq": userMsgSeq,
 		"step":             1,
-	})
+	}
+	if sessionTitle != "" {
+		payloadMap["title"] = sessionTitle
+	}
+	startPayload, _ := json.Marshal(payloadMap)
 	return m.hub.Publish(sessionID, Event{
 		TurnID:    run.turnID,
 		Type:      "turn.started",
@@ -514,7 +621,7 @@ func (m *Manager) ContinuePaused(ctx context.Context, sessionID string, extraSte
 		return TurnInfo{}, ErrSessionNotPaused
 	}
 
-	maxAllowed := m.settings.Get().Ergonomic.MaxStepsPerTurn
+	maxAllowed := ResolveEffectiveMaxSteps(sess.ParamsJSON, m.settings.Get())
 	if extraSteps <= 0 || extraSteps > maxAllowed {
 		extraSteps = maxAllowed
 	}
@@ -530,7 +637,7 @@ func (m *Manager) ContinuePaused(ctx context.Context, sessionID string, extraSte
 		return TurnInfo{}, err
 	}
 
-	snapshotSeq := m.publishTurnStarted(sessionID, run, 0)
+	snapshotSeq := m.publishTurnStarted(sessionID, run, 0, "")
 	m.wg.Go(func() {
 		m.executeTurn(turnCtx, run, "continue paused session", extraSteps)
 	})
@@ -565,6 +672,8 @@ func (m *Manager) StopSession(ctx context.Context, sessionID string) (bool, erro
 	run.stopReason.CompareAndSwap(nil, "user_stop")
 	run.cancel()
 	m.broker.CancelSession(sessionID)
+	m.qBroker.CancelSession(sessionID)
+	m.subagents.CancelParent(sessionID)
 
 	select {
 	case <-run.done:
@@ -614,10 +723,12 @@ func (m *Manager) SnapshotSeq(sessionID string) uint64 {
 	return m.hub.SnapshotSeq(sessionID)
 }
 
-// DropSession removes in-memory ring and idempotency caches for a deleted session.
+// DropSession removes in-memory ring, idempotency caches, and isolated worktrees for a deleted session.
 func (m *Manager) DropSession(sessionID string) {
 	m.hub.DropSession(sessionID)
 	m.idem.dropSession(sessionID)
+	m.dropQueue(sessionID)
+	_ = sandbox.RemoveSessionWorktrees(sessionID)
 }
 
 // Shutdown cancels all running turns and waits for goroutines to finish or ctx to expire.
@@ -628,8 +739,11 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		run.stopReason.CompareAndSwap(nil, "shutdown")
 		run.cancel()
 		m.broker.CancelSession(id)
+		m.qBroker.CancelSession(id)
+		m.subagents.CancelParent(id)
 	}
 	m.mu.Unlock()
+	m.subagents.CancelAll()
 
 	done := make(chan struct{})
 	go func() {

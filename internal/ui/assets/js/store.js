@@ -3,7 +3,7 @@
  * and deterministic reducers for all 17 /v1/agent/sessions/:id/events SSE event types.
  */
 
-import { appendLiveOutput, rebuildRecentWorkspaces } from "./store-live.js";
+import { applyMessageCreatedSse, applyPlanSse, applyQuestionSse, applyQueueSse, applySubagentSse, appendLiveOutput, hydratePlanAndQuestions, rebuildRecentWorkspaces, syncActiveSessionFromSettings } from "./store-live.js";
 
 const MAX_WARNINGS = 8;
 
@@ -31,6 +31,8 @@ export function createAgentStore() {
     messages: [],
     toolRunsById: new Map(),
     approvalsById: new Map(),
+    questionsById: new Map(),
+    plan: null, queue: [], subagents: [], agentEdges: [],
     compactions: [],
     liveTurn: null,
     liveToolOutputs: new Map(),
@@ -74,7 +76,7 @@ export function createAgentStore() {
   function clearActiveSession() {
     Object.assign(state, {
       activeSessionId: null, activeSession: null, messages: [],
-      toolRunsById: new Map(), approvalsById: new Map(), compactions: [],
+      toolRunsById: new Map(), approvalsById: new Map(), questionsById: new Map(), plan: null, queue: [], subagents: [], agentEdges: [], compactions: [],
       liveTurn: null, liveToolOutputs: new Map(), watermarkSeq: 0, ringOldestSeq: 0,
       compacting: false, restartBannerDismissed: false, warnings: [], turnError: null,
     });
@@ -89,12 +91,9 @@ export function createAgentStore() {
       state.activeProjectId = detail.session.project_id;
     }
     state.messages = Array.isArray(detail.messages) ? detail.messages.slice() : [];
-    state.toolRunsById = new Map(
-      (Array.isArray(detail.tool_runs) ? detail.tool_runs : []).map((r) => [r.id, { ...r }])
-    );
-    state.approvalsById = new Map(
-      (Array.isArray(detail.pending_approvals) ? detail.pending_approvals : []).map((a) => [a.id, { ...a }])
-    );
+    state.toolRunsById = new Map((Array.isArray(detail.tool_runs) ? detail.tool_runs : []).map((r) => [r.id, { ...r }]));
+    state.approvalsById = new Map((Array.isArray(detail.pending_approvals) ? detail.pending_approvals : []).map((a) => [a.id, { ...a }]));
+    hydratePlanAndQuestions(state, detail);
     state.compactions = Array.isArray(detail.compactions) ? detail.compactions.slice() : [];
     state.liveTurn = detail.live_turn ? { ...detail.live_turn } : null;
     state.liveToolOutputs = new Map();
@@ -189,6 +188,7 @@ export function createAgentStore() {
             ...state.activeSession,
             status: data.status ?? state.activeSession.status,
             pause_reason: data.pause_reason !== undefined ? data.pause_reason : state.activeSession.pause_reason,
+            pause_detail: data.pause_detail !== undefined ? data.pause_detail : (data.status === "running" ? null : state.activeSession.pause_detail),
             step_count: data.step_count ?? state.activeSession.step_count,
             max_steps: data.max_steps ?? state.activeSession.max_steps,
             last_prompt_tokens: data.last_prompt_tokens ?? state.activeSession.last_prompt_tokens,
@@ -213,9 +213,8 @@ export function createAgentStore() {
         if (state.activeSession) {
           state.activeSession = {
             ...state.activeSession,
-            status: "running",
-            pause_reason: null,
-            interrupted_on_restart: false,
+            ...(data.title ? { title: data.title } : {}),
+            status: "running", pause_reason: null, pause_detail: null, interrupted_on_restart: false,
           };
           upsertSessionSummary(state.activeSession, true);
         }
@@ -332,6 +331,11 @@ export function createAgentStore() {
         emit("approval");
         return "applied";
 
+      case "plan.updated": applyPlanSse(state, data); emit("plan"); return "applied";
+      case "queue.updated": applyQueueSse(state, data); emit("queue"); return "applied";
+      case "message.created": applyMessageCreatedSse(state, data); emit("transcript"); return "applied";
+      case "subagent.started": case "subagent.progress": case "subagent.completed": applySubagentSse(state, eventName, data); emit("subagent"); return "applied";
+      case "question.requested": case "question.resolved": applyQuestionSse(state, eventName, data, upsertSessionSummary); emit("question"); return "applied";
       case "compaction.started":
         state.compacting = true;
         emit("context");
@@ -344,11 +348,12 @@ export function createAgentStore() {
       case "turn.completed":
         state.liveTurn = null;
         if (state.activeSession) {
-          const isPaused = data.finish_reason === "max_steps" || data.finish_reason === "repeated_tool_errors";
+          const isPaused = data.finish_reason === "max_steps" || data.finish_reason === "repeated_tool_errors" || data.finish_reason === "autopilot_timeout" || data.finish_reason === "autopilot_escalated" || data.finish_reason === "autopilot_compaction_limit";
           state.activeSession = {
             ...state.activeSession,
             status: isPaused ? "paused" : data.finish_reason === "error" ? "error" : "idle",
-            pause_reason: isPaused ? data.finish_reason : null,
+            pause_reason: isPaused ? (data.finish_reason === "max_steps" || data.finish_reason === "autopilot_timeout" || data.finish_reason === "autopilot_compaction_limit" ? "max_steps" : "repeated_tool_errors") : null,
+            pause_detail: isPaused ? (data.pause_detail || null) : null,
             step_count: data.step_count ?? state.activeSession.step_count,
           };
           upsertSessionSummary(state.activeSession, true);
@@ -365,17 +370,9 @@ export function createAgentStore() {
         emit("turn-end");
         return "applied";
 
-      case "warning":
-        handleWarningEvent(data);
-        return "applied";
-
+      case "warning": handleWarningEvent(data); return "applied";
       case "error":
-        state.turnError = {
-          code: data.code || "ERROR",
-          message: data.message || "Agent turn failed.",
-          retryable: Boolean(data.retryable),
-          ts: data.ts || new Date().toISOString(),
-        };
+        state.turnError = { code: data.code || "ERROR", message: data.message || "Agent turn failed.", retryable: Boolean(data.retryable), ts: data.ts || new Date().toISOString() };
         emit("error");
         return "applied";
 
@@ -401,6 +398,7 @@ export function createAgentStore() {
     setSettings(settings) {
       state.settings = settings || null;
       for (const root of settings?.locked?.allowed_workspace_roots || []) rememberWorkspace(root);
+      if (syncActiveSessionFromSettings(state, settings, upsertSessionSummary)) emit("context");
       emit("settings");
     },
     setDashboard(snapshot) { state.dashboard = snapshot || { model: null, connected: false }; emit("dashboard"); },
@@ -488,6 +486,7 @@ export function createAgentStore() {
     },
     rollbackOptimisticMessage(tempId) { state.messages = state.messages.filter((m) => m.id !== tempId); emit("transcript"); },
     updateApproval(approval) { if (!approval?.id) return; state.approvalsById.set(approval.id, { ...approval }); emit("approval"); },
+    updateQuestion(q) { if (!q?.id) return; state.questionsById.set(q.id, { ...q }); emit("question"); },
     markToolRunUndone,
     applyCompactionResult,
     applySseEvent,

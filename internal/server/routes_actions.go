@@ -50,13 +50,17 @@ func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	resp := map[string]any{
 		"session_id":   info.SessionID,
 		"turn_id":      info.TurnID,
 		"user_message": loop.ToMessageDTO(info.UserMessage, info.UserParts),
 		"status":       "running",
 		"snapshot_seq": info.SnapshotSeq,
-	})
+	}
+	if info.SessionTitle != "" {
+		resp["session_title"] = info.SessionTitle
+	}
+	writeJSON(w, http.StatusAccepted, resp)
 }
 
 func (s *Server) handleContinueSession(w http.ResponseWriter, r *http.Request) {
@@ -182,6 +186,124 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"approval": loop.ToApprovalDTO(resolved),
 	})
+}
+
+func (s *Server) handleAnswerQuestion(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Answer         string `json:"answer"`
+		SelectedOption string `json:"selected_option"`
+	}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &req) {
+		return
+	}
+
+	resolved, err := s.loop.AnswerQuestion(r.Context(), id, req.Answer, req.SelectedOption)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "QUESTION_NOT_FOUND", "Question not found.", nil)
+		case errors.Is(err, loop.ErrInvalidQuestionAnswer):
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		case errors.Is(err, loop.ErrQuestionExpired), errors.Is(err, store.ErrQuestionExpired):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "QUESTION_EXPIRED", "Question has expired.", nil)
+		case errors.Is(err, loop.ErrQuestionAlreadyAnswered), errors.Is(err, store.ErrQuestionAlreadyAnswered):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "QUESTION_ALREADY_RESOLVED", "Question was already answered or cancelled.", nil)
+		default:
+			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "QUESTION_ERROR", "Failed to answer question.", nil)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"question": loop.ToQuestionDTO(resolved),
+	})
+}
+
+func (s *Server) handleStopSubagent(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct{}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
+		return
+	}
+	run, err := s.loop.StopSubagent(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, loop.ErrSubagentNotFound) || errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SUBAGENT_NOT_FOUND", "Subagent run not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "SUBAGENT_STOP_ERROR", "Failed to stop subagent.", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"subagent": loop.ToAgentRunDTO(run),
+	})
+}
+
+func (s *Server) handleSubagentDiff(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	diff, err := s.loop.SubagentDiff(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, loop.ErrSubagentNotFound) || errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SUBAGENT_NOT_FOUND", "Subagent run not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "SUBAGENT_DIFF_ERROR", "Failed to compute subagent diff.", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, diff)
+}
+
+func (s *Server) handleMergeSubagent(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Force bool `json:"force"`
+	}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
+		return
+	}
+	run, merged, err := s.loop.MergeSubagent(r.Context(), id, req.Force)
+	if err != nil {
+		writeSubagentWorktreeError(w, r, err, "Failed to merge subagent worktree.")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"subagent": loop.ToAgentRunDTO(run),
+		"merged":   merged,
+	})
+}
+
+func (s *Server) handleDiscardSubagent(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct{}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
+		return
+	}
+	run, err := s.loop.DiscardSubagent(r.Context(), id)
+	if err != nil {
+		writeSubagentWorktreeError(w, r, err, "Failed to discard subagent worktree.")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"subagent": loop.ToAgentRunDTO(run),
+	})
+}
+
+func writeSubagentWorktreeError(w http.ResponseWriter, r *http.Request, err error, fallbackMsg string) {
+	var conflictErr *loop.WorktreeConflictError
+	switch {
+	case errors.Is(err, loop.ErrSubagentNotFound), errors.Is(err, store.ErrNotFound):
+		writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SUBAGENT_NOT_FOUND", "Subagent run not found.", nil)
+	case errors.Is(err, loop.ErrSessionBusy):
+		writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Subagent is still running.", nil)
+	case errors.Is(err, loop.ErrNoWorktree):
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "NO_WORKTREE", "Subagent has no isolated worktree.", nil)
+	case errors.As(err, &conflictErr):
+		writeAPIError(w, r, http.StatusConflict, "conflict_error", "WORKTREE_CONFLICT", conflictErr.Error(), map[string]any{
+			"conflicts": conflictErr.Conflicts,
+		})
+	default:
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "SUBAGENT_WORKTREE_ERROR", fallbackMsg, nil)
+	}
 }
 
 func (s *Server) handleUndoToolRun(w http.ResponseWriter, r *http.Request) {

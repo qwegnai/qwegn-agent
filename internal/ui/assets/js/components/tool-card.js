@@ -22,7 +22,7 @@ function summarizeToolTarget(run) {
   if (run.edited_path) return run.edited_path;
   const args = run.args;
   if (!args || typeof args !== "object") return "";
-  const str = String(args.path || args.command || args.query || args.pattern || "").replace(/\s+/g, " ").trim();
+  const str = String(args.path || args.command || args.query || args.question || args.title || args.server_name || args.subagent_id || args.action || args.pattern || "").replace(/\s+/g, " ").trim();
   return str.length > 72 ? `${str.slice(0, 72)}…` : str;
 }
 

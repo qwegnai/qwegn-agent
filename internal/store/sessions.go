@@ -91,6 +91,9 @@ func buildSessionListWhere(filter SessionListFilter) ([]string, []any, error) {
 	if !filter.IncludeArchived {
 		where = append(where, "status != 'archived'")
 	}
+	if !filter.IncludeSubagents {
+		where = append(where, "parent_session_id IS NULL")
+	}
 	if filter.ProjectID != nil {
 		if *filter.ProjectID == "" {
 			where = append(where, "project_id IS NULL")
@@ -311,6 +314,10 @@ func (s *Store) DeleteSession(ctx context.Context, id string) (DeleteSessionResu
 			return fmt.Errorf("store: load session %s for delete: %w", id, err)
 		}
 
+		// Cascade-delete internal subagent child sessions first because sessions.parent_session_id uses ON DELETE SET NULL.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE parent_session_id = ?", id); err != nil {
+			return fmt.Errorf("store: delete child sessions of %s: %w", id, err)
+		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?", id); err != nil {
 			return fmt.Errorf("store: delete session %s: %w", id, err)
 		}

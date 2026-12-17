@@ -20,29 +20,9 @@ func executeRunShell(ctx context.Context, runner sandbox.Runner, env ExecEnv, ra
 	if err := ctx.Err(); err != nil {
 		return Output{}, err
 	}
-	var args runShellArgs
-	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+	args, timeout, err := validateRunShellRequest(rawArgs, runner, env)
+	if err != nil {
 		return Output{}, err
-	}
-	if args.Command == "" {
-		return Output{}, fmt.Errorf("%w: run_shell requires non-empty command", ErrInvalidArgs)
-	}
-	if env.Jail == nil || env.Jail.WorkspaceRoot() == nil {
-		return Output{}, ErrNoWorkspace
-	}
-	if runner == nil {
-		return Output{}, errors.New("run_shell: sandbox runner unavailable")
-	}
-
-	timeout := env.ToolTimeout
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
-	if args.TimeoutSeconds > 0 {
-		reqTimeout := time.Duration(args.TimeoutSeconds) * time.Second
-		if reqTimeout < timeout {
-			timeout = reqTimeout
-		}
 	}
 
 	res, err := runner.RunShell(ctx, sandbox.ShellRequest{
@@ -58,6 +38,12 @@ func executeRunShell(ctx context.Context, runner sandbox.Runner, env ExecEnv, ra
 	})
 
 	combined := combineShellOutput(res.Stdout, res.Stderr, res.ExitCode, res.ErrorCode)
+	if (errors.Is(err, sandbox.ErrTimeout) || res.ErrorCode == "TIMEOUT") &&
+		args.TimeoutSeconds > 0 && env.ToolTimeout > 0 && timeout < env.ToolTimeout {
+		hint := fmt.Sprintf("[hint: command timed out at your timeout_seconds=%d cap; omit timeout_seconds to use the configured %ds tool timeout]\n",
+			args.TimeoutSeconds, int(env.ToolTimeout.Seconds()))
+		combined = append(combined, hint...)
+	}
 	exitCode := res.ExitCode
 	out := Output{
 		Raw:       combined,
@@ -69,6 +55,33 @@ func executeRunShell(ctx context.Context, runner sandbox.Runner, env ExecEnv, ra
 		return out, err
 	}
 	return out, nil
+}
+
+func validateRunShellRequest(rawArgs json.RawMessage, runner sandbox.Runner, env ExecEnv) (runShellArgs, time.Duration, error) {
+	var args runShellArgs
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return runShellArgs{}, 0, err
+	}
+	if args.Command == "" {
+		return runShellArgs{}, 0, fmt.Errorf("%w: run_shell requires non-empty command", ErrInvalidArgs)
+	}
+	if env.Jail == nil || env.Jail.WorkspaceRoot() == nil {
+		return runShellArgs{}, 0, ErrNoWorkspace
+	}
+	if runner == nil {
+		return runShellArgs{}, 0, errors.New("run_shell: sandbox runner unavailable")
+	}
+
+	timeout := env.ToolTimeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	if args.TimeoutSeconds > 0 {
+		if reqTimeout := time.Duration(args.TimeoutSeconds) * time.Second; reqTimeout < timeout {
+			timeout = reqTimeout
+		}
+	}
+	return args, timeout, nil
 }
 
 func combineShellOutput(stdout, stderr []byte, exitCode int, errorCode string) []byte {

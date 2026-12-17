@@ -381,3 +381,51 @@ func TestCognitiveGuardCompactAndRerankScreen(t *testing.T) {
 		t.Fatalf("unexpected RerankScreenResponse: %+v", rs)
 	}
 }
+
+func TestSelectSkillsWire(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/cognitive/skills" {
+			http.NotFound(w, r)
+			return
+		}
+		var req engine.SkillSelectRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.UserTurn != "profile metal kernel" || len(req.Catalog) != 2 || !req.Catalog[0].ExistsOnDisk || req.MaxSelected != 5 {
+			http.Error(w, "unexpected payload", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(engine.SkillSelectResponse{
+			Selected:             []string{"metal-shaders"},
+			Shortlisted:          []string{"metal-shaders"},
+			NeedsSkill:           true,
+			NeedsSkillConfidence: 0.91,
+			LatencyMS:            4.2,
+		})
+	}))
+	defer srv.Close()
+
+	client, err := engine.NewClient(srv.URL, "secret", engine.WithHTTPClient(srv.Client()))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	res, err := client.SelectSkills(t.Context(), engine.SkillSelectRequest{
+		UserTurn: "profile metal kernel",
+		Catalog: []engine.SkillDescriptor{
+			{Name: "metal-shaders", Description: "Metal compute shaders", ExistsOnDisk: true},
+			{Name: "sql-opt", Description: "SQL indexing", ExistsOnDisk: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SelectSkills: %v", err)
+	}
+	if !res.NeedsSkill || len(res.Selected) != 1 || res.Selected[0] != "metal-shaders" {
+		t.Fatalf("unexpected SelectSkills response: %+v", res)
+	}
+}

@@ -436,4 +436,22 @@ func TestEvaluator_WebAndDownloadTools(t *testing.T) {
 			t.Errorf("download_file sensitive dest got (%+v, %v), want DecisionAsk with CanApproveSession=false", sensRes, err)
 		}
 	})
+
+	t.Run("planning, ask_user, and search_mcp_tools allowed across all modes", func(t *testing.T) {
+		t.Parallel()
+		s := config.DefaultSettings("/tmp/settings.json")
+		s.Locked.AllowAutoMode = true
+		eval, err := NewEvaluator(stubSettings{s: s}, nil)
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		for _, mode := range []config.ApprovalMode{config.ModeReadOnly, config.ModeAsk, config.ModeSandboxAuto, config.ModeAuto} {
+			for _, tool := range []string{"update_plan", "ask_user", "search_mcp_tools", "delegate_task"} {
+				res, err := eval.Evaluate(t.Context(), EvalRequest{Mode: mode, ToolName: tool, Mutating: false})
+				if err != nil || res.Decision != DecisionAllow {
+					t.Errorf("mode=%s tool=%s got (%+v, %v), want DecisionAllow", mode, tool, res, err)
+				}
+			}
+		}
+	})
 }

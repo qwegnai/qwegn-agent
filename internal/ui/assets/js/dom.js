@@ -209,7 +209,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 /**
  * Builds a small CSP-safe monochrome 14x14 SVG icon.
- * @param {"copy" | "check" | "undo" | "globe" | "paperclip" | "slash" | "at"} name
+ * @param {"copy" | "check" | "undo" | "globe" | "paperclip" | "slash" | "at" | "autopilot" | "plan"} name
  * @returns {SVGSVGElement}
  */
 export function iconSvg(name) {
@@ -240,6 +240,10 @@ export function iconSvg(name) {
   } else if (name === "at") {
     add("circle", { cx: "12", cy: "12", r: "4" });
     add("path", { d: "M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" });
+  } else if (name === "autopilot") {
+    add("path", { d: "M13 2 3 14h8l-1 8 10-12h-8l1-8z" });
+  } else if (name === "plan") {
+    add("path", { d: "M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01" });
   } else {
     add("rect", { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" });
     add("path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" });

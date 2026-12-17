@@ -50,6 +50,7 @@ type EvalRequest struct {
 	EditedPath         string // Clean relative workspace path for edit_file / download_file.
 	TargetURL          string // Target URL for web_fetch / download_file.
 	SessionWebEnabled  bool   // True when active session has web tools enabled.
+	Autopilot          bool   // True when Autopilot/Goal execution posture is active.
 	VaultWorkspacePath string // Target workspace path for qwg_vault_mount.
 	SessionAllowRules  []string
 }
@@ -605,7 +606,7 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 	}
 
 	guardRes := e.callGuard(ctx, req.Command, realHome)
-	return e.finalizeShellDecision(mode, explicitAsk, parsed, req.SessionAllowRules, guardRes), nil
+	return e.finalizeShellDecision(mode, req.Autopilot, explicitAsk, req.Command, parsed, req.SessionAllowRules, guardRes), nil
 }
 
 func checkShellStaticDenies(denyRules []string, rawCmd string, parsed ParsedShell) (EvalResult, bool) {
@@ -653,7 +654,9 @@ func checkShellFastAllow(diskAllow, sessionAllow []string, canonical string) (Ev
 
 func (e *Evaluator) finalizeShellDecision(
 	mode config.ApprovalMode,
+	autopilot bool,
 	explicitAsk string,
+	rawCmd string,
 	parsed ParsedShell,
 	sessionAllow []string,
 	guardRes EvalResult,
@@ -700,6 +703,9 @@ func (e *Evaluator) finalizeShellDecision(
 		return guardRes
 
 	case config.ModeSandboxAuto:
+		if autopilot {
+			return applyAutopilotSandboxShell(guardRes, rawCmd, parsed, canApproveSession, allowPattern)
+		}
 		return e.applySandboxAutoGuard(guardRes, canApproveSession, allowPattern)
 
 	default:
@@ -708,6 +714,25 @@ func (e *Evaluator) finalizeShellDecision(
 		guardRes.AllowPattern = allowPattern
 		return guardRes
 	}
+}
+
+func applyAutopilotSandboxShell(
+	guardRes EvalResult,
+	rawCmd string,
+	parsed ParsedShell,
+	canApproveSession bool,
+	allowPattern string,
+) EvalResult {
+	if highRisk := matchAutopilotHighRiskShell(rawCmd, parsed); highRisk != "" {
+		guardRes.Decision = DecisionAsk
+		guardRes.Reason = highRisk
+		guardRes.CanApproveSession = canApproveSession
+		guardRes.AllowPattern = allowPattern
+		return guardRes
+	}
+	guardRes.Decision = DecisionAllow
+	guardRes.Reason = "allowed inside Seatbelt sandbox under Autopilot mode"
+	return guardRes
 }
 
 func (e *Evaluator) applySandboxAutoGuard(guardRes EvalResult, canApproveSession bool, allowPattern string) EvalResult {
@@ -775,7 +800,8 @@ func (e *Evaluator) callGuard(ctx context.Context, command, realHome string) Eva
 
 func isReadOnlyTool(name string) bool {
 	switch name {
-	case "read_file", "search_files", "qwg_vault_query", "qwg_vault_status", "qwg_episodic_recover":
+	case "read_file", "search_files", "load_skill", "update_plan", "ask_user", "search_mcp_tools", "delegate_task",
+		"qwg_vault_query", "qwg_vault_status", "qwg_episodic_recover":
 		return true
 	default:
 		return false

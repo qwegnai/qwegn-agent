@@ -108,3 +108,88 @@ func TestRegistryStatusesAndReconnect(t *testing.T) {
 		t.Fatalf("expected connected after recovery, got (%+v, %v)", stUp, err)
 	}
 }
+
+func TestRegistrySearchToolsLazyProbeRankingAndAllowlist(t *testing.T) {
+	t.Parallel()
+
+	newMockMCP := func(tools []map[string]any) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Method == "notifications/initialized" {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			var result any
+			switch req.Method {
+			case "initialize":
+				result = map[string]any{"protocolVersion": "2025-03-26"}
+			case "tools/list":
+				result = map[string]any{"tools": tools}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}))
+	}
+
+	qwgSrv := newMockMCP([]map[string]any{
+		{"name": "qwg_decide", "description": "Fast decision rubric scoring", "inputSchema": map[string]any{"type": "object"}},
+		{"name": "qwg_guard", "description": "Safety guard check", "inputSchema": map[string]any{"type": "object"}},
+	})
+	defer qwgSrv.Close()
+
+	extSrv := newMockMCP([]map[string]any{
+		{"name": "navigate_page", "description": "Navigate browser tab to a URL", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"url": map[string]any{"type": "string"}}}},
+		{"name": "take_screenshot", "description": "Capture DOM screenshot", "inputSchema": map[string]any{"type": "object"}},
+		{"name": "secret_admin", "description": "Should be filtered by allowlist", "inputSchema": map[string]any{"type": "object"}},
+	})
+	defer extSrv.Close()
+
+	tr, err := mcp.NewHTTPTransport(qwgSrv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	qwgClient, err := mcp.NewClient(tr, mcp.CuratedQwegnTools())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := mcp.NewRegistry(qwgClient, []config.ExternalMCPServerConfig{
+		{
+			Name:      "playwright",
+			Transport: "http",
+			URL:       extSrv.URL,
+			Allowlist: []string{"navigate_page", "take_screenshot"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+
+	// Lazy probe triggers automatically on first SearchTools call.
+	ctx := t.Context()
+	hits := reg.SearchTools(ctx, "navigate", "", 10)
+	if len(hits) != 1 || hits[0].ServerName != "playwright" || hits[0].ToolName != "navigate_page" {
+		t.Fatalf("unexpected navigate search hits: %+v", hits)
+	}
+
+	// Allowlist blocks secret_admin even when queried directly.
+	blocked := reg.SearchTools(ctx, "secret_admin", "", 10)
+	if len(blocked) != 0 {
+		t.Fatalf("expected allowlist to filter secret_admin, got %+v", blocked)
+	}
+
+	// Description + schema matching ranks appropriately and respects server filter.
+	allPlaywright := reg.SearchTools(ctx, "", "playwright", 10)
+	if len(allPlaywright) != 2 || allPlaywright[0].ToolName != "navigate_page" || allPlaywright[1].ToolName != "take_screenshot" {
+		t.Fatalf("unexpected server-filtered listing: %+v", allPlaywright)
+	}
+
+	// Exact name match outranks description match.
+	exactHits := reg.SearchTools(ctx, "qwg_decide", "", 10)
+	if len(exactHits) != 1 || exactHits[0].ToolName != "qwg_decide" {
+		t.Fatalf("unexpected exact match: %+v", exactHits)
+	}
+}

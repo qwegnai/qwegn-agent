@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 2
+const CurrentSchemaVersion = 4
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
@@ -21,6 +21,10 @@ var (
 	ErrApprovalExpired = errors.New("store: approval expired")
 	// ErrApprovalAlreadyResolved reports that an approval gate was already resolved.
 	ErrApprovalAlreadyResolved = errors.New("store: approval already resolved")
+	// ErrQuestionExpired reports that a user question expired before being answered.
+	ErrQuestionExpired = errors.New("store: question expired")
+	// ErrQuestionAlreadyAnswered reports that a user question was already answered or resolved.
+	ErrQuestionAlreadyAnswered = errors.New("store: question already resolved")
 )
 
 // SessionStatus enumerates valid sessions.status values.
@@ -327,11 +331,12 @@ type SessionPatch struct {
 
 // SessionListFilter configures paginated session listing.
 type SessionListFilter struct {
-	IncludeArchived bool
-	ProjectID       *string
-	Limit           int
-	Cursor          string
-	Query           string
+	IncludeArchived  bool
+	IncludeSubagents bool
+	ProjectID        *string
+	Limit            int
+	Cursor           string
+	Query            string
 }
 
 // SessionListPage returns one page of sessions plus an optional next cursor.
@@ -382,9 +387,139 @@ type ApprovalView struct {
 	GuardDegraded     bool
 }
 
+// PlanItemStatus enumerates valid plan checklist item statuses.
+type PlanItemStatus string
+
+const (
+	PlanItemPending    PlanItemStatus = "pending"
+	PlanItemInProgress PlanItemStatus = "in_progress"
+	PlanItemDone       PlanItemStatus = "done"
+	PlanItemBlocked    PlanItemStatus = "blocked"
+)
+
+// Valid reports whether s is a supported PlanItemStatus.
+func (s PlanItemStatus) Valid() bool {
+	switch s {
+	case PlanItemPending, PlanItemInProgress, PlanItemDone, PlanItemBlocked:
+		return true
+	default:
+		return false
+	}
+}
+
+// PlanItem represents one checklist step in a session's active plan.
+type PlanItem struct {
+	ID     string         `json:"id"`
+	Title  string         `json:"title"`
+	Status PlanItemStatus `json:"status"`
+	Note   string         `json:"note,omitempty"`
+}
+
+// SessionPlan maps 1:1 to the session_plans SQLite table.
+type SessionPlan struct {
+	SessionID string
+	Title     string
+	Items     []PlanItem
+	UpdatedAt time.Time
+}
+
+// QuestionStatus enumerates valid user_questions.status values.
+type QuestionStatus string
+
+const (
+	QuestionPending   QuestionStatus = "pending"
+	QuestionAnswered  QuestionStatus = "answered"
+	QuestionCancelled QuestionStatus = "cancelled"
+	QuestionExpired   QuestionStatus = "expired"
+)
+
+// UserQuestion maps 1:1 to the user_questions SQLite table.
+type UserQuestion struct {
+	ID            string
+	SessionID     string
+	ToolRunID     string
+	Question      string
+	Options       []string
+	AllowFreeform bool
+	Status        QuestionStatus
+	AnswerText    *string
+	SelectedOpt   *string
+	CreatedAt     time.Time
+	AnsweredAt    *time.Time
+	ExpiresAt     time.Time
+}
+
+// AgentRunStatus enumerates valid agent_runs.status values.
+type AgentRunStatus string
+
+const (
+	AgentRunQueued    AgentRunStatus = "queued"
+	AgentRunRunning   AgentRunStatus = "running"
+	AgentRunSucceeded AgentRunStatus = "succeeded"
+	AgentRunFailed    AgentRunStatus = "failed"
+	AgentRunCancelled AgentRunStatus = "cancelled"
+	AgentRunBlocked   AgentRunStatus = "blocked"
+)
+
+// AgentRole enumerates valid subagent execution roles.
+type AgentRole string
+
+const (
+	AgentRoleResearch AgentRole = "research"
+	AgentRoleCoder    AgentRole = "coder"
+	AgentRoleVerifier AgentRole = "verifier"
+)
+
+// Valid reports whether r is a supported AgentRole.
+func (r AgentRole) Valid() bool {
+	switch r {
+	case AgentRoleResearch, AgentRoleCoder, AgentRoleVerifier:
+		return true
+	default:
+		return false
+	}
+}
+
+// AgentRun maps 1:1 to the agent_runs SQLite table.
+type AgentRun struct {
+	ID              string
+	ParentSessionID string
+	ChildSessionID  string
+	ParentRunID     *string
+	GroupID         string
+	NodeKey         string
+	Role            AgentRole
+	Goal            string
+	Depth           int
+	Status          AgentRunStatus
+	WorkspaceMode   string
+	WorktreePath    string
+	OutputSummary   *string
+	OutputBlobID    *string
+	ErrorText       *string
+	StepsUsed       int
+	TokensInput     int
+	TokensOutput    int
+	CreatedAt       time.Time
+	StartedAt       *time.Time
+	FinishedAt      *time.Time
+}
+
+// AgentEdge maps 1:1 to the agent_edges SQLite table representing DAG dependencies.
+type AgentEdge struct {
+	ID              string
+	ParentSessionID string
+	FromRunID       string
+	ToRunID         string
+	EdgeKind        string
+	CreatedAt       time.Time
+}
+
 // RecoveryReport summarizes rows repaired by RecoverOnBoot.
 type RecoveryReport struct {
-	CancelledToolRuns int
-	ExpiredApprovals  int
-	ResetSessions     int
+	CancelledToolRuns  int
+	CancelledAgentRuns int
+	ExpiredApprovals   int
+	ExpiredQuestions   int
+	ResetSessions      int
 }

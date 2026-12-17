@@ -25,6 +25,11 @@ type MCPCaller interface {
 	CallTool(ctx context.Context, sessionID, requestID, name string, args json.RawMessage) (mcp.CallResult, error)
 }
 
+// MCPSearcher discovers available tools across connected MCP servers on demand.
+type MCPSearcher interface {
+	SearchTools(ctx context.Context, query, serverFilter string, limit int) []mcp.CatalogTool
+}
+
 // ScreenClient is the narrow cognitive screening contract for untrusted external/MCP outputs.
 type ScreenClient interface {
 	RerankScreen(ctx context.Context, req engine.RerankScreenRequest) (engine.RerankScreenResponse, error)

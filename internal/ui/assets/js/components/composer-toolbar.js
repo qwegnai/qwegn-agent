@@ -23,6 +23,111 @@ export function resolveSessionWebEnabled(session, settings) {
 }
 
 /**
+ * Resolves whether read-only Plan Mode is enabled for a session.
+ * @param {Record<string, any> | null} session
+ * @returns {boolean}
+ */
+export function resolveSessionPlanMode(session) {
+  return Boolean(session?.params?.plan_mode);
+}
+
+/**
+ * Toggles read-only Plan Mode via PATCH /v1/sessions/:id, preserving return approval mode.
+ */
+export async function toggleSessionPlanMode({ store, api, bridge, rootEl, forceEnable = null, quiet = false }) {
+  const sess = store.getState().activeSession;
+  if (!sess) return;
+  const currentlyOn = resolveSessionPlanMode(sess);
+  const nextOn = forceEnable === null ? !currentlyOn : Boolean(forceEnable);
+  if (currentlyOn === nextOn && (!nextOn || sess.approval_mode === "read-only")) return;
+
+  const prevParams = sess.params ? { ...sess.params } : {};
+  const prevMode = sess.approval_mode || "sandbox-auto";
+  const returnMode = nextOn
+    ? (prevMode !== "read-only" && prevMode !== "auto" ? prevMode : prevParams.plan_return_mode || "sandbox-auto")
+    : (prevParams.plan_return_mode || (prevMode === "read-only" ? "sandbox-auto" : prevMode));
+  const nextApproval = nextOn ? "read-only" : returnMode;
+  const nextParams = { ...prevParams, plan_mode: nextOn, plan_return_mode: returnMode };
+  if (nextOn) nextParams.goal_mode = false;
+
+  store.upsertSessionSummary({ id: sess.id, approval_mode: nextApproval, params: nextParams });
+  try {
+    const resp = await api.patchSession(sess.id, { approval_mode: nextApproval, params: nextParams });
+    if (resp?.session) store.upsertSessionSummary(resp.session);
+    if (!quiet) {
+      const msg = nextOn ? `Plan mode enabled (read-only · return: ${returnMode})` : `Plan mode exited (mode: ${nextApproval})`;
+      announce(rootEl, msg);
+      bridge?.showToast?.(msg, false);
+    }
+  } catch (err) {
+    store.upsertSessionSummary({ id: sess.id, approval_mode: prevMode, params: prevParams });
+    bridge?.showToast?.(err?.message || "Failed to update Plan mode.", true);
+  }
+}
+
+/**
+ * Activates iterative Goal mode (+ Supervised Autopilot), exiting read-only Plan mode if active.
+ */
+export async function activateGoalMode({ store, api, bridge, rootEl, quiet = false }) {
+  const sess = store.getState().activeSession;
+  if (!sess) return;
+  const prevParams = sess.params ? { ...sess.params } : {};
+  const prevMode = sess.approval_mode || "sandbox-auto";
+  const nextMode = prevMode === "read-only" ? (prevParams.plan_return_mode || "sandbox-auto") : prevMode;
+  const nextParams = { ...prevParams, goal_mode: true, autopilot: true, plan_mode: false };
+
+  store.upsertSessionSummary({ id: sess.id, approval_mode: nextMode, params: nextParams });
+  try {
+    const resp = await api.patchSession(sess.id, { approval_mode: nextMode, params: nextParams });
+    if (resp?.session) store.upsertSessionSummary(resp.session);
+    if (!quiet) {
+      const msg = "Goal mode enabled (breakdown checklist · verified & supervised)";
+      announce(rootEl, msg);
+      bridge?.showToast?.(msg, false);
+    }
+  } catch (err) {
+    store.upsertSessionSummary({ id: sess.id, approval_mode: prevMode, params: prevParams });
+    bridge?.showToast?.(err?.message || "Failed to enable Goal mode.", true);
+  }
+}
+
+/**
+ * Resolves whether Supervised Autopilot execution is enabled for a session.
+ * @param {Record<string, any> | null} session
+ * @returns {boolean}
+ */
+export function resolveSessionAutopilotEnabled(session) {
+  return Boolean(session?.params?.autopilot);
+}
+
+/**
+ * Toggles per-session autopilot via PATCH /v1/sessions/:id with optimistic rollback.
+ */
+export async function toggleSessionAutopilot({ store, api, bridge, rootEl }) {
+  const state = store.getState();
+  const sess = state.activeSession;
+  if (!sess) return;
+  const prevParams = sess.params ? { ...sess.params } : {};
+  const nextAp = !resolveSessionAutopilotEnabled(sess);
+  const nextParams = { ...prevParams, autopilot: nextAp };
+  store.upsertSessionSummary({ id: sess.id, params: nextParams });
+  try {
+    const resp = await api.patchSession(sess.id, { params: nextParams });
+    if (resp?.session) store.upsertSessionSummary(resp.session);
+    const msg = !nextAp
+      ? "Autopilot disabled for this chat"
+      : sess.approval_mode === "read-only"
+        ? "Autopilot enabled (Read-Only mode — switch Mode to Sandbox Auto to allow edits & checks)"
+        : "Autopilot enabled (100 steps · 20m budget · verified & supervised)";
+    announce(rootEl, msg);
+    bridge?.showToast?.(msg, false);
+  } catch (err) {
+    store.upsertSessionSummary({ id: sess.id, params: prevParams });
+    bridge?.showToast?.(err?.message || "Failed to toggle Autopilot.", true);
+  }
+}
+
+/**
  * Toggles per-session web_enabled via PATCH /v1/sessions/:id with disk-lock guard.
  */
 export async function toggleSessionWebAccess({ store, api, bridge, rootEl }) {
@@ -123,7 +228,7 @@ function upgradeToolbarHintTooltips(items) {
   };
 }
 
-export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onAttachClick, onToggleWeb, onOpenPresets }) {
+export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onAttachClick, onToggleWeb, onToggleAutopilot, onTogglePlan, onOpenPresets }) {
   const slashBtn = h("button", {
     id: "agent-slash-btn",
     type: "button",
@@ -162,6 +267,26 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
     on: { click: () => onToggleWeb?.() },
   }, iconSvg("globe"), webLabelEl);
 
+  const autopilotBtn = h("button", {
+    id: "agent-autopilot-toggle-btn",
+    type: "button",
+    className: "agent-tb-btn agent-tb-toggle",
+    "aria-pressed": "false",
+    "aria-label": "Supervised Autopilot mode",
+    title: "Toggle supervised Autopilot execution (/autopilot)",
+    on: { click: () => { if (!isAriaDisabled(autopilotBtn)) onToggleAutopilot?.(); } },
+  }, iconSvg("autopilot"), h("span", { text: "Autopilot" }));
+
+  const planBtn = h("button", {
+    id: "agent-plan-toggle-btn",
+    type: "button",
+    className: "agent-tb-btn agent-tb-toggle",
+    "aria-pressed": "false",
+    "aria-label": "Read-only Plan mode",
+    title: "Toggle read-only Plan mode (/plan)",
+    on: { click: () => { if (!isAriaDisabled(planBtn)) onTogglePlan?.(); } },
+  }, iconSvg("plan"), h("span", { text: "Plan" }));
+
   const presetLabelEl = h("span", { text: "Coding Agent ▾" });
   const presetBtn = h("button", {
     id: "agent-preset-btn",
@@ -183,16 +308,18 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
     },
     h("div", { className: "agent-toolbar-group", role: "group", "aria-label": "Insert context" }, slashBtn, mentionBtn, attachBtn),
     h("span", { className: "agent-toolbar-sep", role: "separator", "aria-orientation": "vertical" }),
-    h("div", { className: "agent-toolbar-group", role: "group", "aria-label": "Session capabilities" }, webBtn, presetBtn)
+    h("div", { className: "agent-toolbar-group", role: "group", "aria-label": "Session capabilities" }, webBtn, planBtn, autopilotBtn, presetBtn)
   );
 
-  const items = [slashBtn, mentionBtn, attachBtn, webBtn, presetBtn];
+  const items = [slashBtn, mentionBtn, attachBtn, webBtn, planBtn, autopilotBtn, presetBtn];
   const cleanupFocus = installFocusgroupFallback(toolbarEl, items);
   const cleanupTips = upgradeToolbarHintTooltips(items);
 
   return {
     el: toolbarEl,
     webBtn,
+    planBtn,
+    autopilotBtn,
     presetBtn,
     update({ session, settings, presets }) {
       const noSession = !session;
@@ -200,6 +327,16 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
       const webOn = !noSession && resolveSessionWebEnabled(session, settings);
       webBtn.setAttribute("aria-pressed", webOn ? "true" : "false");
       setAriaDisabled(webBtn, noSession || diskBlocked);
+
+      const planOn = !noSession && resolveSessionPlanMode(session);
+      planBtn.setAttribute("aria-pressed", planOn ? "true" : "false");
+      planBtn.classList.toggle("is-active", planOn);
+      setAriaDisabled(planBtn, noSession);
+
+      const apOn = !noSession && resolveSessionAutopilotEnabled(session);
+      autopilotBtn.setAttribute("aria-pressed", apOn ? "true" : "false");
+      autopilotBtn.classList.toggle("is-active", apOn);
+      setAriaDisabled(autopilotBtn, noSession);
 
       const activePreset = (presets || []).find((p) => p.id === (session?.preset_id || "coding-agent"));
       const presetName = activePreset?.name || "Coding Agent";

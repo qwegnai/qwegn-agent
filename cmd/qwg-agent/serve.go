@@ -40,7 +40,9 @@ var (
 	_ policy.SettingsProvider   = (*config.Manager)(nil)
 	_ policy.GuardClient        = (*engine.Client)(nil)
 	_ tools.BlobStore           = (*store.Store)(nil)
+	_ tools.PlanStore           = (*store.Store)(nil)
 	_ tools.MCPCaller           = (*mcp.Client)(nil)
+	_ tools.MCPSearcher         = (*mcp.Registry)(nil)
 	_ tools.ScreenClient        = (*engine.Client)(nil)
 	_ loop.SessionStore         = (*store.Store)(nil)
 	_ loop.EngineClient         = (*engine.Client)(nil)
@@ -241,11 +243,12 @@ func openCoreDeps(
 	if report, err := st.RecoverOnBoot(ctx); err != nil {
 		_ = st.Close()
 		return nil, nil, nil, nil, fmt.Errorf("boot recovery: %w", err)
-	} else if report.ResetSessions > 0 || report.CancelledToolRuns > 0 || report.ExpiredApprovals > 0 {
+	} else if report.ResetSessions > 0 || report.CancelledToolRuns > 0 || report.ExpiredApprovals > 0 || report.ExpiredQuestions > 0 {
 		logger.Info("boot crash recovery complete",
 			"sessions_reset", report.ResetSessions,
 			"tool_runs_cancelled", report.CancelledToolRuns,
-			"approvals_expired", report.ExpiredApprovals)
+			"approvals_expired", report.ExpiredApprovals,
+			"questions_expired", report.ExpiredQuestions)
 	}
 	_, _ = st.SweepUnreferencedBlobs(ctx, time.Now().UTC().Add(-blobGCGrace))
 	sweepExpiredScratchDirs(ctx, dataDir, cfgMgr.Get().Ergonomic.ScratchTTLDays, st, logger)
@@ -309,10 +312,12 @@ func buildLoopAndServer(
 	}
 	broker := policy.NewApprovalBroker(time.Duration(cfgMgr.Get().Locked.ApprovalTTLSeconds) * time.Second)
 	reg, err := tools.NewRegistry(tools.RegistryDeps{
-		Runner:   runner,
-		Blobs:    st,
-		MCP:      mcpReg,
-		Screener: engClient,
+		Runner:    runner,
+		Blobs:     st,
+		Plans:     st,
+		MCP:       mcpReg,
+		MCPSearch: mcpReg,
+		Screener:  engClient,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("tools registry: %w", err)

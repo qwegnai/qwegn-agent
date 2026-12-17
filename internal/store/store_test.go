@@ -535,3 +535,295 @@ func TestListSessionsEscapesWildcards(t *testing.T) {
 		t.Fatalf("expected literal %% match only, got %+v", page.Sessions)
 	}
 }
+
+func TestSessionPlanAndUserQuestionsV3(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	st := openTestStore(t, store.WithClock(func() time.Time { return base }))
+	ctx := t.Context()
+
+	sess, err := st.CreateSession(ctx, store.Session{Title: "PlanAndAsk"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// Empty initially.
+	if _, ok, err := st.GetSessionPlan(ctx, sess.ID); err != nil || ok {
+		t.Fatalf("expected no plan initially, got ok=%v err=%v", ok, err)
+	}
+
+	saved, err := st.UpsertSessionPlan(ctx, store.SessionPlan{
+		SessionID: sess.ID,
+		Title:     "Migration Plan",
+		Items: []store.PlanItem{
+			{ID: "s1", Title: "Add SQLite table", Status: store.PlanItemDone},
+			{ID: "s2", Title: "Wire loop", Status: store.PlanItemInProgress, Note: "streaming"},
+		},
+	})
+	if err != nil || len(saved.Items) != 2 {
+		t.Fatalf("UpsertSessionPlan: %+v err=%v", saved, err)
+	}
+	gotPlan, ok, err := st.GetSessionPlan(ctx, sess.ID)
+	if err != nil || !ok || gotPlan.Title != "Migration Plan" || len(gotPlan.Items) != 2 || gotPlan.Items[1].Note != "streaming" {
+		t.Fatalf("GetSessionPlan: %+v ok=%v err=%v", gotPlan, ok, err)
+	}
+
+	// Question lifecycle: answer, already-answered, expired, boot recovery.
+	msg, err := st.AppendMessage(ctx, store.Message{SessionID: sess.ID, Role: store.RoleAssistant}, nil)
+	if err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+	tr1, err := st.CreateToolRun(ctx, store.ToolRun{
+		ToolCallID: "call_q1", SessionID: sess.ID, MessageID: msg.ID,
+		ToolName: "ask_user", ArgsJSON: `{"question":"Proceed?"}`, GuardVerdict: store.GuardVerdictSkipped,
+		Status: store.ToolRunRunning,
+	})
+	if err != nil {
+		t.Fatalf("CreateToolRun tr1: %v", err)
+	}
+	q1, err := st.CreateUserQuestion(ctx, store.UserQuestion{
+		SessionID:     sess.ID,
+		ToolRunID:     tr1.ID,
+		Question:      "Which database engine?",
+		Options:       []string{"SQLite", "Postgres"},
+		AllowFreeform: true,
+		ExpiresAt:     base.Add(5 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateUserQuestion q1: %v", err)
+	}
+	pending, err := st.ListPendingUserQuestions(ctx, sess.ID)
+	if err != nil || len(pending) != 1 || pending[0].ID != q1.ID {
+		t.Fatalf("ListPendingUserQuestions: %+v err=%v", pending, err)
+	}
+	ans1, err := st.AnswerUserQuestion(ctx, q1.ID, "SQLite", "SQLite", base.Add(time.Minute))
+	if err != nil || ans1.Status != store.QuestionAnswered || ans1.AnswerText == nil || *ans1.AnswerText != "SQLite" {
+		t.Fatalf("AnswerUserQuestion: %+v err=%v", ans1, err)
+	}
+	if _, err := st.AnswerUserQuestion(ctx, q1.ID, "Postgres", "Postgres", base.Add(2*time.Minute)); !errors.Is(err, store.ErrQuestionAlreadyAnswered) {
+		t.Fatalf("expected ErrQuestionAlreadyAnswered, got %v", err)
+	}
+
+	tr2, _ := st.CreateToolRun(ctx, store.ToolRun{
+		ToolCallID: "call_q2", SessionID: sess.ID, MessageID: msg.ID,
+		ToolName: "ask_user", ArgsJSON: `{"question":"Timeout?"}`, GuardVerdict: store.GuardVerdictSkipped,
+		Status: store.ToolRunRunning,
+	})
+	q2, err := st.CreateUserQuestion(ctx, store.UserQuestion{
+		SessionID: sess.ID, ToolRunID: tr2.ID, Question: "Late reply?",
+		AllowFreeform: true, ExpiresAt: base.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateUserQuestion q2: %v", err)
+	}
+	if _, err := st.AnswerUserQuestion(ctx, q2.ID, "too late", "", base.Add(2*time.Minute)); !errors.Is(err, store.ErrQuestionExpired) {
+		t.Fatalf("expected ErrQuestionExpired, got %v", err)
+	}
+	gotQ2, _ := st.GetUserQuestion(ctx, q2.ID)
+	if gotQ2.Status != store.QuestionExpired {
+		t.Fatalf("expected q2 status expired, got %q", gotQ2.Status)
+	}
+
+	tr3, _ := st.CreateToolRun(ctx, store.ToolRun{
+		ToolCallID: "call_q3", SessionID: sess.ID, MessageID: msg.ID,
+		ToolName: "ask_user", ArgsJSON: `{"question":"Recover?"}`, GuardVerdict: store.GuardVerdictSkipped,
+		Status: store.ToolRunRunning,
+	})
+	q3, _ := st.CreateUserQuestion(ctx, store.UserQuestion{
+		SessionID: sess.ID, ToolRunID: tr3.ID, Question: "Crash pending?",
+		AllowFreeform: true, ExpiresAt: base.Add(5 * time.Minute),
+	})
+	rep, err := st.RecoverOnBoot(ctx)
+	if err != nil || rep.ExpiredQuestions != 1 {
+		t.Fatalf("RecoverOnBoot rep=%+v err=%v", rep, err)
+	}
+	gotQ3, _ := st.GetUserQuestion(ctx, q3.ID)
+	if gotQ3.Status != store.QuestionExpired {
+		t.Fatalf("expected q3 expired after RecoverOnBoot, got %q", gotQ3.Status)
+	}
+
+	// CASCADE delete session cleans plan.
+	if _, err := st.DeleteSession(ctx, sess.ID); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if _, ok, err := st.GetSessionPlan(ctx, sess.ID); err != nil || ok {
+		t.Fatalf("expected plan deleted on cascade, ok=%v err=%v", ok, err)
+	}
+}
+
+func TestMigrateV2ToV3BackupAndSchema(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "v2upgrade")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	dbPath := filepath.Join(dir, "state.db")
+	rawURI := (&url.URL{Scheme: "file", Path: dbPath}).String()
+	rawDB, err := sql.Open("sqlite", rawURI)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	_, err = rawDB.ExecContext(t.Context(), `
+CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_path TEXT NOT NULL DEFAULT '', default_preset_id TEXT NOT NULL DEFAULT 'coding-agent', default_system_prompt TEXT NOT NULL DEFAULT '', default_approval_mode TEXT NOT NULL DEFAULT 'ask', collapsed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT, preset_id TEXT NOT NULL DEFAULT 'coding-agent', parent_session_id TEXT, fork_from_seq INTEGER, title TEXT NOT NULL, workspace_path TEXT NOT NULL DEFAULT '', approval_mode TEXT NOT NULL, model_id TEXT, system_prompt TEXT NOT NULL DEFAULT '', params_json TEXT NOT NULL DEFAULT '{}', cache_salt TEXT NOT NULL, qwg_session_id TEXT NOT NULL, qwg_node_id TEXT, import_source_id TEXT, enabled_mcps_json TEXT NOT NULL DEFAULT '["qwegn"]', tokens_input INTEGER NOT NULL DEFAULT 0, tokens_output INTEGER NOT NULL DEFAULT 0, tokens_cache_read INTEGER NOT NULL DEFAULT 0, last_prompt_tokens INTEGER NOT NULL DEFAULT 0, summary_files INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, pause_reason TEXT, interrupted_on_restart INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE tool_runs (id TEXT PRIMARY KEY, tool_call_id TEXT NOT NULL, session_id TEXT NOT NULL, message_id TEXT NOT NULL, source TEXT NOT NULL, server_name TEXT NOT NULL DEFAULT 'builtin', tool_name TEXT NOT NULL, args_json TEXT NOT NULL, guard_verdict TEXT NOT NULL, guard_confidence REAL, guard_reason TEXT, guard_red_line INTEGER NOT NULL DEFAULT 0, guard_degraded INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, exit_code INTEGER, error_code TEXT, output_inline TEXT, output_blob_id TEXT, output_bytes INTEGER NOT NULL DEFAULT 0, edited_path TEXT, edit_action TEXT, diff_unified TEXT, before_blob_id TEXT, after_blob_id TEXT, undone_at INTEGER, created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER);
+PRAGMA user_version = 2;`)
+	_ = rawDB.Close()
+	if err != nil {
+		t.Fatalf("seed v2 db: %v", err)
+	}
+
+	st, err := store.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("store.Open v2->v3: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ver, err := st.QuickCheck(t.Context())
+	if err != nil || ver != store.CurrentSchemaVersion {
+		t.Fatalf("QuickCheck after v2->v3 = (%d, %v), want %d", ver, err, store.CurrentSchemaVersion)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state.db.v2.bak")); err != nil {
+		t.Fatalf("expected v2 backup file before upgrade: %v", err)
+	}
+}
+
+func TestAgentRunsEdgesSubtreeCleanupAndBootRecoveryV4(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	st := openTestStore(t, store.WithClock(func() time.Time { return base }))
+	ctx := t.Context()
+
+	parent, err := st.CreateSession(ctx, store.Session{Title: "Parent"})
+	if err != nil {
+		t.Fatalf("CreateSession parent: %v", err)
+	}
+	child1, err := st.CreateSession(ctx, store.Session{Title: "Child1", ParentSessionID: &parent.ID})
+	if err != nil {
+		t.Fatalf("CreateSession child1: %v", err)
+	}
+	child2, err := st.CreateSession(ctx, store.Session{Title: "Child2", ParentSessionID: &parent.ID})
+	if err != nil {
+		t.Fatalf("CreateSession child2: %v", err)
+	}
+
+	// Default ListSessions hides internal child sessions; IncludeSubagents shows them.
+	listedDefault, err := st.ListSessions(ctx, store.SessionListFilter{})
+	if err != nil || len(listedDefault.Sessions) != 1 || listedDefault.Sessions[0].ID != parent.ID {
+		t.Fatalf("ListSessions default = %+v err=%v", listedDefault, err)
+	}
+	listedAll, err := st.ListSessions(ctx, store.SessionListFilter{IncludeSubagents: true})
+	if err != nil || len(listedAll.Sessions) != 3 {
+		t.Fatalf("ListSessions IncludeSubagents len = %d err=%v", len(listedAll.Sessions), err)
+	}
+
+	run1, err := st.CreateAgentRun(ctx, store.AgentRun{
+		ParentSessionID: parent.ID, ChildSessionID: child1.ID,
+		GroupID: "grp-1", NodeKey: "scan", Role: store.AgentRoleResearch, Goal: "Inspect repo",
+		Status: store.AgentRunRunning,
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentRun run1: %v", err)
+	}
+	run2, err := st.CreateAgentRun(ctx, store.AgentRun{
+		ParentSessionID: parent.ID, ChildSessionID: child2.ID,
+		GroupID: "grp-1", NodeKey: "edit", Role: store.AgentRoleCoder, Goal: "Apply fix",
+		Status: store.AgentRunQueued,
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentRun run2: %v", err)
+	}
+	if _, err := st.CreateAgentEdge(ctx, store.AgentEdge{
+		ParentSessionID: parent.ID, FromRunID: run1.ID, ToRunID: run2.ID,
+	}); err != nil {
+		t.Fatalf("CreateAgentEdge: %v", err)
+	}
+
+	// Child approval appears in parent's subtree pending list.
+	msg, _ := st.AppendMessage(ctx, store.Message{SessionID: child2.ID, Role: store.RoleAssistant}, nil)
+	tr, _ := st.CreateToolRun(ctx, store.ToolRun{
+		ToolCallID: "c1", SessionID: child2.ID, MessageID: msg.ID,
+		ToolName: "run_shell", ArgsJSON: `{"command":"echo hi"}`, GuardVerdict: store.GuardVerdictConfirm,
+		Status: store.ToolRunPendingApproval,
+	})
+	ap, _ := st.CreateApproval(ctx, store.Approval{
+		SessionID: child2.ID, ToolRunID: tr.ID, RiskSummary: "Subagent shell", ExpiresAt: base.Add(5 * time.Minute),
+	})
+	subApprovals, err := st.ListPendingApprovalsForSubtree(ctx, parent.ID)
+	if err != nil || len(subApprovals) != 1 || subApprovals[0].ID != ap.ID {
+		t.Fatalf("ListPendingApprovalsForSubtree = %+v err=%v", subApprovals, err)
+	}
+
+	// Boot recovery cancels queued/running agent_runs.
+	rep, err := st.RecoverOnBoot(ctx)
+	if err != nil || rep.CancelledAgentRuns != 2 {
+		t.Fatalf("RecoverOnBoot rep=%+v err=%v", rep, err)
+	}
+	gotRun1, _ := st.GetAgentRun(ctx, run1.ID)
+	if gotRun1.Status != store.AgentRunCancelled {
+		t.Fatalf("expected run1 cancelled on boot, got %q", gotRun1.Status)
+	}
+
+	edges, err := st.ListAgentEdges(ctx, parent.ID)
+	if err != nil || len(edges) != 1 || edges[0].FromRunID != run1.ID || edges[0].ToRunID != run2.ID {
+		t.Fatalf("ListAgentEdges = %+v err=%v", edges, err)
+	}
+
+	// Deleting parent session removes child sessions and cascaded agent_runs.
+	if _, err := st.DeleteSession(ctx, parent.ID); err != nil {
+		t.Fatalf("DeleteSession parent: %v", err)
+	}
+	if _, err := st.GetSession(ctx, child1.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected child1 deleted with parent, got err=%v", err)
+	}
+}
+
+func TestCloneActiveMessages(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ws := t.TempDir()
+	parent, err := st.CreateSession(ctx, store.Session{Title: "Parent", WorkspacePath: ws})
+	if err != nil {
+		t.Fatalf("CreateSession parent: %v", err)
+	}
+	child, err := st.CreateSession(ctx, store.Session{Title: "Child", WorkspacePath: ws, ParentSessionID: &parent.ID})
+	if err != nil {
+		t.Fatalf("CreateSession child: %v", err)
+	}
+
+	oldText := "summarized old"
+	turn1Text := "active turn 1"
+	reply1Text := "active reply 1"
+	_, _ = st.AppendMessage(ctx, store.Message{SessionID: parent.ID, Role: store.RoleUser, CompactionState: store.CompactionSummarized}, []store.MessagePart{{Kind: store.PartText, TextBody: &oldText}})
+	_, _ = st.AppendMessage(ctx, store.Message{SessionID: parent.ID, Role: store.RoleUser}, []store.MessagePart{{Kind: store.PartText, TextBody: &turn1Text}})
+	_, _ = st.AppendMessage(ctx, store.Message{SessionID: parent.ID, Role: store.RoleAssistant}, []store.MessagePart{{Kind: store.PartText, TextBody: &reply1Text}})
+
+	forkSeq, err := st.CloneActiveMessages(ctx, parent.ID, child.ID)
+	if err != nil {
+		t.Fatalf("CloneActiveMessages: %v", err)
+	}
+	if forkSeq != 3 {
+		t.Fatalf("expected forkSeq=3, got %d", forkSeq)
+	}
+
+	cMsgs, cParts, err := st.ListMessages(ctx, child.ID)
+	if err != nil {
+		t.Fatalf("ListMessages child: %v", err)
+	}
+	if len(cMsgs) != 2 {
+		t.Fatalf("expected 2 cloned active messages, got %d", len(cMsgs))
+	}
+	if got := cParts[cMsgs[0].ID][0].TextBody; got == nil || *got != "active turn 1" {
+		t.Fatalf("unexpected cloned part[0]: %#v", got)
+	}
+	gotChild, err := st.GetSession(ctx, child.ID)
+	if err != nil || gotChild.ForkFromSeq == nil || *gotChild.ForkFromSeq != 3 {
+		t.Fatalf("expected child.ForkFromSeq=3, got %+v err=%v", gotChild.ForkFromSeq, err)
+	}
+}

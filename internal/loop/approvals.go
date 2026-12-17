@@ -76,7 +76,20 @@ func (m *Manager) ResolveApproval(
 		Payload:   payload,
 		Timestamp: resolvedAt,
 	})
+	m.publishApprovalResolvedToParent(ctx, resolved.SessionID, payload, resolvedAt)
 	return resolved, nil
+}
+
+func (m *Manager) publishApprovalResolvedToParent(ctx context.Context, childSessionID string, payload []byte, resolvedAt time.Time) {
+	childSess, err := m.store.GetSession(ctx, childSessionID)
+	if err != nil || childSess.ParentSessionID == nil || *childSess.ParentSessionID == "" {
+		return
+	}
+	m.hub.Publish(*childSess.ParentSessionID, Event{
+		Type:      "approval.resolved",
+		Payload:   payload,
+		Timestamp: resolvedAt,
+	})
 }
 
 // SessionSnapshot captures snapshot_seq BEFORE reading SQLite and live turn state (Spec 02 §1.4).
@@ -96,7 +109,7 @@ func (m *Manager) SessionSnapshot(ctx context.Context, sessionID string) (Sessio
 	if err != nil {
 		return SessionSnapshot{}, err
 	}
-	approvals, err := m.store.ListPendingApprovals(ctx, sessionID)
+	approvals, err := m.store.ListPendingApprovalsForSubtree(ctx, sessionID)
 	if err != nil {
 		return SessionSnapshot{}, err
 	}
@@ -107,6 +120,24 @@ func (m *Manager) SessionSnapshot(ctx context.Context, sessionID string) (Sessio
 	compactions, err := m.store.ListCompactions(ctx, sessionID)
 	if err != nil {
 		return SessionSnapshot{}, err
+	}
+	questions, err := m.store.ListPendingUserQuestions(ctx, sessionID)
+	if err != nil {
+		return SessionSnapshot{}, err
+	}
+	subagents, err := m.store.ListAgentRuns(ctx, sessionID)
+	if err != nil {
+		return SessionSnapshot{}, err
+	}
+	agentEdges, err := m.store.ListAgentEdges(ctx, sessionID)
+	if err != nil {
+		return SessionSnapshot{}, err
+	}
+	var planPtr *store.SessionPlan
+	if plan, hasPlan, pErr := m.store.GetSessionPlan(ctx, sessionID); pErr != nil {
+		return SessionSnapshot{}, pErr
+	} else if hasPlan {
+		planPtr = &plan
 	}
 
 	var live *LiveTurnSnapshot
@@ -123,6 +154,10 @@ func (m *Manager) SessionSnapshot(ctx context.Context, sessionID string) (Sessio
 		PartsByMessage:   partsByMsg,
 		ToolRuns:         runs,
 		PendingApprovals: approvals,
+		PendingQuestions: questions,
+		Plan:             planPtr,
+		Subagents:        subagents,
+		AgentEdges:       agentEdges,
 		Compactions:      compactions,
 		LiveTurn:         live,
 		SnapshotSeq:      snapshotSeq,

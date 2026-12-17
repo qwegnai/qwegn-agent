@@ -3,7 +3,7 @@
  * and minimal New Conversation empty state stage.
  */
 
-import { createCopyIconButton, h, iconSvg, isValidSha256, replaceContent } from "../dom.js";
+import { createCopyIconButton, formatDuration, h, iconSvg, isValidSha256, replaceContent } from "../dom.js";
 import { announce, safeSetRenderedHtml } from "../platform.js";
 import { isCompactReadTool, renderToolBurstGroup, renderToolCard } from "./tool-card.js";
 
@@ -38,9 +38,63 @@ export async function collectMediaAttachments(fileList, existing, bridge) {
   return out;
 }
 
-export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, palettes, onToggleWeb, clearRefs }) {
+async function switchPresetAndPrefill(sess, presetId, prefix, { api, store, bridge, composerInput }) {
+  if (sess && sess.preset_id !== presetId) {
+    try {
+      const resp = await api.patchSession(sess.id, { preset_id: presetId });
+      if (resp?.session) store.upsertSessionSummary(resp.session);
+    } catch (err) {
+      bridge?.showToast?.(err?.message || `Failed to switch to ${presetId} preset.`, true);
+    }
+  }
+  if (composerInput) {
+    const existing = composerInput.value.trim();
+    composerInput.value = existing ? `${prefix}${existing}` : prefix;
+    composerInput.focus();
+  }
+}
+
+export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, palettes, composerInput, onToggleWeb, onToggleAutopilot, onTogglePlan, onEnableGoal, clearRefs }) {
   const sess = store.getState().activeSession;
+  if (cmd === "/plan") {
+    await onTogglePlan?.();
+    composerInput?.focus();
+    return;
+  }
+  if (cmd === "/goal") {
+    await onEnableGoal?.();
+    if (composerInput) {
+      composerInput.placeholder = "Describe your goal… Agent will decompose with update_plan and iterate until verified";
+      composerInput.focus();
+    }
+    return;
+  }
+  if (cmd === "/orchestrate") {
+    await switchPresetAndPrefill(sess, "orchestrator", "Decompose with update_plan and delegate_task (parallel research fan-out, depends_on coder chain, and verifier): ", { api, store, bridge, composerInput });
+    return;
+  }
+  if (cmd === "/delegate" && composerInput) {
+    const existing = composerInput.value.trim();
+    composerInput.value = existing ? `Delegate this using delegate_task (parallel research / depends_on DAG): ${existing}` : "Delegate this using delegate_task (parallel research / depends_on DAG): ";
+    composerInput.focus();
+    return;
+  }
+  if (cmd === "/stop-agents") {
+    const active = (store.getState().subagents || []).filter((r) => r.status === "queued" || r.status === "running");
+    if (active.length === 0) {
+      bridge?.showToast?.("No active subagents running.", false);
+      return;
+    }
+    try {
+      await Promise.all(active.map((r) => api.stopSubagent(r.id)));
+      bridge?.showToast?.(`Stopped ${active.length} subagent${active.length > 1 ? "s" : ""}.`, false);
+    } catch (err) {
+      bridge?.showToast?.(err?.message || "Failed to stop subagents.", true);
+    }
+    return;
+  }
   if (cmd === "/web") { onToggleWeb?.(); return; }
+  if (cmd === "/autopilot") { onToggleAutopilot?.(); return; }
   if (cmd === "/new") { callbacks.onCreateSession?.(store.getState().activeProjectId || ""); return; }
   if (cmd === "/clear") { clearRefs(); return; }
   if (cmd === "/preset") { palettes.openPresets(); return; }
@@ -61,7 +115,7 @@ export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, p
     return;
   }
   if (cmd === "/help") {
-    bridge?.showToast?.("Type / for commands, skills & MCP tools; type @ for workspace files & conversations.", false);
+    bridge?.showToast?.("Commands: /plan, /orchestrate, /delegate, /stop-agents, /web, /autopilot, /preset, /mode, /compact, /new, /clear. Use / for skills & MCP tools, @ for files & chats.", false);
   }
 }
 
@@ -281,8 +335,71 @@ export function renderMessagePartsGrouped(msg, state, deps, mountedRunIds, mount
   return out;
 }
 
+export function computeTurnDurationsByMsgId(messages, isActiveTurn) {
+  const out = new Map();
+  let turnStartIso = "";
+  let lastAssistantMsg = null;
+  const flush = () => {
+    if (turnStartIso && lastAssistantMsg?.id && lastAssistantMsg?.created_at) {
+      const dur = formatDuration(turnStartIso, lastAssistantMsg.created_at);
+      if (dur) out.set(lastAssistantMsg.id, dur);
+    }
+    turnStartIso = "";
+    lastAssistantMsg = null;
+  };
+  for (const m of messages || []) {
+    if (m.role === "user") {
+      flush();
+      if (!m._optimistic && m.created_at) turnStartIso = m.created_at;
+    } else if (m.role === "assistant" && turnStartIso) {
+      lastAssistantMsg = m;
+    }
+  }
+  if (!isActiveTurn) flush();
+  return out;
+}
+
+export function formatTurnStatusText(session, liveTurn, messages, questionsById) {
+  if (!session) return "No session";
+  const active = session.status === "running" || session.status === "awaiting_approval";
+  if (!active) return "Ready";
+  let startIso = liveTurn?.started_at || "";
+  if (!startIso && Array.isArray(messages)) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === "user" && !messages[i]._optimistic && messages[i].created_at) { startIso = messages[i].created_at; break; }
+    }
+  }
+  const elapsed = startIso ? formatDuration(startIso, new Date().toISOString()) : "";
+  const hasPendingQ = questionsById instanceof Map && Array.from(questionsById.values()).some((q) => (q.status || "pending") === "pending");
+  const modePrefix = session.params?.plan_mode
+    ? "Planning"
+    : session.params?.goal_mode
+      ? "Goal"
+      : session.params?.autopilot
+        ? "Autopilot"
+        : "Running";
+  const defaultMax = session.params?.autopilot || session.params?.goal_mode ? 100 : 25;
+  const base = session.status === "awaiting_approval"
+    ? (hasPendingQ ? "Awaiting input…" : "Awaiting approval…")
+    : `${modePrefix} (step ${session.step_count || 1}/${session.max_steps || defaultMax})…`;
+  return { base, elapsed, text: elapsed ? `${base} · ${elapsed}` : base };
+}
+
+export function mountQuestionCards(nodes, state, renderCard, ctx, cleanups, announcedIds) {
+  if (!(state.questionsById instanceof Map)) return;
+  for (const q of state.questionsById.values()) {
+    const built = renderCard(q, ctx);
+    cleanups.push(built.destroy);
+    nodes.push(built.el);
+    if ((q.status || "pending") === "pending" && !announcedIds.has(q.id)) {
+      announcedIds.add(q.id);
+      announce(ctx.rootEl, `Question from agent: ${q.question || "input requested"}`, "assertive");
+    }
+  }
+}
+
 export function buildMessageActionsFooter(msg, opts) {
-  const { isUser, isLastUser, isBusy, msgText, onUndoLastTurn, rootEl, bridge } = opts;
+  const { isUser, isLastUser, isBusy, msgText, turnElapsed, onUndoLastTurn, rootEl, bridge } = opts;
   const onCopied = (ok) => {
     announce(rootEl, ok ? "Copied to clipboard" : "Clipboard copy failed");
     if (!ok) bridge?.showToast?.("Clipboard unavailable.", true);
@@ -319,8 +436,9 @@ export function buildMessageActionsFooter(msg, opts) {
     if (buttons.length === 0) return null;
     return h("div", { className: `agent-msg-actions is-user-actions${isLastUser ? " is-always-visible" : ""}` }, buttons);
   }
-  if (msg.role === "assistant" && msgText) {
-    buttons.push(createCopyIconButton({ getText: () => msgText, label: "Copy response", onCopied }));
+  if (msg.role === "assistant" && (msgText || turnElapsed)) {
+    if (msgText) buttons.push(createCopyIconButton({ getText: () => msgText, label: "Copy response", onCopied }));
+    if (turnElapsed) buttons.push(h("span", { className: "agent-turn-elapsed mono", title: "Time spent executing request", text: turnElapsed }));
     return h("div", { className: "agent-msg-actions is-assistant-actions is-always-visible" }, buttons);
   }
   return null;
@@ -373,7 +491,8 @@ export function createLiveTurnArticle(reasoningOpenById) {
     ),
     reasoningBody
   );
+  const streamingPillEl = h("span", { className: "agent-streaming-pill", text: "Streaming…" });
   const contentEl = h("div", { className: "agent-msg-text probe-markdown" });
-  const articleEl = h("article", { className: "agent-msg is-assistant is-streaming" }, h("div", { className: "agent-msg-head" }, h("span", { className: "agent-msg-role", text: "Agent" }), h("span", { className: "agent-streaming-pill", text: "Streaming…" })), h("div", { className: "agent-msg-body" }, reasoningDetails, contentEl));
-  return { articleEl, reasoningDetails, reasoningBody, contentEl };
+  const articleEl = h("article", { className: "agent-msg is-assistant is-streaming" }, h("div", { className: "agent-msg-head" }, h("span", { className: "agent-msg-role", text: "Agent" }), streamingPillEl), h("div", { className: "agent-msg-body" }, reasoningDetails, contentEl));
+  return { articleEl, streamingPillEl, reasoningDetails, reasoningBody, contentEl };
 }

@@ -147,6 +147,7 @@ func skillSearchRoots(workspacePath, homeDir string) []skillRootSpec {
 			skillRootSpec{dir: filepath.Join(home, ".copilot", "skills"), source: SkillSourceGlobal},
 			skillRootSpec{dir: filepath.Join(home, ".omp", "skills"), source: SkillSourceGlobal},
 			skillRootSpec{dir: filepath.Join(home, ".config", "opencode", "skills"), source: SkillSourceGlobal},
+			skillRootSpec{dir: filepath.Join(home, ".gemini", "config", "skills"), source: SkillSourceGlobal},
 		)
 	}
 	return roots
@@ -308,4 +309,18 @@ func unquoteYAMLValue(val string) string {
 		}
 	}
 	return val
+}
+
+// FormatSkillHeaderLine formats one deterministic "- name: description" bullet capped to <= 160 runes.
+func FormatSkillHeaderLine(entry SkillEntry) string {
+	name := strings.TrimSpace(entry.Name)
+	desc := strings.Join(strings.Fields(entry.Description), " ")
+	if desc == "" {
+		return "- " + name
+	}
+	runes := []rune(desc)
+	if len(runes) > 160 {
+		desc = strings.TrimSpace(string(runes[:157])) + "..."
+	}
+	return "- " + name + ": " + desc
 }

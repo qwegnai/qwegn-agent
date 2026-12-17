@@ -7,7 +7,13 @@
 import { h, replaceContent } from "../dom.js";
 
 const BUILTIN_COMMANDS = [
+  { name: "/plan", desc: "Toggle read-only Plan mode or /plan <task> to draft & approve a plan" },
+  { name: "/goal", desc: "Break down & iterate autonomously until solved (/goal <task>)" },
+  { name: "/orchestrate", desc: "Switch to Orchestrator preset for multi-agent DAG delegation" },
+  { name: "/delegate", desc: "Prefill a delegate_task subagent/DAG prompt without switching preset" },
+  { name: "/stop-agents", desc: "Stop all active queued or running subagents in this conversation" },
   { name: "/web", desc: "Toggle web search, fetch & download for this conversation" },
+  { name: "/autopilot", desc: "Toggle supervised Autopilot execution (budgets, verify & supervise)" },
   { name: "/compact", desc: "Losslessly summarize older turns to reclaim context" },
   { name: "/preset", desc: "Switch system prompt preset for this conversation" },
   { name: "/mode", desc: "Cycle approval mode (read-only / ask / sandbox-auto)" },

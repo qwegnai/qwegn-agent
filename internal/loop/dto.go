@@ -234,6 +234,82 @@ func ToCompactionDTO(c store.Compaction) CompactionDTO {
 	}
 }
 
+// PlanItemDTO is the canonical wire representation of one plan item.
+type PlanItemDTO struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Status string `json:"status"`
+	Note   string `json:"note,omitempty"`
+}
+
+// PlanDTO is the canonical wire representation of session_plans.
+type PlanDTO struct {
+	SessionID string        `json:"session_id"`
+	Title     string        `json:"title"`
+	Items     []PlanItemDTO `json:"items"`
+	UpdatedAt string        `json:"updated_at"`
+}
+
+// QuestionDTO is the canonical wire representation of one user_questions row.
+type QuestionDTO struct {
+	ID            string   `json:"id"`
+	SessionID     string   `json:"session_id"`
+	ToolRunID     string   `json:"tool_run_id"`
+	Question      string   `json:"question"`
+	Options       []string `json:"options"`
+	AllowFreeform bool     `json:"allow_freeform"`
+	Status        string   `json:"status"`
+	Answer        *string  `json:"answer"`
+	SelectedOpt   *string  `json:"selected_option"`
+	CreatedAt     string   `json:"created_at"`
+	AnsweredAt    *string  `json:"answered_at"`
+	ExpiresAt     string   `json:"expires_at"`
+}
+
+// ToPlanDTO converts an optional store.SessionPlan into a wire PlanDTO.
+func ToPlanDTO(p *store.SessionPlan) *PlanDTO {
+	if p == nil {
+		return nil
+	}
+	items := make([]PlanItemDTO, 0, len(p.Items))
+	for _, it := range p.Items {
+		items = append(items, PlanItemDTO{
+			ID:     it.ID,
+			Title:  it.Title,
+			Status: string(it.Status),
+			Note:   it.Note,
+		})
+	}
+	return &PlanDTO{
+		SessionID: p.SessionID,
+		Title:     p.Title,
+		Items:     items,
+		UpdatedAt: FormatTime(p.UpdatedAt),
+	}
+}
+
+// ToQuestionDTO converts a store.UserQuestion into a canonical QuestionDTO.
+func ToQuestionDTO(q store.UserQuestion) QuestionDTO {
+	opts := q.Options
+	if opts == nil {
+		opts = []string{}
+	}
+	return QuestionDTO{
+		ID:            q.ID,
+		SessionID:     q.SessionID,
+		ToolRunID:     q.ToolRunID,
+		Question:      q.Question,
+		Options:       opts,
+		AllowFreeform: q.AllowFreeform,
+		Status:        string(q.Status),
+		Answer:        q.AnswerText,
+		SelectedOpt:   q.SelectedOpt,
+		CreatedAt:     FormatTime(q.CreatedAt),
+		AnsweredAt:    FormatTimePtr(q.AnsweredAt),
+		ExpiresAt:     FormatTime(q.ExpiresAt),
+	}
+}
+
 // ToLiveTurnDTO converts an optional LiveTurnSnapshot into a wire LiveTurnDTO.
 func ToLiveTurnDTO(lt *LiveTurnSnapshot) *LiveTurnDTO {
 	if lt == nil {
@@ -250,5 +326,89 @@ func ToLiveTurnDTO(lt *LiveTurnSnapshot) *LiveTurnDTO {
 		Content:          lt.Content,
 		ActiveToolRunIDs: activeIDs,
 		StartedAt:        FormatTime(lt.StartedAt),
+	}
+}
+
+// AgentRunDTO is the canonical wire representation of one agent_runs row.
+type AgentRunDTO struct {
+	ID             string  `json:"id"`
+	ChildSessionID string  `json:"child_session_id"`
+	ParentRunID    *string `json:"parent_run_id,omitempty"`
+	GroupID        string  `json:"group_id"`
+	NodeKey        string  `json:"node_key"`
+	Role           string  `json:"role"`
+	Goal           string  `json:"goal"`
+	Depth          int     `json:"depth"`
+	Status         string  `json:"status"`
+	WorkspaceMode  string  `json:"workspace_mode"`
+	HasWorktree    bool    `json:"has_worktree"`
+	OutputSummary  *string `json:"output_summary"`
+	OutputBlobID   *string `json:"output_blob_id"`
+	ErrorText      *string `json:"error_text"`
+	StepsUsed      int     `json:"steps_used"`
+	TokensInput    int     `json:"tokens_input"`
+	TokensOutput   int     `json:"tokens_output"`
+	CreatedAt      string  `json:"created_at"`
+	StartedAt      *string `json:"started_at"`
+	FinishedAt     *string `json:"finished_at"`
+}
+
+// SubagentDiffDTO describes uncommitted changes produced inside an isolated subagent worktree.
+type SubagentDiffDTO struct {
+	SubagentID  string   `json:"subagent_id"`
+	Created     []string `json:"created"`
+	Modified    []string `json:"modified"`
+	Deleted     []string `json:"deleted"`
+	DiffUnified string   `json:"diff_unified"`
+}
+
+// SubagentMergeDTO lists the files applied when merging an isolated worktree back into parent.
+type SubagentMergeDTO struct {
+	Created  []string `json:"created"`
+	Modified []string `json:"modified"`
+	Deleted  []string `json:"deleted"`
+}
+
+// AgentEdgeDTO is the canonical wire representation of one agent_edges row.
+type AgentEdgeDTO struct {
+	ID        string `json:"id"`
+	FromRunID string `json:"from_run_id"`
+	ToRunID   string `json:"to_run_id"`
+	EdgeKind  string `json:"edge_kind"`
+}
+
+// ToAgentRunDTO converts a store.AgentRun into an AgentRunDTO.
+func ToAgentRunDTO(r store.AgentRun) AgentRunDTO {
+	return AgentRunDTO{
+		ID:             r.ID,
+		ChildSessionID: r.ChildSessionID,
+		ParentRunID:    r.ParentRunID,
+		GroupID:        r.GroupID,
+		NodeKey:        r.NodeKey,
+		Role:           string(r.Role),
+		Goal:           r.Goal,
+		Depth:          r.Depth,
+		Status:         string(r.Status),
+		WorkspaceMode:  r.WorkspaceMode,
+		HasWorktree:    r.WorktreePath != "",
+		OutputSummary:  r.OutputSummary,
+		OutputBlobID:   r.OutputBlobID,
+		ErrorText:      r.ErrorText,
+		StepsUsed:      r.StepsUsed,
+		TokensInput:    r.TokensInput,
+		TokensOutput:   r.TokensOutput,
+		CreatedAt:      FormatTime(r.CreatedAt),
+		StartedAt:      FormatTimePtr(r.StartedAt),
+		FinishedAt:     FormatTimePtr(r.FinishedAt),
+	}
+}
+
+// ToAgentEdgeDTO converts a store.AgentEdge into an AgentEdgeDTO.
+func ToAgentEdgeDTO(e store.AgentEdge) AgentEdgeDTO {
+	return AgentEdgeDTO{
+		ID:        e.ID,
+		FromRunID: e.FromRunID,
+		ToRunID:   e.ToRunID,
+		EdgeKind:  e.EdgeKind,
 	}
 }

@@ -5,7 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 )
+
+const defaultSkillSelectTimeout = 3 * time.Second
 
 // GuardRequest matches live QWHttpServer+Cognitive.swift POST /v1/cognitive/guard.
 type GuardRequest struct {
@@ -146,6 +149,49 @@ func (c *Client) RerankScreen(ctx context.Context, req RerankScreenRequest) (Rer
 	var out RerankScreenResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/cognitive/rerank-screen", "", "", req, &out); err != nil {
 		return RerankScreenResponse{}, err
+	}
+	return out, nil
+}
+
+// SkillDescriptor matches live QWSkillDescriptor in QWHttpServer+Cognitive.swift.
+type SkillDescriptor struct {
+	Name         string `json:"name"`
+	Description  string `json:"description"`
+	Path         string `json:"path,omitempty"`
+	ExistsOnDisk bool   `json:"exists_on_disk"`
+}
+
+// SkillSelectRequest matches live QWCognitiveSkillsHTTPRequest on POST /v1/cognitive/skills.
+type SkillSelectRequest struct {
+	UserTurn           string            `json:"user_turn"`
+	Catalog            []SkillDescriptor `json:"catalog"`
+	ShortlistThreshold float64           `json:"shortlist_threshold,omitempty"`
+	VerifyThreshold    float64           `json:"verify_threshold,omitempty"`
+	MaxSelected        int               `json:"max_selected,omitempty"`
+}
+
+// SkillSelectResponse matches live QWSkillSelectionResult from POST /v1/cognitive/skills.
+type SkillSelectResponse struct {
+	Selected             []string `json:"selected"`
+	Shortlisted          []string `json:"shortlisted"`
+	NeedsSkill           bool     `json:"needs_skill"`
+	NeedsSkillConfidence float64  `json:"needs_skill_confidence"`
+	LatencyMS            float64  `json:"latency_ms"`
+}
+
+// SelectSkills posts POST /v1/cognitive/skills to shortlist relevant skills via the Qwegn Decision Sidecar.
+func (c *Client) SelectSkills(ctx context.Context, req SkillSelectRequest) (SkillSelectResponse, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultSkillSelectTimeout)
+		defer cancel()
+	}
+	if req.MaxSelected <= 0 {
+		req.MaxSelected = 5
+	}
+	var out SkillSelectResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/cognitive/skills", "", "", req, &out); err != nil {
+		return SkillSelectResponse{}, err
 	}
 	return out, nil
 }

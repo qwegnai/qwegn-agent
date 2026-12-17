@@ -52,6 +52,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/mentions/sessions", s.handleMentionSessions)
 
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/turns", s.handleStartTurn)
+	mux.HandleFunc("GET /v1/agent/sessions/{id}/queue", s.handleListQueue)
+	mux.HandleFunc("POST /v1/agent/sessions/{id}/queue", s.handleEnqueueMessage)
+	mux.HandleFunc("PATCH /v1/agent/sessions/{id}/queue/{itemId}", s.handleUpdateQueuedMessage)
+	mux.HandleFunc("DELETE /v1/agent/sessions/{id}/queue/{itemId}", s.handleDeleteQueuedMessage)
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/continue", s.handleContinueSession)
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/stop", s.handleStopSession)
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/compact", s.handleCompactSession)
@@ -59,6 +63,11 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/events", s.handleSessionEvents)
 
 	mux.HandleFunc("POST /v1/agent/approvals/{id}", s.handleResolveApproval)
+	mux.HandleFunc("POST /v1/agent/questions/{id}/answer", s.handleAnswerQuestion)
+	mux.HandleFunc("POST /v1/agent/subagents/{id}/stop", s.handleStopSubagent)
+	mux.HandleFunc("POST /v1/agent/subagents/{id}/merge", s.handleMergeSubagent)
+	mux.HandleFunc("POST /v1/agent/subagents/{id}/discard", s.handleDiscardSubagent)
+	mux.HandleFunc("GET /v1/agent/subagents/{id}/diff", s.handleSubagentDiff)
 	mux.HandleFunc("POST /v1/agent/tool-runs/{id}/undo", s.handleUndoToolRun)
 	mux.HandleFunc("GET /v1/agent/blobs/{sha256}", s.handleGetBlob)
 
@@ -240,10 +249,16 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 type sessionParamsInput struct {
-	Temperature     *float64 `json:"temperature"`
-	ReasoningEffort string   `json:"reasoning_effort"`
-	MaxTokens       *int     `json:"max_tokens,omitempty"`
-	WebEnabled      *bool    `json:"web_enabled,omitempty"`
+	Temperature         *float64 `json:"temperature"`
+	ReasoningEffort     string   `json:"reasoning_effort"`
+	MaxTokens           *int     `json:"max_tokens,omitempty"`
+	WebEnabled          *bool    `json:"web_enabled,omitempty"`
+	Autopilot           *bool    `json:"autopilot,omitempty"`
+	AutopilotMaxSteps   *int     `json:"autopilot_max_steps,omitempty"`
+	AutopilotMaxMinutes *int     `json:"autopilot_max_minutes,omitempty"`
+	PlanMode            *bool    `json:"plan_mode,omitempty"`
+	PlanReturnMode      string   `json:"plan_return_mode,omitempty"`
+	GoalMode            *bool    `json:"goal_mode,omitempty"`
 }
 
 type createSessionRequest struct {
@@ -359,6 +374,10 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		"messages":          []loop.MessageDTO{},
 		"tool_runs":         []loop.ToolRunDTO{},
 		"pending_approvals": []loop.ApprovalDTO{},
+		"pending_questions": []loop.QuestionDTO{},
+		"plan":              nil,
+		"subagents":         []loop.AgentRunDTO{},
+		"agent_edges":       []loop.AgentEdgeDTO{},
 		"compactions":       []loop.CompactionDTO{},
 		"live_turn":         nil,
 		"snapshot_seq":      0,
@@ -413,10 +432,15 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	if snap.LiveTurn != nil {
 		stepCount = snap.LiveTurn.Step
 	} else if snap.Session.Status == store.SessionPaused && snap.Session.PauseReason == store.PauseReasonMaxSteps {
-		stepCount = settings.Ergonomic.MaxStepsPerTurn
+		stepCount = loop.ResolveEffectiveMaxSteps(snap.Session.ParamsJSON, settings)
 	}
 	vaultOK := snap.Session.WorkspacePath != "" && s.isVaultAuthorized(r.Context(), snap.Session.WorkspacePath)
+	dto := buildSessionSnapshotDTO(snap, settings, stepCount, vaultOK)
+	dto["queue"] = s.sessionQueueDTO(id)
+	writeJSON(w, http.StatusOK, dto)
+}
 
+func buildSessionSnapshotDTO(snap loop.SessionSnapshot, settings config.Settings, stepCount int, vaultOK bool) map[string]any {
 	msgs := make([]loop.MessageDTO, 0, len(snap.Messages))
 	for _, m := range snap.Messages {
 		msgs = append(msgs, loop.ToMessageDTO(m, snap.PartsByMessage[m.ID]))
@@ -429,21 +453,37 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	for _, ap := range snap.PendingApprovals {
 		approvals = append(approvals, loop.ToApprovalDTO(ap))
 	}
+	questions := make([]loop.QuestionDTO, 0, len(snap.PendingQuestions))
+	for _, q := range snap.PendingQuestions {
+		questions = append(questions, loop.ToQuestionDTO(q))
+	}
+	subagents := make([]loop.AgentRunDTO, 0, len(snap.Subagents))
+	for _, sub := range snap.Subagents {
+		subagents = append(subagents, loop.ToAgentRunDTO(sub))
+	}
+	agentEdges := make([]loop.AgentEdgeDTO, 0, len(snap.AgentEdges))
+	for _, edge := range snap.AgentEdges {
+		agentEdges = append(agentEdges, loop.ToAgentEdgeDTO(edge))
+	}
 	compactions := make([]loop.CompactionDTO, 0, len(snap.Compactions))
 	for _, c := range snap.Compactions {
 		compactions = append(compactions, loop.ToCompactionDTO(c))
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"session":           buildSessionSummaryDTO(snap.Session, settings, snap.ContextBudget, stepCount, vaultOK),
 		"messages":          msgs,
 		"tool_runs":         runs,
 		"pending_approvals": approvals,
+		"pending_questions": questions,
+		"plan":              loop.ToPlanDTO(snap.Plan),
+		"subagents":         subagents,
+		"agent_edges":       agentEdges,
 		"compactions":       compactions,
 		"live_turn":         loop.ToLiveTurnDTO(snap.LiveTurn),
 		"snapshot_seq":      snap.SnapshotSeq,
 		"ring_oldest_seq":   snap.RingOldestSeq,
-	})
+	}
 }
 
 func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
@@ -646,7 +686,7 @@ func buildSessionSummaryDTO(
 		"context_budget":             contextBudget,
 		"compaction_threshold_ratio": settings.Ergonomic.CompactionThresholdRatio,
 		"step_count":                 stepCount,
-		"max_steps":                  settings.Ergonomic.MaxStepsPerTurn,
+		"max_steps":                  loop.ResolveEffectiveMaxSteps(sess.ParamsJSON, settings),
 		"summary_files":              sess.SummaryFiles,
 		"created_at":                 loop.FormatTime(sess.CreatedAt),
 		"updated_at":                 loop.FormatTime(sess.UpdatedAt),
@@ -678,22 +718,49 @@ func encodeValidatedParams(in *sessionParamsInput) (string, error) {
 	if in == nil {
 		return "{}", nil
 	}
-	if in.Temperature != nil && (*in.Temperature < 0 || *in.Temperature > 2) {
-		return "", errors.New("params.temperature must be between 0.0 and 2.0")
+	if err := validateSessionNumericParams(in); err != nil {
+		return "", err
 	}
-	if in.ReasoningEffort != "" {
-		switch in.ReasoningEffort {
-		case "inherit", "auto", "off", "low", "medium", "high", "xhigh":
-		default:
-			return "", fmt.Errorf("invalid params.reasoning_effort %q", in.ReasoningEffort)
-		}
-	}
-	if in.MaxTokens != nil && (*in.MaxTokens < 1 || *in.MaxTokens > 131072) {
-		return "", errors.New("params.max_tokens must be between 1 and 131072")
+	if err := validateSessionEnumParams(in); err != nil {
+		return "", err
 	}
 	raw, err := json.Marshal(in)
 	if err != nil {
 		return "", err
 	}
 	return string(raw), nil
+}
+
+func validateSessionNumericParams(in *sessionParamsInput) error {
+	if in.Temperature != nil && (*in.Temperature < 0 || *in.Temperature > 2) {
+		return errors.New("params.temperature must be between 0.0 and 2.0")
+	}
+	if in.MaxTokens != nil && (*in.MaxTokens < 1 || *in.MaxTokens > 131072) {
+		return errors.New("params.max_tokens must be between 1 and 131072")
+	}
+	if in.AutopilotMaxSteps != nil && (*in.AutopilotMaxSteps < loop.MinAutopilotMaxSteps || *in.AutopilotMaxSteps > loop.MaxAutopilotMaxSteps) {
+		return fmt.Errorf("params.autopilot_max_steps must be between %d and %d", loop.MinAutopilotMaxSteps, loop.MaxAutopilotMaxSteps)
+	}
+	if in.AutopilotMaxMinutes != nil && (*in.AutopilotMaxMinutes < loop.MinAutopilotMaxMinutes || *in.AutopilotMaxMinutes > loop.MaxAutopilotMaxMinutes) {
+		return fmt.Errorf("params.autopilot_max_minutes must be between %d and %d", loop.MinAutopilotMaxMinutes, loop.MaxAutopilotMaxMinutes)
+	}
+	return nil
+}
+
+func validateSessionEnumParams(in *sessionParamsInput) error {
+	if in.ReasoningEffort != "" {
+		switch in.ReasoningEffort {
+		case "inherit", "auto", "off", "low", "medium", "high", "xhigh":
+		default:
+			return fmt.Errorf("invalid params.reasoning_effort %q", in.ReasoningEffort)
+		}
+	}
+	if in.PlanReturnMode != "" {
+		switch config.ApprovalMode(in.PlanReturnMode) {
+		case config.ModeAsk, config.ModeSandboxAuto, config.ModeReadOnly:
+		default:
+			return fmt.Errorf("invalid params.plan_return_mode %q", in.PlanReturnMode)
+		}
+	}
+	return nil
 }

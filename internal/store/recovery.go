@@ -39,6 +39,31 @@ WHERE decision = 'pending'`, nowMS)
 		}
 
 		res, err = tx.ExecContext(ctx, `
+UPDATE user_questions
+SET status = 'expired',
+    answered_at = COALESCE(answered_at, ?)
+WHERE status = 'pending'`, nowMS)
+		if err != nil {
+			return fmt.Errorf("store: recover user_questions: %w", err)
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			report.ExpiredQuestions = int(n)
+		}
+
+		res, err = tx.ExecContext(ctx, `
+UPDATE agent_runs
+SET status = 'cancelled',
+    error_text = COALESCE(error_text, 'daemon restarted'),
+    finished_at = COALESCE(finished_at, ?)
+WHERE status IN ('queued', 'running')`, nowMS)
+		if err != nil {
+			return fmt.Errorf("store: recover agent_runs: %w", err)
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			report.CancelledAgentRuns = int(n)
+		}
+
+		res, err = tx.ExecContext(ctx, `
 UPDATE sessions
 SET status = 'idle',
     interrupted_on_restart = 1,

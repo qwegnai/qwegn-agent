@@ -3,6 +3,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -55,6 +56,95 @@ type BlobStore interface {
 	BlobOwnedBySession(ctx context.Context, sessionID, sha256Hex string) (bool, error)
 }
 
+// PlanStore persists session checklist state updated by the update_plan tool.
+type PlanStore interface {
+	UpsertSessionPlan(ctx context.Context, plan store.SessionPlan) (store.SessionPlan, error)
+	GetSessionPlan(ctx context.Context, sessionID string) (store.SessionPlan, bool, error)
+}
+
+// AskUserRequest carries a structured clarification prompt triggered by ask_user.
+type AskUserRequest struct {
+	Question      string
+	Options       []string
+	AllowFreeform bool
+}
+
+// AskUserResponse carries the user's selected option and/or freeform reply.
+type AskUserResponse struct {
+	Answer         string
+	SelectedOption string
+}
+
+// DelegateTaskSpec defines one node in a delegated subagent task batch/DAG.
+type DelegateTaskSpec struct {
+	NodeKey       string
+	Goal          string
+	Context       string
+	Role          store.AgentRole
+	DependsOn     []string
+	MaxSteps      int
+	WorkspaceMode string
+	Fork          bool
+	OutputSchema  json.RawMessage
+}
+
+// DelegateTaskRequest carries one multiplexed delegate_task operation.
+type DelegateTaskRequest struct {
+	Action     string
+	GroupID    string
+	Wait       bool
+	Tasks      []DelegateTaskSpec
+	SubagentID string
+	Message    string
+	Force      bool
+}
+
+// DelegateRunSummary reports one subagent run state and bounded result summary.
+type DelegateRunSummary struct {
+	ID             string   `json:"id"`
+	ChildSessionID string   `json:"child_session_id,omitempty"`
+	GroupID        string   `json:"group_id,omitempty"`
+	NodeKey        string   `json:"node_key"`
+	Role           string   `json:"role"`
+	Goal           string   `json:"goal"`
+	Status         string   `json:"status"`
+	WorkspaceMode  string   `json:"workspace_mode,omitempty"`
+	HasWorktree    bool     `json:"has_worktree,omitempty"`
+	ChangedFiles   []string `json:"changed_files,omitempty"`
+	DiffUnified    string   `json:"diff_unified,omitempty"`
+	Summary        string   `json:"summary,omitempty"`
+	Error          string   `json:"error,omitempty"`
+	StepsUsed      int      `json:"steps_used"`
+	TokensInput    int      `json:"tokens_input"`
+	TokensOutput   int      `json:"tokens_output"`
+}
+
+// DelegateMergeSummary describes the files merged back into the parent workspace.
+type DelegateMergeSummary struct {
+	Created  []string `json:"created,omitempty"`
+	Modified []string `json:"modified,omitempty"`
+	Deleted  []string `json:"deleted,omitempty"`
+}
+
+// DelegateEdgeSummary describes one DAG dependency edge returned by delegate_task.
+type DelegateEdgeSummary struct {
+	FromRunID string `json:"from_run_id"`
+	ToRunID   string `json:"to_run_id"`
+	FromKey   string `json:"from_key,omitempty"`
+	ToKey     string `json:"to_key,omitempty"`
+	EdgeKind  string `json:"edge_kind"`
+}
+
+// DelegateTaskResult is the structured JSON response from delegate_task.
+type DelegateTaskResult struct {
+	Action  string                `json:"action"`
+	GroupID string                `json:"group_id,omitempty"`
+	Steered bool                  `json:"steered,omitempty"`
+	Merged  *DelegateMergeSummary `json:"merged,omitempty"`
+	Runs    []DelegateRunSummary  `json:"runs"`
+	Edges   []DelegateEdgeSummary `json:"edges,omitempty"`
+}
+
 // ExecEnv carries immutable per-call execution metadata; never stores context.Context.
 type ExecEnv struct {
 	SessionID             string
@@ -75,6 +165,9 @@ type ExecEnv struct {
 	MaxDownloadBytes      int64
 	ToolTimeout           time.Duration
 	OnOutput              func(stream string, chunk []byte)
+	OnPlanUpdated         func(plan store.SessionPlan)
+	AskUser               func(ctx context.Context, req AskUserRequest) (AskUserResponse, error)
+	DelegateTask          func(ctx context.Context, req DelegateTaskRequest) (DelegateTaskResult, error)
 }
 
 // EditMeta records file mutation metadata emitted by edit_file for persistence and Undo.

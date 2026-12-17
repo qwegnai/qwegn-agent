@@ -347,11 +347,11 @@ export function mountAgentApp(rootEl, bridge = {}) {
 
   const settingsDrawer = createSettingsDrawer(settingsSlot, store, api, bridge, { rootEl });
 
-  const STATUS_REASONS = new Set(["init", "connection", "health", "settings", "sessions", "hydrate", "status", "mode", "turn", "turn-end", "approval"]);
-  const SIDEBAR_REASONS = new Set(["init", "sessions", "projects", "mcp", "filter", "sidebar", "hydrate", "status", "turn", "turn-end", "approval"]);
+  const STATUS_REASONS = new Set(["init", "connection", "health", "settings", "sessions", "hydrate", "status", "mode", "turn", "turn-end", "approval", "question"]);
+  const SIDEBAR_REASONS = new Set(["init", "sessions", "projects", "mcp", "filter", "sidebar", "hydrate", "status", "turn", "turn-end", "approval", "question"]);
   const WORKSPACE_REASONS = new Set(["init", "hydrate", "session", "sessions", "projects", "settings", "sidebar", "status", "workspace", "turn", "turn-end", "approval"]);
   const CONTEXT_REASONS = new Set(["init", "hydrate", "session", "status", "context", "turn", "turn-end", "approval"]);
-  const TRANSCRIPT_REASONS = new Set(["init", "hydrate", "session", "sessions", "settings", "projects", "catalog", "mcp", "transcript", "tool", "tool-output", "approval", "warning", "error", "turn", "turn-end", "delta", "dashboard", "status"]);
+  const TRANSCRIPT_REASONS = new Set(["init", "hydrate", "session", "sessions", "settings", "projects", "catalog", "mcp", "transcript", "tool", "tool-output", "approval", "question", "plan", "subagent", "warning", "error", "turn", "turn-end", "delta", "dashboard", "status"]);
 
   unsubStore = store.subscribe((state, reason) => {
     if (reason === "sidebar" || reason === "init") {

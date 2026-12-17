@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,50 +27,26 @@ func (m *Manager) executeOneToolCall(
 	maxSteps, budget int,
 	tc engine.ToolCall,
 ) bool {
+	if !m.enforceSubagentToolAllowlist(ctx, run, sess.ID, tc) {
+		return true
+	}
 	tool, known := m.tools.Get(tc.Function.Name)
 	if !known {
 		errText := fmt.Sprintf("unknown tool %q", tc.Function.Name)
 		m.appendToolResultMessage(ctx, sess.ID, tc.ID, tc.Function.Name, "", "", errText, true)
+		m.recordAutopilotToolOutcome(run, tc, nil, "UNKNOWN_TOOL", true, errText)
 		return true
 	}
 
-	rules, _ := m.store.ListSessionAllowRules(ctx, sess.ID)
-	allowPatterns := make([]string, 0, len(rules))
-	for _, r := range rules {
-		if r.ToolName == tc.Function.Name {
-			allowPatterns = append(allowPatterns, r.Pattern)
-		}
-	}
-
-	editedPath := extractStringArg(tc.Function.Arguments, "path")
-	if tc.Function.Name == "download_file" {
-		editedPath = extractStringArg(tc.Function.Arguments, "dest_path")
-	}
-	settings := m.settings.Get()
-	sessionWeb := ResolveSessionWebEnabled(sess.ParamsJSON, settings)
-	evalReq := policy.EvalRequest{
-		SessionID:          sess.ID,
-		Mode:               sess.ApprovalMode,
-		WorkspaceRoot:      sess.WorkspacePath,
-		RealHomeDir:        m.realHomeDir,
-		ToolName:           tc.Function.Name,
-		Mutating:           tool.Mutating(),
-		ArgsJSON:           tc.Function.Arguments,
-		Command:            extractStringArg(tc.Function.Arguments, "command"),
-		EditedPath:         editedPath,
-		TargetURL:          extractStringArg(tc.Function.Arguments, "url"),
-		SessionWebEnabled:  sessionWeb,
-		VaultWorkspacePath: extractStringArg(tc.Function.Arguments, "workspace_path"),
-		SessionAllowRules:  allowPatterns,
-	}
-
+	evalReq := m.buildPolicyEvalRequest(ctx, sess, tool, tc)
 	evalRes, err := m.policy.Evaluate(ctx, evalReq)
 	if err != nil {
 		errText := fmt.Sprintf("policy evaluation failed: %v", err)
 		m.appendToolResultMessage(ctx, sess.ID, tc.ID, tc.Function.Name, "", "", errText, true)
+		m.recordAutopilotToolOutcome(run, tc, nil, "POLICY_ERROR", true, errText)
 		return true
 	}
-	if evalRes.GuardDegraded {
+	if evalRes.GuardDegraded && (!evalReq.Autopilot || evalRes.Decision != policy.DecisionAllow) {
 		m.emitWarning(sess.ID, "SIDECAR_DEGRADED", "Decision sidecar degraded; failing closed to interactive confirmation.", map[string]any{
 			"tool_name": tc.Function.Name,
 			"reason":    evalRes.GuardReason,
@@ -87,25 +64,80 @@ func (m *Manager) executeOneToolCall(
 	if evalRes.Decision == policy.DecisionDeny {
 		return m.finalizeDeniedToolRun(ctx, run, sess.ID, toolRun, evalRes.ErrorCode, evalRes.Reason)
 	}
-
 	if evalRes.Decision == policy.DecisionAsk {
-		approved, denyCode, denyMsg := m.awaitToolApproval(ctx, run, sess, toolRun, evalRes, maxSteps, budget)
-		if ctx.Err() != nil {
-			now := m.nowFn().UTC()
-			code := "CANCELLED"
-			toolRun.Status = store.ToolRunCancelled
-			toolRun.ErrorCode = &code
-			toolRun.FinishedAt = &now
-			_ = m.store.UpdateToolRun(context.Background(), toolRun)
-			m.emitToolEvent(sess.ID, run.turnID, "tool.completed", toolRun)
-			return false
-		}
-		if !approved {
-			return m.finalizeDeniedToolRun(ctx, run, sess.ID, toolRun, denyCode, denyMsg)
+		if ok, cont := m.handlePendingToolApproval(ctx, run, sess, toolRun, evalRes, maxSteps, budget); !ok {
+			return cont
 		}
 	}
 
-	return m.runAuthorizedTool(ctx, run, sess, tool, toolRun, tc, userGoal)
+	return m.runAuthorizedTool(ctx, run, sess, tool, toolRun, tc, userGoal, maxSteps, budget)
+}
+
+func (m *Manager) buildPolicyEvalRequest(ctx context.Context, sess store.Session, tool tools.Tool, tc engine.ToolCall) policy.EvalRequest {
+	rules, _ := m.store.ListSessionAllowRules(ctx, sess.ID)
+	allowPatterns := make([]string, 0, len(rules))
+	for _, r := range rules {
+		if r.ToolName == tc.Function.Name {
+			allowPatterns = append(allowPatterns, r.Pattern)
+		}
+	}
+
+	editedPath := extractStringArg(tc.Function.Arguments, "path")
+	if tc.Function.Name == "download_file" {
+		editedPath = extractStringArg(tc.Function.Arguments, "dest_path")
+	}
+	settings := m.settings.Get()
+	sessionWeb := ResolveSessionWebEnabled(sess.ParamsJSON, settings)
+	return policy.EvalRequest{
+		SessionID:          sess.ID,
+		Mode:               sess.ApprovalMode,
+		WorkspaceRoot:      sess.WorkspacePath,
+		RealHomeDir:        m.realHomeDir,
+		ToolName:           tc.Function.Name,
+		Mutating:           tool.Mutating(),
+		ArgsJSON:           tc.Function.Arguments,
+		Command:            extractStringArg(tc.Function.Arguments, "command"),
+		EditedPath:         editedPath,
+		TargetURL:          extractStringArg(tc.Function.Arguments, "url"),
+		SessionWebEnabled:  sessionWeb,
+		Autopilot:          ResolveSessionAutopilot(sess.ParamsJSON).Enabled || ResolveSessionGoalMode(sess.ParamsJSON),
+		VaultWorkspacePath: extractStringArg(tc.Function.Arguments, "workspace_path"),
+		SessionAllowRules:  allowPatterns,
+	}
+}
+
+func (m *Manager) handlePendingToolApproval(
+	ctx context.Context,
+	run *activeRun,
+	sess store.Session,
+	toolRun store.ToolRun,
+	evalRes policy.EvalResult,
+	maxSteps, budget int,
+) (approved, shouldContinue bool) {
+	ok, denyCode, denyMsg := m.awaitToolApproval(ctx, run, sess, toolRun, evalRes, maxSteps, budget)
+	if ctx.Err() != nil {
+		now := m.nowFn().UTC()
+		code := "CANCELLED"
+		toolRun.Status = store.ToolRunCancelled
+		toolRun.ErrorCode = &code
+		toolRun.FinishedAt = &now
+		_ = m.store.UpdateToolRun(context.Background(), toolRun)
+		m.emitToolEvent(sess.ID, run.turnID, "tool.completed", toolRun)
+		return false, false
+	}
+	if !ok {
+		return false, m.finalizeDeniedToolRun(ctx, run, sess.ID, toolRun, denyCode, denyMsg)
+	}
+	return true, true
+}
+
+func (m *Manager) enforceSubagentToolAllowlist(ctx context.Context, run *activeRun, sessionID string, tc engine.ToolCall) bool {
+	if run == nil || run.allowedTools == nil || slices.Contains(run.allowedTools, tc.Function.Name) {
+		return true
+	}
+	errText := fmt.Sprintf("tool %q is not permitted for subagent role %q", tc.Function.Name, run.subagentRole)
+	m.appendToolResultMessage(ctx, sessionID, tc.ID, tc.Function.Name, "", "", errText, true)
+	return false
 }
 
 func (m *Manager) awaitToolApproval(
@@ -125,6 +157,9 @@ func (m *Manager) awaitToolApproval(
 	risk := evalRes.Reason
 	if risk == "" {
 		risk = fmt.Sprintf("Tool %s requires user approval", toolRun.ToolName)
+	}
+	if run.parentSessionID != "" && run.subagentRole != "" {
+		risk = fmt.Sprintf("[subagent:%s] %s", run.subagentRole, risk)
 	}
 
 	ap, err := m.store.CreateApproval(ctx, store.Approval{
@@ -161,6 +196,7 @@ func (m *Manager) awaitToolApproval(
 
 	if view, gErr := m.store.GetApprovalView(ctx, ap.ID); gErr == nil {
 		view.CanApproveSession = evalRes.CanApproveSession
+		view.RiskSummary = risk
 		payload, _ := json.Marshal(map[string]any{
 			"turn_id":  run.turnID,
 			"approval": ToApprovalDTO(view),
@@ -171,6 +207,13 @@ func (m *Manager) awaitToolApproval(
 			Payload:   payload,
 			Timestamp: now,
 		})
+		if run.parentSessionID != "" {
+			m.hub.Publish(run.parentSessionID, Event{
+				Type:      "approval.requested",
+				Payload:   payload,
+				Timestamp: now,
+			})
+		}
 	}
 
 	return m.waitForApprovalOutcome(ctx, run, sess, ap, maxSteps, budget, waitCh)
@@ -237,6 +280,7 @@ func (m *Manager) runAuthorizedTool(
 	toolRun store.ToolRun,
 	tc engine.ToolCall,
 	userGoal string,
+	maxSteps, budget int,
 ) bool {
 	startedAt := m.nowFn().UTC()
 	toolRun.Status = store.ToolRunRunning
@@ -283,6 +327,24 @@ func (m *Manager) runAuthorizedTool(
 		MaxDownloadBytes:      settings.Locked.MaxDownloadBytes,
 		ToolTimeout:           time.Duration(settings.Ergonomic.ToolTimeoutSeconds) * time.Second,
 		OnOutput:              throttler.Push,
+		OnPlanUpdated: func(plan store.SessionPlan) {
+			payload, _ := json.Marshal(map[string]any{
+				"turn_id": run.turnID,
+				"plan":    ToPlanDTO(&plan),
+			})
+			m.hub.Publish(sess.ID, Event{
+				TurnID:    run.turnID,
+				Type:      "plan.updated",
+				Payload:   payload,
+				Timestamp: m.nowFn().UTC(),
+			})
+		},
+		AskUser: func(callCtx context.Context, req tools.AskUserRequest) (tools.AskUserResponse, error) {
+			return m.awaitUserQuestion(callCtx, run, sess, toolRun, maxSteps, budget, req)
+		},
+		DelegateTask: func(callCtx context.Context, req tools.DelegateTaskRequest) (tools.DelegateTaskResult, error) {
+			return m.subagents.handleDelegateTask(callCtx, run, sess, req)
+		},
 	}
 
 	budgeted, execErr := m.tools.Execute(ctx, env, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
@@ -314,6 +376,13 @@ func (m *Manager) applyToolExecutionResult(
 
 	if ctx.Err() == nil {
 		m.appendToolResultMessage(ctx, sess.ID, tc.ID, tc.Function.Name, toolRun.ID, budgeted.OutputBlobID, truncateUTF8Bytes(excerpt, tools.MaxLLMExcerptBytes), isErr)
+	}
+	errCode := ""
+	if toolRun.ErrorCode != nil {
+		errCode = *toolRun.ErrorCode
+	}
+	if ctx.Err() == nil {
+		m.recordAutopilotToolOutcome(run, tc, toolRun.ExitCode, errCode, isErr, excerpt)
 	}
 	return isErr
 }
@@ -426,6 +495,10 @@ func (m *Manager) finalizeDeniedToolRun(
 	_ = m.store.UpdateToolRun(ctx, toolRun)
 	m.emitToolEvent(sessionID, run.turnID, "tool.completed", toolRun)
 	m.appendToolResultMessage(ctx, sessionID, toolRun.ToolCallID, toolRun.ToolName, toolRun.ID, "", "Tool call denied: "+reason, true)
+	m.recordAutopilotToolOutcome(run, engine.ToolCall{
+		ID:       toolRun.ToolCallID,
+		Function: engine.ToolCallFunction{Name: toolRun.ToolName, Arguments: toolRun.ArgsJSON},
+	}, nil, errorCode, true, reason)
 	return true
 }
 
@@ -446,6 +519,7 @@ func (m *Manager) finalizeToolError(
 	_ = m.store.UpdateToolRun(ctx, toolRun)
 	m.emitToolEvent(sessionID, run.turnID, "tool.completed", toolRun)
 	m.appendToolResultMessage(ctx, sessionID, tc.ID, tc.Function.Name, toolRun.ID, "", msg, true)
+	m.recordAutopilotToolOutcome(run, tc, nil, errorCode, true, msg)
 	return true
 }
 

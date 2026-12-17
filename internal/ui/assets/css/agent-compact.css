@@ -477,3 +477,10 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   justify-content: flex-end;
   padding: 4px 8px 0;
 }
+
+.agent-turn-elapsed {
+  font-size: 11px;
+  color: #7c8598;
+  padding-inline: 4px;
+  user-select: none;
+}

@@ -1,0 +1,286 @@
+package loop_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
+	"github.com/qwegnai/qwegn-agent/internal/engine"
+	"github.com/qwegnai/qwegn-agent/internal/loop"
+	"github.com/qwegnai/qwegn-agent/internal/store"
+)
+
+func TestDelegateTaskParallelFanOutDAGAndContinue(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu             sync.Mutex
+		sawChildTools  = make(map[string][]string)
+		spawnedChildID string
+	)
+	eng := &fakeEngine{
+		chatHandler: func(_ context.Context, call int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			last := req.Messages[len(req.Messages)-1]
+			body, _ := last.Content.(string)
+			names := make([]string, 0, len(req.Tools))
+			for _, td := range req.Tools {
+				names = append(names, td.Function.Name)
+			}
+
+			// Child nodes carry "Task:" prefix or continue message.
+			if stringsContains(body, "Task: Inspect auth") {
+				mu.Lock()
+				sawChildTools["scan"] = names
+				mu.Unlock()
+				return onChunk(engine.ChatChunk{TextDelta: "Found auth.go", FinishReason: "stop"})
+			}
+			if stringsContains(body, "Task: Write README") {
+				mu.Lock()
+				sawChildTools["coder"] = names
+				mu.Unlock()
+				if !stringsContains(body, "Found auth.go") {
+					return onChunk(engine.ChatChunk{TextDelta: "missing upstream output", FinishReason: "stop"})
+				}
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index: 0, ID: "child_edit", Type: "function",
+						Function: engine.ToolCallFunction{
+							Name:      "edit_file",
+							Arguments: `{"path":"README.md","action":"create","replacement":"Auth summary: Found auth.go\n"}`,
+						},
+					}},
+					FinishReason: "tool_calls",
+				})
+			}
+			if last.Role == "tool" && last.ToolCallID == "child_edit" {
+				return onChunk(engine.ChatChunk{TextDelta: "Wrote README.md", FinishReason: "stop"})
+			}
+			if stringsContains(body, "Also note expiry") {
+				return onChunk(engine.ChatChunk{TextDelta: "Noted token expiry.", FinishReason: "stop"})
+			}
+
+			// Parent turn 1: spawn DAG scan -> coder
+			if call == 1 {
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index: 0, ID: "call_spawn_dag", Type: "function",
+						Function: engine.ToolCallFunction{
+							Name: "delegate_task",
+							Arguments: `{
+								"action":"spawn",
+								"group":"dag-1",
+								"tasks":[
+									{"id":"scan","goal":"Inspect auth","role":"research"},
+									{"id":"write","goal":"Write README","role":"coder","depends_on":["scan"]}
+								]
+							}`,
+						},
+					}},
+					FinishReason: "tool_calls",
+				})
+			}
+			// Parent tool result -> check spawned ID and invoke continue on "scan"
+			if last.Role == "tool" && last.ToolCallID == "call_spawn_dag" {
+				var parsed struct {
+					Runs []struct {
+						ID      string `json:"id"`
+						NodeKey string `json:"node_key"`
+					} `json:"runs"`
+				}
+				_ = json.Unmarshal([]byte(body), &parsed)
+				for _, r := range parsed.Runs {
+					if r.NodeKey == "scan" {
+						spawnedChildID = r.ID
+					}
+				}
+				if spawnedChildID == "" {
+					return onChunk(engine.ChatChunk{TextDelta: "no child id", FinishReason: "stop"})
+				}
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index: 0, ID: "call_cont", Type: "function",
+						Function: engine.ToolCallFunction{
+							Name:      "delegate_task",
+							Arguments: `{"action":"continue","subagent_id":"` + spawnedChildID + `","message":"Also note expiry"}`,
+						},
+					}},
+					FinishReason: "tool_calls",
+				})
+			}
+			return onChunk(engine.ChatChunk{TextDelta: "All subagents complete.", FinishReason: "stop"})
+		},
+	}
+
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+	var zero uint64
+	evCh, _, _, unsub := h.mgr.Subscribe(t.Context(), h.sess.ID, &zero)
+	defer unsub()
+
+	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "run dag"}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+	// Verify coder wrote file using upstream research output.
+	gotReadme, err := os.ReadFile(filepath.Join(h.wsDir, "README.md"))
+	if err != nil || string(gotReadme) != "Auth summary: Found auth.go\n" {
+		t.Fatalf("unexpected README.md: %q err=%v", string(gotReadme), err)
+	}
+
+	// Verify capability attenuation on children.
+	mu.Lock()
+	scanTools := sawChildTools["scan"]
+	coderTools := sawChildTools["coder"]
+	mu.Unlock()
+	if slices.Contains(scanTools, "edit_file") || slices.Contains(scanTools, "run_shell") || slices.Contains(scanTools, "delegate_task") {
+		t.Fatalf("research child received mutating/delegation tools: %v", scanTools)
+	}
+	if slices.Contains(coderTools, "ask_user") || slices.Contains(coderTools, "delegate_task") {
+		t.Fatalf("depth-1 coder child should not have ask_user or delegate_task: %v", coderTools)
+	}
+
+	// Verify parent SessionSnapshot contains subagents and edges.
+	snap, err := h.mgr.SessionSnapshot(t.Context(), h.sess.ID)
+	if err != nil || len(snap.Subagents) != 2 || len(snap.AgentEdges) != 1 {
+		t.Fatalf("unexpected snapshot subagents=%d edges=%d err=%v", len(snap.Subagents), len(snap.AgentEdges), err)
+	}
+
+	// Verify SSE events arrived on parent hub.
+	var sawStarted, sawProgress, sawCompleted bool
+	timeout := time.After(2 * time.Second)
+	for !sawStarted || !sawProgress || !sawCompleted {
+		select {
+		case ev := <-evCh:
+			switch ev.Type {
+			case "subagent.started":
+				sawStarted = true
+			case "subagent.progress":
+				sawProgress = true
+			case "subagent.completed":
+				sawCompleted = true
+			}
+		case <-timeout:
+			t.Fatalf("missing subagent SSE events: started=%v progress=%v completed=%v", sawStarted, sawProgress, sawCompleted)
+		}
+	}
+}
+
+func TestDelegateTaskBlockedDownstreamReadOnlyDenialAndStopCancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("downstream node becomes blocked when upstream fails and read-only blocks coder", func(t *testing.T) {
+		t.Parallel()
+		var seenToolErr atomic.Bool
+		eng := &fakeEngine{
+			chatHandler: func(_ context.Context, call int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+				last := req.Messages[len(req.Messages)-1]
+				body, _ := last.Content.(string)
+				if stringsContains(body, "Task: Fail step") {
+					return errors.New("upstream boom")
+				}
+				if last.Role == "tool" && stringsContains(body, "coder subagents cannot run inside a read-only") {
+					seenToolErr.Store(true)
+				}
+				switch call {
+				case 1:
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "call_ro_coder", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "delegate_task",
+								Arguments: `{"tasks":[{"id":"c","goal":"Edit","role":"coder"}]}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				case 2:
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "call_fail_dag", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "delegate_task",
+								Arguments: `{"tasks":[{"id":"a","goal":"Fail step","role":"research"},{"id":"b","goal":"Downstream","role":"verifier","depends_on":["a"]}]}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				default:
+					return onChunk(engine.ChatChunk{TextDelta: "Done.", FinishReason: "stop"})
+				}
+			},
+		}
+		h := newTestHarness(t, eng, config.ModeReadOnly)
+		if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "test failure propagation"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+		if !seenToolErr.Load() {
+			t.Fatal("expected read-only parent spawning coder subagent to be rejected")
+		}
+		snap, _ := h.mgr.SessionSnapshot(t.Context(), h.sess.ID)
+		if len(snap.Subagents) != 2 {
+			t.Fatalf("expected 2 subagent runs, got %d", len(snap.Subagents))
+		}
+		statuses := make(map[string]store.AgentRunStatus, 2)
+		for _, r := range snap.Subagents {
+			statuses[r.NodeKey] = r.Status
+		}
+		if statuses["a"] != store.AgentRunFailed || statuses["b"] != store.AgentRunBlocked {
+			t.Fatalf("unexpected statuses: %+v", statuses)
+		}
+	})
+
+	t.Run("parent StopSession cancels active child subagent cleanly", func(t *testing.T) {
+		t.Parallel()
+		childStarted := make(chan struct{})
+		var once sync.Once
+		eng := &fakeEngine{
+			chatHandler: func(ctx context.Context, call int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+				last := req.Messages[len(req.Messages)-1]
+				body, _ := last.Content.(string)
+				if stringsContains(body, "Task: Slow child") {
+					once.Do(func() { close(childStarted) })
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				if call == 1 {
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "call_slow", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "delegate_task",
+								Arguments: `{"tasks":[{"id":"slow","goal":"Slow child","role":"research"}]}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				}
+				return onChunk(engine.ChatChunk{TextDelta: "Done", FinishReason: "stop"})
+			},
+		}
+		h := newTestHarness(t, eng, config.ModeReadOnly)
+		if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "run slow"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		<-childStarted
+
+		stopped, err := h.mgr.StopSession(t.Context(), h.sess.ID)
+		if err != nil || !stopped {
+			t.Fatalf("StopSession = (%v, %v)", stopped, err)
+		}
+		waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+		snap, _ := h.mgr.SessionSnapshot(t.Context(), h.sess.ID)
+		if len(snap.Subagents) != 1 || snap.Subagents[0].Status != store.AgentRunCancelled {
+			t.Fatalf("expected child subagent cancelled on StopSession, got %+v", snap.Subagents)
+		}
+	})
+}
