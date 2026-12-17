@@ -146,6 +146,7 @@ func NewRegistry(deps RegistryDeps) (*Registry, error) {
 	r.byName["ask_user"] = newAskUserTool()
 	r.byName["search_mcp_tools"] = newSearchMCPTool(searcher)
 	r.byName["delegate_task"] = newDelegateTaskTool()
+	r.byName["manage_process"] = newManageProcessTool()
 	for _, wt := range buildWebTools(deps.WebHTTPClient) {
 		r.byName[wt.Name()] = wt
 	}
@@ -207,6 +208,11 @@ func SearchMCPToolsDef() engine.ToolDef {
 // DelegateTaskToolDef returns the subagent/DAG orchestration tool schema.
 func DelegateTaskToolDef() engine.ToolDef {
 	return delegateTaskToolDef()
+}
+
+// ManageProcessToolDef returns the session background process management tool schema.
+func ManageProcessToolDef() engine.ToolDef {
+	return manageProcessToolDef()
 }
 
 // HasMCPSearch reports whether an MCP catalog searcher is wired into the registry.
@@ -312,8 +318,8 @@ func runShellToolDef() engine.ToolDef {
 		Type: "function",
 		Function: engine.ToolFunction{
 			Name:        "run_shell",
-			Description: "Run a POSIX shell command inside a network-isolated macOS Seatbelt sandbox rooted at the workspace.",
-			Parameters:  json.RawMessage(`{"type":"object","required":["command"],"properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional shorter timeout cap in seconds; omit to use the user's configured Tool Timeout setting."}},"additionalProperties":false}`),
+			Description: "Run a POSIX shell command inside a network-isolated macOS Seatbelt sandbox rooted at the workspace (optionally in background for daemons/dev servers).",
+			Parameters:  json.RawMessage(`{"type":"object","required":["command"],"properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional shorter timeout cap in seconds; omit to use the user's configured Tool Timeout setting."},"background":{"type":"boolean","description":"Start as a session-owned background process and return immediately with its process_id"},"label":{"type":"string","description":"Optional short label when background=true (e.g. 'dev-server')"}},"additionalProperties":false}`),
 		},
 	}
 }

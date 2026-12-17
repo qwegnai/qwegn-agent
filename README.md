@@ -30,6 +30,7 @@ make ci                # Run full lint + test + build + seatbelt-smoke gate
 - [01 — Project Structure, Packages, CLI, CI & `qwegine` Touchpoints](docs/specs/01-project-structure-and-packages.md)
 - [02 — Protocols, Storage & Security](docs/specs/02-protocols-storage-and-security.md)
 - [03 — Web UI & Reusable Components](docs/specs/03-web-ui-and-reusable-components.md)
+- [Browser Automation via External MCP (`~/.qwg/agent-mcp.json`)](docs/browser-mcp.md)
 
 ## License
 

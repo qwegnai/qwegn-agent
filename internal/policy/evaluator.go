@@ -800,7 +800,7 @@ func (e *Evaluator) callGuard(ctx context.Context, command, realHome string) Eva
 
 func isReadOnlyTool(name string) bool {
 	switch name {
-	case "read_file", "search_files", "load_skill", "update_plan", "ask_user", "search_mcp_tools", "delegate_task",
+	case "read_file", "search_files", "load_skill", "update_plan", "ask_user", "search_mcp_tools", "delegate_task", "manage_process",
 		"qwg_vault_query", "qwg_vault_status", "qwg_episodic_recover":
 		return true
 	default:

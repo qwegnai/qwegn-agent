@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,5 +39,28 @@ func TestParseAndLoadExternalMCPConfig(t *testing.T) {
 	}
 	if _, err := ParseExternalMCPConfig([]byte(`{"servers":[{"name":"remote","url":"http://example.com/mcp"}]}`)); err == nil {
 		t.Fatal("expected non-loopback plain http rejection")
+	}
+}
+
+func TestCuratedMCPPresetsValid(t *testing.T) {
+	t.Parallel()
+	presets := CuratedMCPPresets()
+	if len(presets) < 2 {
+		t.Fatalf("expected >= 2 curated MCP presets, got %d", len(presets))
+	}
+	configs := make([]ExternalMCPServerConfig, 0, len(presets))
+	for _, p := range presets {
+		if p.ID == "" || p.Name == "" || p.Category == "" || p.SecurityNote == "" {
+			t.Fatalf("incomplete curated preset metadata: %+v", p)
+		}
+		configs = append(configs, p.Config)
+	}
+	raw, err := json.Marshal(map[string]any{"servers": configs})
+	if err != nil {
+		t.Fatalf("marshal presets: %v", err)
+	}
+	parsed, err := ParseExternalMCPConfig(raw)
+	if err != nil || len(parsed) != len(presets) {
+		t.Fatalf("ParseExternalMCPConfig(presets) = (%+v, %v)", parsed, err)
 	}
 }

@@ -103,6 +103,7 @@ type ProfileOptions struct {
 	AgentDataDir          string
 	RealHomeDir           string
 	SandboxExtraReadPaths []string
+	AllowLoopback         bool
 }
 
 type validatedProfileParams struct {
@@ -169,6 +170,11 @@ func validateProfileOptions(opts ProfileOptions) (validatedProfileParams, error)
 		fmt.Fprintf(&sb, "(allow file-read* (subpath (param \"EXTRA_READ_%d\")))\n", i)
 	}
 	sb.WriteString(baselineSBPLFooter)
+	if opts.AllowLoopback {
+		sb.WriteString("\n;; Opt-in local dev server bind/inbound ONLY (outbound network remains denied, protecting localhost:8080/8081)\n")
+		sb.WriteString("(allow network-bind (local ip \"localhost:*\"))\n")
+		sb.WriteString("(allow network-inbound (local ip \"localhost:*\"))\n")
+	}
 
 	return validatedProfileParams{
 		workspace:   wsCanon,

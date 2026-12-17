@@ -24,7 +24,7 @@ func TestIsolatedWorkspaceCreateDiffMergeAndDiscard(t *testing.T) {
 		t.Fatalf("write obsolete: %v", err)
 	}
 
-	sessID := "sess_" + filepath.Base(t.TempDir())
+	sessID := t.Name() + "_" + filepath.Base(t.TempDir())
 	t.Cleanup(func() { _ = sandbox.RemoveSessionWorktrees(sessID) })
 
 	wtDir, err := sandbox.CreateIsolatedWorkspace(t.Context(), parentDir, sessID, "run_1")
@@ -91,7 +91,7 @@ func TestIsolatedWorkspaceConflictAndForceMergeAndEscapeGuard(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(parentDir, "main.txt"), []byte("v1\n"), 0o644); err != nil {
 		t.Fatalf("write main.txt: %v", err)
 	}
-	sessID := "sess_" + filepath.Base(t.TempDir())
+	sessID := t.Name() + "_" + filepath.Base(t.TempDir())
 	t.Cleanup(func() { _ = sandbox.RemoveSessionWorktrees(sessID) })
 
 	wt1, err := sandbox.CreateIsolatedWorkspace(t.Context(), parentDir, sessID, "run_conflict")

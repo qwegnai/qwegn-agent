@@ -50,6 +50,9 @@ type LoopController interface {
 	MergeSubagent(ctx context.Context, runID string, force bool) (store.AgentRun, loop.SubagentMergeDTO, error)
 	DiscardSubagent(ctx context.Context, runID string) (store.AgentRun, error)
 	SubagentDiff(ctx context.Context, runID string) (loop.SubagentDiffDTO, error)
+	ListSessionProcesses(sessionID string) []loop.ProcessDTO
+	ReadSessionProcessOutput(sessionID, procID string, offset int64, maxBytes int) (loop.ProcessOutputDTO, error)
+	KillSessionProcess(ctx context.Context, sessionID, procID string) (loop.ProcessDTO, error)
 	UndoToolRun(ctx context.Context, toolRunID string, force bool) (loop.UndoResult, error)
 	UndoLastTurn(ctx context.Context, sessionID string, force bool) (loop.UndoTurnResult, error)
 	SessionSnapshot(ctx context.Context, sessionID string) (loop.SessionSnapshot, error)

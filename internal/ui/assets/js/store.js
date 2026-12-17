@@ -3,7 +3,7 @@
  * and deterministic reducers for all 17 /v1/agent/sessions/:id/events SSE event types.
  */
 
-import { applyMessageCreatedSse, applyPlanSse, applyQuestionSse, applyQueueSse, applySubagentSse, appendLiveOutput, hydratePlanAndQuestions, rebuildRecentWorkspaces, syncActiveSessionFromSettings } from "./store-live.js";
+import { applyMessageCreatedSse, applyPlanSse, applyProcessSse, applyQuestionSse, applyQueueSse, applySubagentSse, appendLiveOutput, hydratePlanAndQuestions, rebuildRecentWorkspaces, syncActiveSessionFromSettings } from "./store-live.js";
 
 const MAX_WARNINGS = 8;
 
@@ -32,7 +32,7 @@ export function createAgentStore() {
     toolRunsById: new Map(),
     approvalsById: new Map(),
     questionsById: new Map(),
-    plan: null, queue: [], subagents: [], agentEdges: [],
+    plan: null, queue: [], processes: [], subagents: [], agentEdges: [],
     compactions: [],
     liveTurn: null,
     liveToolOutputs: new Map(),
@@ -333,6 +333,7 @@ export function createAgentStore() {
 
       case "plan.updated": applyPlanSse(state, data); emit("plan"); return "applied";
       case "queue.updated": applyQueueSse(state, data); emit("queue"); return "applied";
+      case "process.updated": applyProcessSse(state, data); emit("process"); return "applied";
       case "message.created": applyMessageCreatedSse(state, data); emit("transcript"); return "applied";
       case "subagent.started": case "subagent.progress": case "subagent.completed": applySubagentSse(state, eventName, data); emit("subagent"); return "applied";
       case "question.requested": case "question.resolved": applyQuestionSse(state, eventName, data, upsertSessionSummary); emit("question"); return "applied";

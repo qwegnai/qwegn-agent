@@ -78,6 +78,7 @@ type SessionSnapshot struct {
 	PendingApprovals []store.ApprovalView
 	PendingQuestions []store.UserQuestion
 	Plan             *store.SessionPlan
+	Processes        []ProcessDTO
 	Subagents        []store.AgentRun
 	AgentEdges       []store.AgentEdge
 	Compactions      []store.Compaction
@@ -160,6 +161,7 @@ type Deps struct {
 	Engine       EngineClient
 	Policy       PolicyEvaluator
 	Broker       *policy.ApprovalBroker
+	Processes    *sandbox.ProcessManager
 	Tools        ToolExecutor
 	Hub          *EventHub
 	DataDir      string
@@ -299,6 +301,7 @@ type Manager struct {
 	policy              PolicyEvaluator
 	broker              *policy.ApprovalBroker
 	qBroker             *questionBroker
+	processes           *sandbox.ProcessManager
 	subagents           *subagentCoordinator
 	tools               ToolExecutor
 	hub                 *EventHub
@@ -377,6 +380,7 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error) {
 		policy:       deps.Policy,
 		broker:       broker,
 		qBroker:      newQuestionBroker(),
+		processes:    deps.Processes,
 		tools:        deps.Tools,
 		hub:          hub,
 		dataDir:      filepath.Clean(deps.DataDir),
@@ -723,11 +727,14 @@ func (m *Manager) SnapshotSeq(sessionID string) uint64 {
 	return m.hub.SnapshotSeq(sessionID)
 }
 
-// DropSession removes in-memory ring, idempotency caches, and isolated worktrees for a deleted session.
+// DropSession removes in-memory ring, idempotency caches, background processes, and isolated worktrees for a deleted session.
 func (m *Manager) DropSession(sessionID string) {
 	m.hub.DropSession(sessionID)
 	m.idem.dropSession(sessionID)
 	m.dropQueue(sessionID)
+	if m.processes != nil {
+		m.processes.KillSession(sessionID)
+	}
 	_ = sandbox.RemoveSessionWorktrees(sessionID)
 }
 
@@ -752,8 +759,14 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
+		if m.processes != nil {
+			return m.processes.Close(ctx)
+		}
 		return nil
 	case <-ctx.Done():
+		if m.processes != nil {
+			_ = m.processes.Close(ctx)
+		}
 		return ctx.Err()
 	}
 }

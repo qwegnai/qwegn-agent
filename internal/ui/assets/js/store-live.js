@@ -67,6 +67,7 @@ export function clearPlanAndQuestions(state) {
   state.questionsById = new Map();
   state.subagents = [];
   state.agentEdges = [];
+  state.processes = [];
 }
 
 export function hydratePlanAndQuestions(state, detail) {
@@ -76,6 +77,7 @@ export function hydratePlanAndQuestions(state, detail) {
   state.questionsById = new Map(qs.map((q) => [q.id, { ...q }]));
   state.subagents = Array.isArray(detail?.subagents) ? detail.subagents.map((r) => ({ ...r })) : [];
   state.agentEdges = Array.isArray(detail?.agent_edges) ? detail.agent_edges.map((e) => ({ ...e })) : [];
+  state.processes = Array.isArray(detail?.processes) ? detail.processes.map((p) => ({ ...p })) : [];
 }
 
 export function applyPlanSse(state, data) {
@@ -143,6 +145,10 @@ export function applySubagentSse(state, eventName, data) {
 
 export function applyQueueSse(state, data) {
   state.queue = Array.isArray(data?.queue) ? data.queue.map((q) => ({ ...q })) : [];
+}
+
+export function applyProcessSse(state, data) {
+  state.processes = Array.isArray(data?.processes) ? data.processes.map((p) => ({ ...p })) : [];
 }
 
 export function applyMessageCreatedSse(state, data) {

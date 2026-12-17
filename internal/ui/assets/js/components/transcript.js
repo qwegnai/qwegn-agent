@@ -7,13 +7,12 @@
 import { formatBytes, h, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
 import { renderApprovalCard } from "./approval-card.js";
-import { executePlanPanelAction, submitComposerOrQueue } from "./composer-actions.js";
+import { submitComposerOrQueue } from "./composer-actions.js";
 import { createComposerPalettes } from "./composer-palette.js";
 import { activateGoalMode, createComposerToolbar, toggleSessionAutopilot, toggleSessionPlanMode, toggleSessionWebAccess } from "./composer-toolbar.js";
-import { createPlanPanel } from "./plan-panel.js";
 import { renderQuestionCard } from "./question-card.js";
 import { createQueueTray } from "./queue-tray.js";
-import { createSubagentPanel } from "./subagent-panel.js";
+import { createSessionPanels } from "./session-panels.js";
 import { renderToolCard } from "./tool-card.js";
 import {
   buildMessageActionsFooter, collectMediaAttachments, computeTurnDurationsByMsgId, createLiveTurnArticle,
@@ -47,13 +46,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   const burstOpenKeys = new Set();
 
   const announcedQuestions = new Set();
-  const runPlanAction = (action) => executePlanPanelAction({ action, store, api, bridge, rootEl: callbacks.rootEl });
-  const planPanel = createPlanPanel({
-    onApproveExecute: () => runPlanAction("execute"),
-    onApproveGoal: () => runPlanAction("goal"),
-    onExitPlan: () => runPlanAction("exit"),
-  });
-  const subagentPanel = createSubagentPanel({ api, bridge, rootEl: callbacks.rootEl });
+  const sessionPanels = createSessionPanels({ store, api, bridge, rootEl: callbacks.rootEl });
   const emptyStageEl = h("div", { id: "agent-empty-stage", className: "agent-empty-stage", hidden: true });
   const historyHostEl = h("div", { className: "agent-history-host" });
   const liveHostEl = h("div", { className: "agent-live-host" });
@@ -61,7 +54,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
 
   const jumpApprovalBtn = h("button", { id: "agent-jump-approval-btn", type: "button", className: "btn btn-primary btn-sm agent-jump-approval-btn", hidden: true }, h("span", { "aria-hidden": "true", text: "⚠" }), " Jump to Pending Approval");
   const scrollBottomBtn = h("button", { id: "agent-scroll-bottom-btn", type: "button", className: "btn btn-sm chat-scroll-bottom-btn", "aria-label": "Jump to latest messages", hidden: true, text: "↓ Latest" });
-  const transcriptWrapEl = h("div", { className: "agent-transcript-wrap" }, planPanel.el, subagentPanel.el, transcriptEl, jumpApprovalBtn, scrollBottomBtn);
+  const transcriptWrapEl = h("div", { className: "agent-transcript-wrap" }, ...sessionPanels.elements, transcriptEl, jumpApprovalBtn, scrollBottomBtn);
 
   const attachmentsStripEl = h("div", { id: "agent-attachments-strip", className: "chat-attachments-strip", hidden: true });
   const contextChipsEl = h("div", { id: "agent-context-chips", className: "chat-attachments-strip", hidden: true });
@@ -445,9 +438,8 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       if (reason === "delta") { if (!rafId) rafId = window.requestAnimationFrame(() => { rafId = 0; patchLiveTurnInPlace(store.getState()); }); return; }
       if (reason === "tool-output") { if (!toolOutputRafId) toolOutputRafId = window.requestAnimationFrame(() => { toolOutputRafId = 0; patchLiveToolOutputsInPlace(store.getState()); }); return; }
       updateComposerState(state);
-      if (reason === "init" || reason === "hydrate" || reason === "session" || reason === "plan") planPanel.update(state);
+      sessionPanels.update(state, reason);
       if (reason === "init" || reason === "hydrate" || reason === "session" || reason === "queue") queueTray.update(state);
-      if (reason === "init" || reason === "hydrate" || reason === "session" || reason === "subagent") subagentPanel.update(state);
       if (HISTORY_REASONS.has(reason) || reason === "projects" || reason === "catalog") {
         renderHistory(state);
         patchLiveTurnInPlace(state);

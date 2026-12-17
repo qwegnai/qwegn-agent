@@ -324,6 +324,7 @@ func buildLoopAndServer(
 	}
 
 	realHome, _ := os.UserHomeDir()
+	procMgr := sandbox.NewProcessManager(runner)
 	hub := loop.NewEventHub(loop.DefaultEventRingCapacity)
 	loopMgr, err := loop.NewManager(loop.Deps{
 		Store:        st,
@@ -331,6 +332,7 @@ func buildLoopAndServer(
 		Engine:       engClient,
 		Policy:       eval,
 		Broker:       broker,
+		Processes:    procMgr,
 		Tools:        reg,
 		Hub:          hub,
 		DataDir:      opts.dataDir,

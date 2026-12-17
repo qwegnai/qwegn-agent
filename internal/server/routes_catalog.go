@@ -85,6 +85,7 @@ func (s *Server) handleListMCPServers(w http.ResponseWriter, r *http.Request) {
 		"servers":     servers,
 		"ready_count": readyCount,
 		"total_count": len(servers),
+		"presets":     config.CuratedMCPPresets(),
 	})
 }
 

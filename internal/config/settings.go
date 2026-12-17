@@ -93,18 +93,19 @@ type ToolRules struct {
 
 // LockedSettings holds security-sensitive policy keys editable only on disk or CLI.
 type LockedSettings struct {
-	EngineURL             string    `json:"engine_url"`
-	AllowAutoMode         bool      `json:"allow_auto_mode"`
-	ShellEnvAllowlist     []string  `json:"shell_env_allowlist"`
-	ToolRules             ToolRules `json:"tool_rules"`
-	AllowedWorkspaceRoots []string  `json:"allowed_workspace_roots"`
-	SandboxExtraReadPaths []string  `json:"sandbox_extra_read_paths"`
-	ApprovalTTLSeconds    int       `json:"approval_ttl_seconds"`
-	AllowWebTools         bool      `json:"allow_web_tools"`
-	WebSearchEndpoint     string    `json:"web_search_endpoint"`
-	WebDomainAllowlist    []string  `json:"web_domain_allowlist"`
-	WebDomainDenylist     []string  `json:"web_domain_denylist"`
-	MaxDownloadBytes      int64     `json:"max_download_bytes"`
+	EngineURL               string    `json:"engine_url"`
+	AllowAutoMode           bool      `json:"allow_auto_mode"`
+	ShellEnvAllowlist       []string  `json:"shell_env_allowlist"`
+	ToolRules               ToolRules `json:"tool_rules"`
+	AllowedWorkspaceRoots   []string  `json:"allowed_workspace_roots"`
+	SandboxExtraReadPaths   []string  `json:"sandbox_extra_read_paths"`
+	ApprovalTTLSeconds      int       `json:"approval_ttl_seconds"`
+	AllowWebTools           bool      `json:"allow_web_tools"`
+	AllowBackgroundLoopback bool      `json:"allow_loopback_background"`
+	WebSearchEndpoint       string    `json:"web_search_endpoint"`
+	WebDomainAllowlist      []string  `json:"web_domain_allowlist"`
+	WebDomainDenylist       []string  `json:"web_domain_denylist"`
+	MaxDownloadBytes        int64     `json:"max_download_bytes"`
 }
 
 // Settings represents the full GET /v1/agent/settings payload and on-disk settings.json.
@@ -171,6 +172,7 @@ func LockedKeys() []string {
 		"sandbox_extra_read_paths",
 		"approval_ttl_seconds",
 		"allow_web_tools",
+		"allow_loopback_background",
 		"web_search_endpoint",
 		"web_domain_allowlist",
 		"web_domain_denylist",
@@ -204,14 +206,15 @@ func DefaultSettings(settingsPath string) Settings {
 				Ask:   []string{},
 				Allow: []string{"git status", "git diff*", "go test*"},
 			},
-			AllowedWorkspaceRoots: []string{},
-			SandboxExtraReadPaths: []string{},
-			ApprovalTTLSeconds:    DefaultApprovalTTLSeconds,
-			AllowWebTools:         true,
-			WebSearchEndpoint:     "",
-			WebDomainAllowlist:    []string{},
-			WebDomainDenylist:     []string{},
-			MaxDownloadBytes:      DefaultMaxDownloadBytes,
+			AllowedWorkspaceRoots:   []string{},
+			SandboxExtraReadPaths:   []string{},
+			ApprovalTTLSeconds:      DefaultApprovalTTLSeconds,
+			AllowWebTools:           true,
+			AllowBackgroundLoopback: false,
+			WebSearchEndpoint:       "",
+			WebDomainAllowlist:      []string{},
+			WebDomainDenylist:       []string{},
+			MaxDownloadBytes:        DefaultMaxDownloadBytes,
 		},
 		LockedKeys:   LockedKeys(),
 		SettingsPath: settingsPath,

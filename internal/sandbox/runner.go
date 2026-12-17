@@ -37,6 +37,7 @@ type ShellRequest struct {
 	RealHomeDir           string
 	EnvAllowlist          []string
 	SandboxExtraReadPaths []string
+	AllowLoopback         bool
 	Timeout               time.Duration
 	MaxOutputBytes        int64
 	OnOutput              func(stream string, chunk []byte)
@@ -126,6 +127,7 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 		AgentDataDir:          req.AgentDataDir,
 		RealHomeDir:           req.RealHomeDir,
 		SandboxExtraReadPaths: req.SandboxExtraReadPaths,
+		AllowLoopback:         req.AllowLoopback,
 	})
 	if err != nil {
 		return ShellResult{}, err

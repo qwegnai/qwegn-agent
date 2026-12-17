@@ -79,6 +79,7 @@ func TestDecodeSettingsPatch(t *testing.T) {
 			`{"sandbox_extra_read_paths": ["/opt"]}`,
 			`{"approval_ttl_seconds": 60}`,
 			`{"allow_web_tools": false}`,
+			`{"allow_loopback_background": true}`,
 			`{"web_search_endpoint": "http://127.0.0.1:8888"}`,
 			`{"web_domain_allowlist": ["go.dev"]}`,
 			`{"web_domain_denylist": ["evil.example"]}`,

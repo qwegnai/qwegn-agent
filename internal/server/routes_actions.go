@@ -239,6 +239,76 @@ func (s *Server) handleStopSubagent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleListProcesses(w http.ResponseWriter, r *http.Request) {
+	sessID := r.PathValue("id")
+	if _, err := s.store.GetSession(r.Context(), sessID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to verify session.", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"processes": s.loop.ListSessionProcesses(sessID),
+	})
+}
+
+func (s *Server) handleReadProcessOutput(w http.ResponseWriter, r *http.Request) {
+	sessID := r.PathValue("id")
+	procID := r.PathValue("procId")
+	q := r.URL.Query()
+	offset := int64(0)
+	if rawOff := strings.TrimSpace(q.Get("offset")); rawOff != "" {
+		v, err := strconv.ParseInt(rawOff, 10, 64)
+		if err != nil || v < 0 {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "offset must be a non-negative integer.", nil)
+			return
+		}
+		offset = v
+	}
+	maxBytes := 16384
+	if rawMax := strings.TrimSpace(q.Get("max_bytes")); rawMax != "" {
+		v, err := strconv.Atoi(rawMax)
+		if err != nil || v < 1 || v > 65536 {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "max_bytes must be between 1 and 65536.", nil)
+			return
+		}
+		maxBytes = v
+	}
+	out, err := s.loop.ReadSessionProcessOutput(sessID, procID, offset, maxBytes)
+	if err != nil {
+		if errors.Is(err, loop.ErrProcessNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "PROCESS_NOT_FOUND", "Background process not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "PROCESS_READ_ERROR", "Failed to read process output.", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleKillProcess(w http.ResponseWriter, r *http.Request) {
+	sessID := r.PathValue("id")
+	procID := r.PathValue("procId")
+	var req struct{}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
+		return
+	}
+	proc, err := s.loop.KillSessionProcess(r.Context(), sessID, procID)
+	if err != nil {
+		if errors.Is(err, loop.ErrProcessNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "PROCESS_NOT_FOUND", "Background process not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "PROCESS_KILL_ERROR", "Failed to kill background process.", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"process": proc,
+	})
+}
+
 func (s *Server) handleSubagentDiff(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	diff, err := s.loop.SubagentDiff(r.Context(), id)

@@ -156,6 +156,7 @@ func (m *Manager) SessionSnapshot(ctx context.Context, sessionID string) (Sessio
 		PendingApprovals: approvals,
 		PendingQuestions: questions,
 		Plan:             planPtr,
+		Processes:        m.ListSessionProcesses(sessionID),
 		Subagents:        subagents,
 		AgentEdges:       agentEdges,
 		Compactions:      compactions,

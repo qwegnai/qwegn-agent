@@ -14,6 +14,8 @@ import (
 type runShellArgs struct {
 	Command        string `json:"command"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
+	Background     bool   `json:"background"`
+	Label          string `json:"label"`
 }
 
 func executeRunShell(ctx context.Context, runner sandbox.Runner, env ExecEnv, rawArgs json.RawMessage) (Output, error) {
@@ -23,6 +25,9 @@ func executeRunShell(ctx context.Context, runner sandbox.Runner, env ExecEnv, ra
 	args, timeout, err := validateRunShellRequest(rawArgs, runner, env)
 	if err != nil {
 		return Output{}, err
+	}
+	if args.Background {
+		return executeBackgroundShell(ctx, env, args)
 	}
 
 	res, err := runner.RunShell(ctx, sandbox.ShellRequest{
@@ -68,7 +73,7 @@ func validateRunShellRequest(rawArgs json.RawMessage, runner sandbox.Runner, env
 	if env.Jail == nil || env.Jail.WorkspaceRoot() == nil {
 		return runShellArgs{}, 0, ErrNoWorkspace
 	}
-	if runner == nil {
+	if runner == nil && !args.Background {
 		return runShellArgs{}, 0, errors.New("run_shell: sandbox runner unavailable")
 	}
 
@@ -107,4 +112,47 @@ func combineShellOutput(stdout, stderr []byte, exitCode int, errorCode string) [
 		fmt.Fprintf(&buf, "[exit_code=%d]\n", exitCode)
 	}
 	return buf.Bytes()
+}
+
+func executeBackgroundShell(ctx context.Context, env ExecEnv, args runShellArgs) (Output, error) {
+	if env.Processes == nil {
+		return Output{}, errors.New("run_shell: background process controller unavailable")
+	}
+	var onChange func(string)
+	if env.OnProcessesChanged != nil {
+		cb := env.OnProcessesChanged
+		onChange = func(string) { cb() }
+	}
+	info, err := env.Processes.Start(ctx, sandbox.BackgroundRequest{
+		SessionID:             env.SessionID,
+		Command:               args.Command,
+		Label:                 args.Label,
+		WorkspaceRoot:         env.Jail.WorkspacePath(),
+		ScratchEnvDir:         env.Jail.ScratchEnvDir(),
+		AgentDataDir:          env.AgentDataDir,
+		RealHomeDir:           env.RealHomeDir,
+		EnvAllowlist:          env.EnvAllowlist,
+		SandboxExtraReadPaths: env.SandboxExtraReadPaths,
+		AllowLoopback:         env.AllowBackgroundLoopback,
+		OnChange:              onChange,
+	})
+	if err != nil {
+		return Output{}, err
+	}
+	if env.OnProcessesChanged != nil {
+		env.OnProcessesChanged()
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"background": true,
+		"process_id": info.ID,
+		"pid":        info.PID,
+		"label":      info.Label,
+		"command":    info.Command,
+		"running":    info.Running,
+		"hint":       "Use manage_process(action='read'|'send_input'|'kill', process_id=...) to inspect or stop this process.",
+	})
+	if err != nil {
+		return Output{}, err
+	}
+	return Output{Raw: encoded}, nil
 }

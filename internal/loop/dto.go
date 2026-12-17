@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 )
 
@@ -410,5 +411,59 @@ func ToAgentEdgeDTO(e store.AgentEdge) AgentEdgeDTO {
 		FromRunID: e.FromRunID,
 		ToRunID:   e.ToRunID,
 		EdgeKind:  e.EdgeKind,
+	}
+}
+
+// ProcessDTO is the canonical wire representation of one session-scoped background process.
+type ProcessDTO struct {
+	ID               string  `json:"id"`
+	SessionID        string  `json:"session_id"`
+	Command          string  `json:"command"`
+	Label            string  `json:"label,omitempty"`
+	PID              int     `json:"pid"`
+	Running          bool    `json:"running"`
+	ExitCode         *int    `json:"exit_code,omitempty"`
+	ErrorCode        string  `json:"error_code,omitempty"`
+	StartedAt        string  `json:"started_at"`
+	FinishedAt       *string `json:"finished_at,omitempty"`
+	TotalOutputBytes int64   `json:"total_output_bytes"`
+	Truncated        bool    `json:"truncated"`
+}
+
+// ProcessOutputDTO returns a byte-offset slice from a background process output ring buffer.
+type ProcessOutputDTO struct {
+	Process    ProcessDTO `json:"process"`
+	Output     string     `json:"output"`
+	Offset     int64      `json:"offset"`
+	NextOffset int64      `json:"next_offset"`
+	Truncated  bool       `json:"truncated"`
+}
+
+// ToProcessDTO converts a sandbox.BackgroundProcessInfo into a wire ProcessDTO.
+func ToProcessDTO(p sandbox.BackgroundProcessInfo) ProcessDTO {
+	return ProcessDTO{
+		ID:               p.ID,
+		SessionID:        p.SessionID,
+		Command:          p.Command,
+		Label:            p.Label,
+		PID:              p.PID,
+		Running:          p.Running,
+		ExitCode:         p.ExitCode,
+		ErrorCode:        p.ErrorCode,
+		StartedAt:        FormatTime(p.StartedAt),
+		FinishedAt:       FormatTimePtr(p.FinishedAt),
+		TotalOutputBytes: p.TotalOutputBytes,
+		Truncated:        p.Truncated,
+	}
+}
+
+// ToProcessOutputDTO converts a sandbox.BackgroundReadResult into a wire ProcessOutputDTO.
+func ToProcessOutputDTO(r sandbox.BackgroundReadResult) ProcessOutputDTO {
+	return ProcessOutputDTO{
+		Process:    ToProcessDTO(r.Info),
+		Output:     r.Output,
+		Offset:     r.Offset,
+		NextOffset: r.NextOffset,
+		Truncated:  r.Truncated,
 	}
 }

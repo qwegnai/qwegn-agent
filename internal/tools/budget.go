@@ -62,6 +62,15 @@ type PlanStore interface {
 	GetSessionPlan(ctx context.Context, sessionID string) (store.SessionPlan, bool, error)
 }
 
+// ProcessController manages session-scoped background Seatbelt processes.
+type ProcessController interface {
+	Start(ctx context.Context, req sandbox.BackgroundRequest) (sandbox.BackgroundProcessInfo, error)
+	List(sessionID string) []sandbox.BackgroundProcessInfo
+	Read(sessionID, procID string, offset int64, maxBytes int) (sandbox.BackgroundReadResult, error)
+	SendInput(sessionID, procID, input string) (sandbox.BackgroundProcessInfo, error)
+	Kill(ctx context.Context, sessionID, procID string) (sandbox.BackgroundProcessInfo, error)
+}
+
 // AskUserRequest carries a structured clarification prompt triggered by ask_user.
 type AskUserRequest struct {
 	Question      string
@@ -147,27 +156,30 @@ type DelegateTaskResult struct {
 
 // ExecEnv carries immutable per-call execution metadata; never stores context.Context.
 type ExecEnv struct {
-	SessionID             string
-	QwgSessionIDs         []string // Active session episodic shards (<id>..<id>_eN) for fan-out.
-	RequestID             string
-	UserGoal              string // Active turn goal used by rerank-screen.
-	WorkspaceRoot         string // Canonical workspace path; "" when no workspace attached.
-	AgentDataDir          string // Canonical ~/.qwg/ (passed to Seatbelt deny).
-	RealHomeDir           string // Canonical user $HOME (passed to Seatbelt sensitive denies).
-	Jail                  *sandbox.WorkspaceJail
-	EnvAllowlist          []string
-	SandboxExtraReadPaths []string
-	WebToolsEnabled       bool
-	WebSearchProvider     string
-	WebSearchEndpoint     string
-	WebDomainAllowlist    []string
-	WebDomainDenylist     []string
-	MaxDownloadBytes      int64
-	ToolTimeout           time.Duration
-	OnOutput              func(stream string, chunk []byte)
-	OnPlanUpdated         func(plan store.SessionPlan)
-	AskUser               func(ctx context.Context, req AskUserRequest) (AskUserResponse, error)
-	DelegateTask          func(ctx context.Context, req DelegateTaskRequest) (DelegateTaskResult, error)
+	SessionID               string
+	QwgSessionIDs           []string // Active session episodic shards (<id>..<id>_eN) for fan-out.
+	RequestID               string
+	UserGoal                string // Active turn goal used by rerank-screen.
+	WorkspaceRoot           string // Canonical workspace path; "" when no workspace attached.
+	AgentDataDir            string // Canonical ~/.qwg/ (passed to Seatbelt deny).
+	RealHomeDir             string // Canonical user $HOME (passed to Seatbelt sensitive denies).
+	Jail                    *sandbox.WorkspaceJail
+	EnvAllowlist            []string
+	SandboxExtraReadPaths   []string
+	AllowBackgroundLoopback bool
+	Processes               ProcessController
+	WebToolsEnabled         bool
+	WebSearchProvider       string
+	WebSearchEndpoint       string
+	WebDomainAllowlist      []string
+	WebDomainDenylist       []string
+	MaxDownloadBytes        int64
+	ToolTimeout             time.Duration
+	OnOutput                func(stream string, chunk []byte)
+	OnPlanUpdated           func(plan store.SessionPlan)
+	OnProcessesChanged      func()
+	AskUser                 func(ctx context.Context, req AskUserRequest) (AskUserResponse, error)
+	DelegateTask            func(ctx context.Context, req DelegateTaskRequest) (DelegateTaskResult, error)
 }
 
 // EditMeta records file mutation metadata emitted by edit_file for persistence and Undo.

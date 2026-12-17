@@ -58,6 +58,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /v1/agent/sessions/{id}/queue/{itemId}", s.handleDeleteQueuedMessage)
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/continue", s.handleContinueSession)
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/stop", s.handleStopSession)
+	mux.HandleFunc("GET /v1/agent/sessions/{id}/processes", s.handleListProcesses)
+	mux.HandleFunc("GET /v1/agent/sessions/{id}/processes/{procId}/output", s.handleReadProcessOutput)
+	mux.HandleFunc("POST /v1/agent/sessions/{id}/processes/{procId}/kill", s.handleKillProcess)
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/compact", s.handleCompactSession)
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/undo-last-turn", s.handleUndoLastTurn)
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/events", s.handleSessionEvents)
@@ -477,6 +480,7 @@ func buildSessionSnapshotDTO(snap loop.SessionSnapshot, settings config.Settings
 		"pending_approvals": approvals,
 		"pending_questions": questions,
 		"plan":              loop.ToPlanDTO(snap.Plan),
+		"processes":         nonNilProcessesDTO(snap.Processes),
 		"subagents":         subagents,
 		"agent_edges":       agentEdges,
 		"compactions":       compactions,
@@ -484,6 +488,13 @@ func buildSessionSnapshotDTO(snap loop.SessionSnapshot, settings config.Settings
 		"snapshot_seq":      snap.SnapshotSeq,
 		"ring_oldest_seq":   snap.RingOldestSeq,
 	}
+}
+
+func nonNilProcessesDTO(in []loop.ProcessDTO) []loop.ProcessDTO {
+	if in == nil {
+		return []loop.ProcessDTO{}
+	}
+	return in
 }
 
 func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {

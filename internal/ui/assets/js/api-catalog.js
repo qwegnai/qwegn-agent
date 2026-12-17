@@ -35,6 +35,15 @@ export function createCatalogApiMethods(requestJson) {
       requestJson("POST", `/v1/agent/subagents/${encodeURIComponent(runId)}/merge`, { force: Boolean(force) }),
     discardSubagent: (runId) =>
       requestJson("POST", `/v1/agent/subagents/${encodeURIComponent(runId)}/discard`, {}),
+    listProcesses: (sessionId) =>
+      requestJson("GET", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/processes`),
+    readProcessOutput: (sessionId, procId, offset = 0, maxBytes = 16384) =>
+      requestJson(
+        "GET",
+        `/v1/agent/sessions/${encodeURIComponent(sessionId)}/processes/${encodeURIComponent(procId)}/output?offset=${Number(offset) || 0}&max_bytes=${Number(maxBytes) || 16384}`
+      ),
+    killProcess: (sessionId, procId) =>
+      requestJson("POST", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/processes/${encodeURIComponent(procId)}/kill`, {}),
     listQueue: (sessionId) =>
       requestJson("GET", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/queue`),
     enqueueMessage: (sessionId, payload = {}) =>

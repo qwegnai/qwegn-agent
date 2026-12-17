@@ -97,10 +97,11 @@ func TestProjectsPresetsSkillsMCPAndMentionsRoutes(t *testing.T) {
 	var mcpOut struct {
 		Servers    []config.MCPServerStatus `json:"servers"`
 		ReadyCount int                      `json:"ready_count"`
+		Presets    []config.MCPServerPreset `json:"presets"`
 	}
 	_ = json.NewDecoder(mcpResp.Body).Decode(&mcpOut)
 	_ = mcpResp.Body.Close()
-	if mcpResp.StatusCode != http.StatusOK || len(mcpOut.Servers) != 1 || mcpOut.ReadyCount != 1 {
+	if mcpResp.StatusCode != http.StatusOK || len(mcpOut.Servers) != 1 || mcpOut.ReadyCount != 1 || len(mcpOut.Presets) < 2 {
 		t.Fatalf("unexpected mcp servers response: %d %+v", mcpResp.StatusCode, mcpOut)
 	}
 

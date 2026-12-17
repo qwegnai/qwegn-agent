@@ -422,6 +422,7 @@ func (m *Manager) resolveTurnTools(
 	turnTools := make([]engine.ToolDef, 0, len(defs)+8)
 	turnTools = append(turnTools, defs...)
 	turnTools = append(turnTools, tools.PlanningToolDefs()...)
+	turnTools = append(turnTools, tools.ManageProcessToolDef())
 	if run == nil || run.forkedPrefix || run.subagentDepth < defaultSubagentMaxDepth {
 		turnTools = append(turnTools, tools.DelegateTaskToolDef())
 	}

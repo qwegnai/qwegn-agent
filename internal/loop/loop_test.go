@@ -865,20 +865,20 @@ func TestWebToolsIncludedOnlyWhenEnabled(t *testing.T) {
 	if len(toolNames) != 3 {
 		t.Fatalf("expected 3 chat calls, got %d", len(toolNames))
 	}
-	if len(toolNames[0]) != 11 {
-		t.Fatalf("disabled web tools count = %d, want 11: %v", len(toolNames[0]), toolNames[0])
+	if len(toolNames[0]) != 12 {
+		t.Fatalf("disabled web tools count = %d, want 12: %v", len(toolNames[0]), toolNames[0])
 	}
 	wantEnabled := []string{
 		"read_file", "search_files", "edit_file", "run_shell",
 		"qwg_vault_query", "qwg_vault_status", "qwg_vault_mount", "qwg_episodic_recover",
-		"update_plan", "ask_user", "delegate_task",
+		"update_plan", "ask_user", "manage_process", "delegate_task",
 		"web_search", "web_fetch", "download_file",
 	}
 	if !slices.Equal(toolNames[1], wantEnabled) {
 		t.Fatalf("enabled web tools = %v, want %v", toolNames[1], wantEnabled)
 	}
-	if len(toolNames[2]) != 11 {
-		t.Fatalf("disk-locked allow_web_tools=false count = %d, want 11: %v", len(toolNames[2]), toolNames[2])
+	if len(toolNames[2]) != 12 {
+		t.Fatalf("disk-locked allow_web_tools=false count = %d, want 12: %v", len(toolNames[2]), toolNames[2])
 	}
 }
 

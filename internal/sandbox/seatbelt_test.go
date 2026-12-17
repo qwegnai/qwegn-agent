@@ -56,6 +56,25 @@ func TestRenderProfile_OrderingAndValidation(t *testing.T) {
 	if strings.Contains(profile, "ipc-posix-shm") || strings.Contains(profile, "coreservicesd") {
 		t.Fatalf("profile must not allow global ipc-posix-shm or coreservicesd")
 	}
+	if strings.Contains(profile, "network-bind") || strings.Contains(profile, "network-inbound") {
+		t.Fatalf("default profile must not enable loopback bind/inbound rules")
+	}
+
+	loopProfile, err := runner.RenderProfile(ProfileOptions{
+		WorkspaceRoot: wsDir,
+		ScratchEnvDir: scratchEnv,
+		AgentDataDir:  agentRoot,
+		RealHomeDir:   home,
+		AllowLoopback: true,
+	})
+	if err != nil {
+		t.Fatalf("RenderProfile AllowLoopback: %v", err)
+	}
+	if !strings.Contains(loopProfile, `(allow network-bind (local ip "localhost:*"))`) ||
+		!strings.Contains(loopProfile, `(allow network-inbound (local ip "localhost:*"))`) ||
+		strings.Contains(loopProfile, "network-outbound") {
+		t.Fatalf("unexpected loopback profile:\n%s", loopProfile)
+	}
 
 	// Non-UUIDv7 scratch dir must be rejected.
 	badScratch := filepath.Join(agentRoot, "agent", "scratch", "not-a-uuid", "env")

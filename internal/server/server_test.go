@@ -252,6 +252,32 @@ func (f *fakeLoop) SubagentDiff(ctx context.Context, runID string) (loop.Subagen
 	}, nil
 }
 
+func (f *fakeLoop) ListSessionProcesses(sessionID string) []loop.ProcessDTO {
+	if sessionID == "with-proc" {
+		return []loop.ProcessDTO{{ID: "proc_1", SessionID: sessionID, Command: "sleep 10", Label: "dev", PID: 1001, Running: true}}
+	}
+	return []loop.ProcessDTO{}
+}
+
+func (f *fakeLoop) ReadSessionProcessOutput(sessionID, procID string, offset int64, _ int) (loop.ProcessOutputDTO, error) {
+	if procID != "proc_1" {
+		return loop.ProcessOutputDTO{}, loop.ErrProcessNotFound
+	}
+	return loop.ProcessOutputDTO{
+		Process:    loop.ProcessDTO{ID: procID, SessionID: sessionID, Running: true},
+		Output:     "listening on :3000\n",
+		Offset:     offset,
+		NextOffset: offset + 19,
+	}, nil
+}
+
+func (f *fakeLoop) KillSessionProcess(_ context.Context, sessionID, procID string) (loop.ProcessDTO, error) {
+	if procID != "proc_1" {
+		return loop.ProcessDTO{}, loop.ErrProcessNotFound
+	}
+	return loop.ProcessDTO{ID: procID, SessionID: sessionID, Running: false}, nil
+}
+
 func (f *fakeLoop) UndoToolRun(_ context.Context, toolRunID string, force bool) (loop.UndoResult, error) {
 	if f.undoErr != nil {
 		return loop.UndoResult{}, f.undoErr
@@ -1165,5 +1191,29 @@ func TestSessionSubagentsSnapshotAndStopRoute(t *testing.T) {
 	_ = discResp.Body.Close()
 	if discResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on discard, got %d", discResp.StatusCode)
+	}
+
+	// Background process endpoints: list, output read, kill, and 404.
+	pList := env.doReq(t, http.MethodGet, "/v1/agent/sessions/"+sessID+"/processes", "", nil)
+	_ = pList.Body.Close()
+	if pList.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 listing session processes, got %d", pList.StatusCode)
+	}
+	pOut := env.doReq(t, http.MethodGet, "/v1/agent/sessions/"+sessID+"/processes/proc_1/output?offset=0&max_bytes=1024", "", nil)
+	var outBody loop.ProcessOutputDTO
+	_ = json.NewDecoder(pOut.Body).Decode(&outBody)
+	_ = pOut.Body.Close()
+	if pOut.StatusCode != http.StatusOK || !strings.Contains(outBody.Output, "listening") {
+		t.Fatalf("unexpected process output response: %d %+v", pOut.StatusCode, outBody)
+	}
+	pKill := env.doReq(t, http.MethodPost, "/v1/agent/sessions/"+sessID+"/processes/proc_1/kill", `{}`, nil)
+	_ = pKill.Body.Close()
+	if pKill.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 killing process, got %d", pKill.StatusCode)
+	}
+	pMissing := env.doReq(t, http.MethodGet, "/v1/agent/sessions/"+sessID+"/processes/missing/output", "", nil)
+	_ = pMissing.Body.Close()
+	if pMissing.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on missing process, got %d", pMissing.StatusCode)
 	}
 }
