@@ -66,65 +66,113 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     },
   });
 
-  const projNameInput = h("input", {
-    id: "agent-new-project-name",
-    type: "text",
-    className: "input select-sm",
-    placeholder: "Project name (e.g. qwegine)",
+  const projNameInput = h("input", { id: "agent-new-project-name", type: "text", className: "input select-sm", placeholder: "Project name (e.g. qwegine)" });
+  const projPathInput = h("input", { id: "agent-new-project-path", type: "text", list: "agent-workspace-datalist", className: "input select-sm mono", placeholder: "Working directory (e.g. ~/Developer/ai/tmp)", autocorrect: "off", autocapitalize: "none", spellcheck: "false" });
+  const projErrorEl = h("p", { id: "agent-new-project-error", className: "agent-field-error", role: "alert", hidden: true });
+  const setProjError = (msg) => {
+    const clean = String(msg || "").trim();
+    projErrorEl.textContent = clean;
+    projErrorEl.hidden = !clean;
+  };
+  const fillBasenameIfEmpty = (dirPath) => {
+    if (projNameInput.value.trim()) return;
+    const base = String(dirPath || "").replace(/\/+$/, "").split("/").filter(Boolean).pop();
+    if (base) projNameInput.value = base;
+  };
+  projPathInput.addEventListener("input", () => setProjError(""));
+  projNameInput.addEventListener("input", () => setProjError(""));
+
+  let pickingProjFolder = false;
+  const projBrowseBtn = h("button", {
+    id: "agent-new-project-browse-btn", type: "button", className: "btn btn-sm", text: "Browse…",
+    title: "Choose folder with standard OS dialog (includes New Folder)",
+    on: {
+      click: async () => {
+        if (pickingProjFolder || creatingProject) return;
+        setProjError(""); pickingProjFolder = true;
+        projBrowseBtn.disabled = true; projBrowseBtn.textContent = "Opening…";
+        try {
+          const res = await api.pickWorkspace(projPathInput.value.trim(), "Select or create project working directory");
+          if (res?.cancelled) return;
+          const chosen = res?.canonical_path || res?.path || "";
+          if (chosen) { projPathInput.value = chosen; fillBasenameIfEmpty(chosen); }
+          if (res && res.agent_allowed === false) setProjError(res.deny_reason || "Selected folder is not allowed by workspace policy.");
+        } catch (err) {
+          setProjError(err?.message || "Failed to open OS folder picker.");
+        } finally {
+          pickingProjFolder = false; projBrowseBtn.disabled = false; projBrowseBtn.textContent = "Browse…";
+        }
+      },
+    },
   });
-  const projPathInput = h("input", {
-    id: "agent-new-project-path",
-    type: "text",
-    className: "input select-sm mono",
-    placeholder: "Workspace path (e.g. ~/Developer/ai/qwegine)",
+
+  const projMkdirBtn = h("button", {
+    id: "agent-new-project-mkdir-btn", type: "button", className: "btn btn-sm", text: "+ New Folder",
+    title: "Create typed folder on disk if missing",
+    on: {
+      click: async () => {
+        if (pickingProjFolder || creatingProject) return;
+        setProjError("");
+        const raw = projPathInput.value.trim();
+        if (!raw) {
+          const base = String(store.getState().settings?.locked?.allowed_workspace_roots?.[0] || "~/Developer").replace(/\/+$/, "");
+          const scaffold = `${base}/new-project`;
+          projPathInput.value = scaffold; projPathInput.focus();
+          projPathInput.setSelectionRange(scaffold.lastIndexOf("/") + 1, scaffold.length);
+          return;
+        }
+        creatingProject = true; projMkdirBtn.disabled = true;
+        try {
+          const res = await api.createWorkspace(raw);
+          const canon = res?.canonical_path || raw;
+          projPathInput.value = canon; fillBasenameIfEmpty(canon);
+          bridge?.showToast?.(res?.created ? `Created folder ${canon}` : `Folder ready: ${canon}`, false);
+        } catch (err) {
+          setProjError(err?.message || "Failed to create folder.");
+        } finally {
+          creatingProject = false; projMkdirBtn.disabled = false;
+        }
+      },
+    },
   });
+
   const projCreateSubmitBtn = h("button", {
-    id: "agent-create-project-submit",
-    type: "button",
-    className: "btn btn-primary btn-sm",
-    text: "Create",
+    id: "agent-create-project-submit", type: "button", className: "btn btn-primary btn-sm", text: "Create",
     on: {
       click: async () => {
         if (creatingProject) return;
-        const name = projNameInput.value.trim();
-        const ws = projPathInput.value.trim();
+        setProjError("");
+        const name = projNameInput.value.trim(), ws = projPathInput.value.trim();
         if (!name && !ws) return;
         creatingProject = true;
         try {
-          const resp = await api.createProject({ name, workspace_root: ws });
+          const resp = await api.createProject({ name, workspace_root: ws, create_if_missing: true });
           if (resp?.project) {
-            store.upsertProject(resp.project);
-            store.setActiveProjectId(resp.project.id);
-            projNameInput.value = "";
-            projPathInput.value = "";
-            newProjFormOpen = false;
-            newProjFormEl.hidden = true;
+            store.upsertProject(resp.project); store.setActiveProjectId(resp.project.id);
+            projNameInput.value = ""; projPathInput.value = ""; setProjError("");
+            newProjFormOpen = false; newProjFormEl.hidden = true;
             callbacks.onCreateSession(resp.project.id);
           }
         } catch (err) {
-          bridge?.showToast?.(err?.message || "Failed to create project.", true);
+          const msg = err?.message || "Failed to create project.";
+          setProjError(msg); bridge?.showToast?.(msg, true);
         } finally {
           creatingProject = false;
         }
       },
     },
   });
+  const onProjKeydown = (ev) => { if (ev.key === "Enter") { ev.preventDefault(); projCreateSubmitBtn.click(); } };
+  projNameInput.addEventListener("keydown", onProjKeydown);
+  projPathInput.addEventListener("keydown", onProjKeydown);
   const newProjFormEl = h(
-    "div",
-    { id: "agent-new-project-form", className: "agent-new-project-form", hidden: true },
-    projNameInput,
-    projPathInput,
-    h(
-      "div",
-      { className: "agent-new-project-actions" },
-      h("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "Cancel",
-        on: { click: () => { newProjFormOpen = false; newProjFormEl.hidden = true; } },
-      }),
-      projCreateSubmitBtn
-    )
+    "div", { id: "agent-new-project-form", className: "agent-new-project-form", hidden: true },
+    projNameInput, projPathInput,
+    h("div", { className: "agent-new-project-picker-row" }, projBrowseBtn, projMkdirBtn),
+    projErrorEl,
+    h("div", { className: "agent-new-project-actions" },
+      h("button", { type: "button", className: "btn btn-sm", text: "Cancel", on: { click: () => { setProjError(""); newProjFormOpen = false; newProjFormEl.hidden = true; } } }),
+      projCreateSubmitBtn)
   );
 
   const collapseBtn = h("button", {

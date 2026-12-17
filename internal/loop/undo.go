@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
@@ -143,4 +145,142 @@ func (m *Manager) executeUndoInJail(ctx context.Context, sess store.Session, run
 		return tools.UndoResult{}, fmt.Errorf("%w: %w", ErrUndoUnsupported, err)
 	}
 	return tools.UndoResult{}, err
+}
+
+// UndoTurnResult summarizes a reverted last user request and its associated turn messages/edits.
+type UndoTurnResult struct {
+	RemovedMessages     int
+	UndoneUserMessageID string
+	RestoredPrompt      string
+	RestoredContextRefs []ContextRef
+	RevertedFiles       []string
+}
+
+// UndoLastTurn reverts any undoable file edits from the last user turn and deletes
+// messages from that user request onward, returning the prompt text to refill the composer.
+func (m *Manager) UndoLastTurn(ctx context.Context, sessionID string, force bool) (UndoTurnResult, error) {
+	if !m.tryReserveSession(sessionID) {
+		return UndoTurnResult{}, ErrSessionBusy
+	}
+	defer m.releaseSession(sessionID)
+
+	sess, err := m.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return UndoTurnResult{}, err
+	}
+	if sess.Status == store.SessionRunning || sess.Status == store.SessionAwaitingApproval {
+		return UndoTurnResult{}, ErrSessionBusy
+	}
+
+	msgs, partsByMsg, err := m.store.ListMessages(ctx, sessionID)
+	if err != nil {
+		return UndoTurnResult{}, err
+	}
+	lastUserIdx := findLastUserMessageIndex(msgs)
+	if lastUserIdx < 0 {
+		return UndoTurnResult{}, fmt.Errorf("%w: no user request to undo", ErrUndoUnsupported)
+	}
+
+	lastUser := msgs[lastUserIdx]
+	promptText, refs := extractUserPromptAndRefs(partsByMsg[lastUser.ID])
+
+	revertedFiles, err := m.revertTurnEdits(ctx, sess, msgs[lastUserIdx:], force)
+	if err != nil {
+		return UndoTurnResult{}, err
+	}
+
+	removed, err := m.store.DeleteMessagesFromSeq(ctx, sessionID, lastUser.Seq)
+	if err != nil {
+		return UndoTurnResult{}, err
+	}
+
+	now := m.nowFn().UTC()
+	payload, _ := json.Marshal(map[string]any{
+		"undone_user_message_id": lastUser.ID,
+		"removed_messages":       removed,
+		"reverted_files":         revertedFiles,
+	})
+	m.hub.Publish(sessionID, Event{
+		Type:      "turn.undone",
+		Payload:   payload,
+		Timestamp: now,
+	})
+
+	return UndoTurnResult{
+		RemovedMessages:     removed,
+		UndoneUserMessageID: lastUser.ID,
+		RestoredPrompt:      promptText,
+		RestoredContextRefs: refs,
+		RevertedFiles:       revertedFiles,
+	}, nil
+}
+
+func findLastUserMessageIndex(msgs []store.Message) int {
+	for i, msg := range slices.Backward(msgs) {
+		if msg.Role == store.RoleUser {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *Manager) revertTurnEdits(ctx context.Context, sess store.Session, turnMsgs []store.Message, force bool) ([]string, error) {
+	runs, err := m.store.ListToolRuns(ctx, sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	undoCandidates := collectTurnEditRuns(runs, turnMsgs)
+	revertedFiles := make([]string, 0, len(undoCandidates))
+	if len(undoCandidates) == 0 {
+		return revertedFiles, nil
+	}
+	if sess.WorkspacePath == "" {
+		return nil, fmt.Errorf("%w: session has no workspace attached", ErrUndoUnsupported)
+	}
+	wsLock := m.workspaceLock(sess.WorkspacePath)
+	wsLock.Lock()
+	defer wsLock.Unlock()
+	for _, r := range slices.Backward(undoCandidates) {
+		res, uErr := m.executeUndoInJail(ctx, sess, r, force)
+		if uErr != nil {
+			return nil, uErr
+		}
+		_ = m.store.MarkToolRunUndone(ctx, r.ID, m.nowFn().UTC())
+		revertedFiles = append(revertedFiles, res.RelPath)
+	}
+	return revertedFiles, nil
+}
+
+func collectTurnEditRuns(runs []store.ToolRun, turnMsgs []store.Message) []store.ToolRun {
+	turnMsgIDs := make(map[string]bool, len(turnMsgs))
+	for _, msg := range turnMsgs {
+		turnMsgIDs[msg.ID] = true
+	}
+	var candidates []store.ToolRun
+	for _, r := range runs {
+		if turnMsgIDs[r.MessageID] && r.ToolName == "edit_file" && r.Status == store.ToolRunSucceeded && r.UndoneAt == nil && r.EditedPath != nil && r.EditAction != nil {
+			candidates = append(candidates, r)
+		}
+	}
+	return candidates
+}
+
+func extractUserPromptAndRefs(parts []store.MessagePart) (string, []ContextRef) {
+	var textParts []string
+	refs := make([]ContextRef, 0)
+	for _, p := range parts {
+		if p.Kind != store.PartText {
+			continue
+		}
+		if p.TextBody != nil && *p.TextBody != "" {
+			textParts = append(textParts, *p.TextBody)
+		}
+		if p.PayloadJSON != nil && *p.PayloadJSON != "" {
+			var payload userPartPayload
+			if json.Unmarshal([]byte(*p.PayloadJSON), &payload) == nil && len(payload.ContextRefs) > 0 {
+				refs = append(refs, payload.ContextRefs...)
+			}
+		}
+	}
+	return strings.Join(textParts, "\n"), refs
 }

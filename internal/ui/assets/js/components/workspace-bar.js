@@ -79,6 +79,22 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     text: "Set",
   });
 
+  const browseBtn = h("button", {
+    id: "agent-workspace-browse-btn",
+    type: "button",
+    className: "btn btn-sm",
+    text: "Browse…",
+    title: "Choose folder with standard OS dialog (includes New Folder)",
+  });
+
+  const mkdirBtn = h("button", {
+    id: "agent-workspace-mkdir-btn",
+    type: "button",
+    className: "btn btn-sm",
+    text: "+ Folder",
+    title: "Create typed folder on disk and set as workspace",
+  });
+
   const mountVaultBtn = h("button", {
     id: "agent-vault-mount-btn",
     type: "button",
@@ -101,8 +117,7 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     h("label", { for: "agent-workspace-input", className: "agent-field-label", text: "Workspace" }),
     wsInput,
     wsDatalist,
-    applyBtn,
-    mountVaultBtn
+    h("div", { className: "agent-workspace-picker-btns" }, browseBtn, mkdirBtn, applyBtn, mountVaultBtn)
   );
 
   const busyHintEl = h("span", {
@@ -214,23 +229,26 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
   const onWsInput = () => setWsError("");
   wsInput.addEventListener("input", onWsInput);
 
-  const onWsSubmit = async (ev) => {
-    ev.preventDefault();
+  async function applyWorkspacePath(rawPath, { createIfMissing = false } = {}) {
     if (applyBtn.getAttribute("aria-disabled") === "true" || applyingWorkspace) {
       return;
     }
     const session = store.getState().activeSession;
     if (!session) return;
-    const rawPath = wsInput.value.trim();
     setWsError("");
 
     applyingWorkspace = true;
     applyBtn.setAttribute("aria-disabled", "true");
+    browseBtn.disabled = true;
+    mkdirBtn.disabled = true;
     try {
       let targetPath = "";
       let vaultAuthorized = false;
       if (rawPath !== "") {
-        const res = await api.validateWorkspace(rawPath);
+        let res = await api.validateWorkspace(rawPath);
+        if (createIfMissing && (!res?.exists || !res?.is_dir) && String(res?.deny_reason || "").includes("does not exist")) {
+          res = await api.createWorkspace(rawPath);
+        }
         if (!res?.exists || !res?.is_dir || !res?.agent_allowed) {
           setWsError(res?.deny_reason || "Workspace directory is invalid or not allowed.");
           wsInput.focus();
@@ -260,8 +278,58 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
       applyingWorkspace = false;
       update(store.getState());
     }
+  }
+
+  const onWsSubmit = async (ev) => {
+    ev.preventDefault();
+    await applyWorkspacePath(wsInput.value.trim(), { createIfMissing: true });
   };
   wsForm.addEventListener("submit", onWsSubmit);
+
+  const onWsBrowse = async () => {
+    if (applyingWorkspace || browseBtn.disabled) return;
+    const session = store.getState().activeSession;
+    if (!session) return;
+    setWsError("");
+    browseBtn.disabled = true;
+    browseBtn.textContent = "Opening…";
+    try {
+      const res = await api.pickWorkspace(wsInput.value.trim(), "Select or create working directory");
+      if (res?.cancelled) return;
+      const chosen = res?.canonical_path || res?.path || "";
+      if (chosen) wsInput.value = chosen;
+      if (res && res.agent_allowed === false) {
+        setWsError(res.deny_reason || "Selected folder is not allowed by workspace policy.");
+        return;
+      }
+      if (chosen) {
+        await applyWorkspacePath(chosen, { createIfMissing: false });
+      }
+    } catch (err) {
+      setWsError(err?.message || "Failed to open OS folder picker.");
+    } finally {
+      browseBtn.textContent = "Browse…";
+      update(store.getState());
+    }
+  };
+  browseBtn.addEventListener("click", onWsBrowse);
+
+  const onWsMkdir = async () => {
+    if (applyingWorkspace || mkdirBtn.disabled) return;
+    const raw = wsInput.value.trim();
+    if (!raw) {
+      const roots = store.getState().settings?.locked?.allowed_workspace_roots || [];
+      const base = String(roots[0] || "~/Developer").replace(/\/+$/, "");
+      const scaffold = `${base}/new-workspace`;
+      wsInput.value = scaffold;
+      wsInput.focus();
+      const idx = scaffold.lastIndexOf("/") + 1;
+      wsInput.setSelectionRange(idx, scaffold.length);
+      return;
+    }
+    await applyWorkspacePath(raw, { createIfMissing: true });
+  };
+  mkdirBtn.addEventListener("click", onWsMkdir);
 
   const onAuthorizeVault = async () => {
     if (authorizing) return;
@@ -346,6 +414,8 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     }
 
     titleInput.disabled = !session;
+    browseBtn.disabled = isBusy;
+    mkdirBtn.disabled = isBusy;
     applyBtn.setAttribute("aria-disabled", isBusy ? "true" : "false");
     if (isBusy && session) {
       applyBtn.setAttribute("aria-describedby", "agent-ws-busy-hint");
@@ -379,6 +449,8 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     titleInput.removeEventListener("keydown", onTitleKeydown);
     wsInput.removeEventListener("input", onWsInput);
     wsForm.removeEventListener("submit", onWsSubmit);
+    browseBtn.removeEventListener("click", onWsBrowse);
+    mkdirBtn.removeEventListener("click", onWsMkdir);
     authBtn.removeEventListener("click", onAuthorizeVault);
     container.replaceChildren();
   }

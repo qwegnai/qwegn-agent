@@ -7,6 +7,7 @@
 import { h, replaceContent } from "../dom.js";
 
 const BUILTIN_COMMANDS = [
+  { name: "/web", desc: "Toggle web search, fetch & download for this conversation" },
   { name: "/compact", desc: "Losslessly summarize older turns to reclaim context" },
   { name: "/preset", desc: "Switch system prompt preset for this conversation" },
   { name: "/mode", desc: "Cycle approval mode (read-only / ask / sandbox-auto)" },

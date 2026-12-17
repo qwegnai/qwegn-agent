@@ -204,3 +204,97 @@ export function makeClientId(prefix) {
   const rand = Math.random().toString(36).slice(2, 12);
   return `${prefix}_${Date.now().toString(36)}_${rand}`.slice(0, 48);
 }
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+/**
+ * Builds a small CSP-safe monochrome 14x14 SVG icon.
+ * @param {"copy" | "check" | "undo" | "globe" | "paperclip" | "slash" | "at"} name
+ * @returns {SVGSVGElement}
+ */
+export function iconSvg(name) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  for (const [k, v] of Object.entries({
+    viewBox: "0 0 24 24", width: "14", height: "14", fill: "none",
+    stroke: "currentColor", "stroke-width": "1.8",
+    "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true",
+  })) svg.setAttribute(k, v);
+  const add = (tag, attrs) => {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    svg.appendChild(node);
+  };
+  if (name === "check") {
+    add("path", { d: "M20 6 9 17l-5-5" });
+  } else if (name === "undo") {
+    add("path", { d: "M3 7v6h6" });
+    add("path", { d: "M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" });
+  } else if (name === "globe") {
+    add("circle", { cx: "12", cy: "12", r: "9" });
+    add("ellipse", { cx: "12", cy: "12", rx: "4", ry: "9" });
+    add("path", { d: "M3 12h18" });
+  } else if (name === "paperclip") {
+    add("path", { d: "m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" });
+  } else if (name === "slash") {
+    add("path", { d: "M15 4 9 20" });
+  } else if (name === "at") {
+    add("circle", { cx: "12", cy: "12", r: "4" });
+    add("path", { d: "M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" });
+  } else {
+    add("rect", { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" });
+    add("path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" });
+  }
+  return svg;
+}
+
+/**
+ * Writes plain text to the system clipboard with hidden-textarea fallback.
+ * @param {string} text
+ * @returns {Promise<boolean>}
+ */
+export async function copyTextToClipboard(text) {
+  const val = String(text ?? "");
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(val);
+      return true;
+    } catch (_) { /* Fall back to execCommand below */ }
+  }
+  if (typeof document === "undefined" || !document.body) return false;
+  const ta = document.createElement("textarea");
+  ta.value = val;
+  ta.setAttribute("readonly", "");
+  ta.className = "sr-only";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = Boolean(document.execCommand("copy")); } catch (_) { ok = false; }
+  ta.remove();
+  return ok;
+}
+
+/**
+ * Creates a small icon-only copy button with brief checkmark confirmation.
+ * @param {{ getText: () => string, label?: string, onCopied?: (ok: boolean) => void }} opts
+ * @returns {HTMLButtonElement}
+ */
+export function createCopyIconButton(opts) {
+  const label = opts.label || "Copy to clipboard";
+  const btn = h("button", { type: "button", className: "agent-icon-btn", "aria-label": label, title: label }, iconSvg("copy"));
+  let timer = 0;
+  btn.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    const ok = await copyTextToClipboard(opts.getText());
+    window.clearTimeout(timer);
+    if (ok) {
+      btn.classList.add("is-copied");
+      btn.replaceChildren(iconSvg("check"));
+      timer = window.setTimeout(() => {
+        btn.classList.remove("is-copied");
+        btn.replaceChildren(iconSvg("copy"));
+      }, 1400);
+    }
+    opts.onCopied?.(ok);
+  });
+  return btn;
+}

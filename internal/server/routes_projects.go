@@ -36,6 +36,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name                string              `json:"name"`
 		WorkspaceRoot       string              `json:"workspace_root"`
+		CreateIfMissing     bool                `json:"create_if_missing"`
 		DefaultPresetID     string              `json:"default_preset_id"`
 		DefaultSystemPrompt string              `json:"default_system_prompt"`
 		DefaultApprovalMode config.ApprovalMode `json:"default_approval_mode"`
@@ -45,7 +46,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	settings := s.settings.Get()
-	wsPath, ok := validateWorkspaceInput(w, r, req.WorkspaceRoot, settings.Locked.AllowedWorkspaceRoots)
+	wsPath, ok := validateWorkspaceInputWithCreate(w, r, req.WorkspaceRoot, settings.Locked.AllowedWorkspaceRoots, req.CreateIfMissing)
 	if !ok {
 		return
 	}
@@ -86,6 +87,7 @@ func (s *Server) handlePatchProject(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name                *string              `json:"name"`
 		WorkspaceRoot       *string              `json:"workspace_root"`
+		CreateIfMissing     bool                 `json:"create_if_missing"`
 		DefaultPresetID     *string              `json:"default_preset_id"`
 		DefaultSystemPrompt *string              `json:"default_system_prompt"`
 		DefaultApprovalMode *config.ApprovalMode `json:"default_approval_mode"`
@@ -103,7 +105,7 @@ func (s *Server) handlePatchProject(w http.ResponseWriter, r *http.Request) {
 		Collapsed:           req.Collapsed,
 	}
 	if req.WorkspaceRoot != nil {
-		canon, ok := validateWorkspaceInput(w, r, *req.WorkspaceRoot, settings.Locked.AllowedWorkspaceRoots)
+		canon, ok := validateWorkspaceInputWithCreate(w, r, *req.WorkspaceRoot, settings.Locked.AllowedWorkspaceRoots, req.CreateIfMissing)
 		if !ok {
 			return
 		}

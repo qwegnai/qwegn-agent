@@ -195,31 +195,7 @@ func (s *Server) handleUndoToolRun(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.loop.UndoToolRun(r.Context(), id, req.Force)
 	if err != nil {
-		if drift, ok := errors.AsType[*loop.UndoDriftError](err); ok {
-			var actual any
-			if drift.ActualSHA256 != "" {
-				actual = drift.ActualSHA256
-			}
-			writeAPIError(w, r, http.StatusConflict, "conflict_error", "UNDO_DRIFT_CONFLICT",
-				"Workspace file changed since edit; retry with force=true to overwrite.",
-				map[string]any{
-					"rel_path":        drift.RelPath,
-					"expected_sha256": drift.ExpectedSHA256,
-					"actual_sha256":   actual,
-				},
-			)
-			return
-		}
-		switch {
-		case errors.Is(err, store.ErrNotFound):
-			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "TOOL_RUN_NOT_FOUND", "Tool run not found.", nil)
-		case errors.Is(err, loop.ErrSessionBusy):
-			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Cannot undo while session has an active run.", nil)
-		case errors.Is(err, loop.ErrUndoUnsupported):
-			writeAPIError(w, r, http.StatusConflict, "conflict_error", "UNDO_UNSUPPORTED", err.Error(), nil)
-		default:
-			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "UNDO_ERROR", "Failed to undo tool run.", nil)
-		}
+		writeUndoError(w, r, err, "TOOL_RUN_NOT_FOUND", "Tool run not found.", "Failed to undo tool run.")
 		return
 	}
 
@@ -236,6 +212,59 @@ func (s *Server) handleUndoToolRun(w http.ResponseWriter, r *http.Request) {
 		"undone_at":        loop.FormatTime(res.UndoneAt),
 		"forced":           res.Forced,
 	})
+}
+
+func (s *Server) handleUndoLastTurn(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Force bool `json:"force"`
+	}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
+		return
+	}
+
+	res, err := s.loop.UndoLastTurn(r.Context(), id, req.Force)
+	if err != nil {
+		writeUndoError(w, r, err, "SESSION_NOT_FOUND", "Session not found.", "Failed to undo last turn.")
+		return
+	}
+	s.triggerAsyncBlobGC()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"undone":                 true,
+		"removed_messages":       res.RemovedMessages,
+		"undone_user_message_id": res.UndoneUserMessageID,
+		"restored_prompt":        res.RestoredPrompt,
+		"restored_context_refs":  res.RestoredContextRefs,
+		"reverted_files":         res.RevertedFiles,
+	})
+}
+
+func writeUndoError(w http.ResponseWriter, r *http.Request, err error, notFoundCode, notFoundMsg, fallbackMsg string) {
+	if drift, ok := errors.AsType[*loop.UndoDriftError](err); ok {
+		var actual any
+		if drift.ActualSHA256 != "" {
+			actual = drift.ActualSHA256
+		}
+		writeAPIError(w, r, http.StatusConflict, "conflict_error", "UNDO_DRIFT_CONFLICT",
+			"Workspace file changed since edit; retry with force=true to overwrite.",
+			map[string]any{
+				"rel_path":        drift.RelPath,
+				"expected_sha256": drift.ExpectedSHA256,
+				"actual_sha256":   actual,
+			},
+		)
+		return
+	}
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeAPIError(w, r, http.StatusNotFound, "not_found_error", notFoundCode, notFoundMsg, nil)
+	case errors.Is(err, loop.ErrSessionBusy):
+		writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Cannot undo while session has an active run.", nil)
+	case errors.Is(err, loop.ErrUndoUnsupported):
+		writeAPIError(w, r, http.StatusConflict, "conflict_error", "UNDO_UNSUPPORTED", err.Error(), nil)
+	default:
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "UNDO_ERROR", fallbackMsg, nil)
+	}
 }
 
 func (s *Server) handleGetBlob(w http.ResponseWriter, r *http.Request) {

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -169,6 +170,12 @@ func applyErgonomicPatch(base ErgonomicSettings, patch SettingsPatch) ErgonomicS
 			v := *patch.DefaultTemperature.Value
 			merged.DefaultTemperature = &v
 		}
+	}
+	if patch.DefaultWebTools != nil {
+		merged.DefaultWebTools = *patch.DefaultWebTools
+	}
+	if patch.WebSearchProvider != nil {
+		merged.WebSearchProvider = strings.ToLower(strings.TrimSpace(*patch.WebSearchProvider))
 	}
 	return merged
 }

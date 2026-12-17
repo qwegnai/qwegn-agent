@@ -45,6 +45,8 @@ func (m *Manager) executeOneToolCall(
 	if tc.Function.Name == "download_file" {
 		editedPath = extractStringArg(tc.Function.Arguments, "dest_path")
 	}
+	settings := m.settings.Get()
+	sessionWeb := ResolveSessionWebEnabled(sess.ParamsJSON, settings)
 	evalReq := policy.EvalRequest{
 		SessionID:          sess.ID,
 		Mode:               sess.ApprovalMode,
@@ -56,6 +58,7 @@ func (m *Manager) executeOneToolCall(
 		Command:            extractStringArg(tc.Function.Arguments, "command"),
 		EditedPath:         editedPath,
 		TargetURL:          extractStringArg(tc.Function.Arguments, "url"),
+		SessionWebEnabled:  sessionWeb,
 		VaultWorkspacePath: extractStringArg(tc.Function.Arguments, "workspace_path"),
 		SessionAllowRules:  allowPatterns,
 	}
@@ -272,8 +275,8 @@ func (m *Manager) runAuthorizedTool(
 		Jail:                  jail,
 		EnvAllowlist:          settings.Locked.ShellEnvAllowlist,
 		SandboxExtraReadPaths: settings.Locked.SandboxExtraReadPaths,
-		WebToolsEnabled:       settings.Locked.WebToolsEnabled,
-		WebSearchProvider:     settings.Locked.WebSearchProvider,
+		WebToolsEnabled:       ResolveSessionWebEnabled(sess.ParamsJSON, settings),
+		WebSearchProvider:     settings.Ergonomic.WebSearchProvider,
 		WebSearchEndpoint:     settings.Locked.WebSearchEndpoint,
 		WebDomainAllowlist:    settings.Locked.WebDomainAllowlist,
 		WebDomainDenylist:     settings.Locked.WebDomainDenylist,

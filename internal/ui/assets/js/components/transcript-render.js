@@ -3,8 +3,8 @@
  * and minimal New Conversation empty state stage.
  */
 
-import { h, isValidSha256, replaceContent } from "../dom.js";
-import { safeSetRenderedHtml } from "../platform.js";
+import { createCopyIconButton, h, iconSvg, isValidSha256, replaceContent } from "../dom.js";
+import { announce, safeSetRenderedHtml } from "../platform.js";
 import { isCompactReadTool, renderToolBurstGroup, renderToolCard } from "./tool-card.js";
 
 const DATA_MEDIA_RE = /^data:(image\/(?:png|jpeg|webp|gif)|video\/(?:mp4|webm));base64,/i;
@@ -38,8 +38,9 @@ export async function collectMediaAttachments(fileList, existing, bridge) {
   return out;
 }
 
-export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, palettes, clearRefs }) {
+export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, palettes, onToggleWeb, clearRefs }) {
   const sess = store.getState().activeSession;
+  if (cmd === "/web") { onToggleWeb?.(); return; }
   if (cmd === "/new") { callbacks.onCreateSession?.(store.getState().activeProjectId || ""); return; }
   if (cmd === "/clear") { clearRefs(); return; }
   if (cmd === "/preset") { palettes.openPresets(); return; }
@@ -81,7 +82,7 @@ export function patchLiveToolOutputs(historyHostEl, state) {
 
 export function patchUndoBusyGuardsDOM(historyHostEl, state) {
   const busy = state.activeSession?.status === "running" || state.activeSession?.status === "awaiting_approval";
-  for (const btn of historyHostEl.querySelectorAll('[data-tool-action="undo-edit"]')) {
+  for (const btn of historyHostEl.querySelectorAll('[data-tool-action="undo-edit"], [data-tool-action="undo-last-turn"]')) {
     if (busy) {
       btn.setAttribute("aria-disabled", "true");
       btn.setAttribute("aria-describedby", "agent-undo-busy-hint");
@@ -201,6 +202,9 @@ export function renderMessagePart(msg, part, state, deps, mountedRunIds, mounted
         ),
         h("span", { className: "agent-compact-pill-right" }, h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: "▸" }))
       ),
+      part.text_body
+        ? h("div", { className: "agent-reasoning-tools" }, createCopyIconButton({ getText: () => part.text_body || "", label: "Copy thought" }))
+        : null,
       h("pre", { className: "agent-reasoning-body mono", text: part.text_body || "" })
     );
   }
@@ -275,4 +279,101 @@ export function renderMessagePartsGrouped(msg, state, deps, mountedRunIds, mount
   }
   flushBurst();
   return out;
+}
+
+export function buildMessageActionsFooter(msg, opts) {
+  const { isUser, isLastUser, isBusy, msgText, onUndoLastTurn, rootEl, bridge } = opts;
+  const onCopied = (ok) => {
+    announce(rootEl, ok ? "Copied to clipboard" : "Clipboard copy failed");
+    if (!ok) bridge?.showToast?.("Clipboard unavailable.", true);
+  };
+  const buttons = [];
+  if (isUser) {
+    if (isLastUser) {
+      buttons.push(
+        h(
+          "button",
+          {
+            id: "agent-undo-last-turn-btn",
+            type: "button",
+            className: "agent-icon-btn",
+            dataset: { toolAction: "undo-last-turn", msgId: msg.id },
+            "aria-label": "Undo last request",
+            title: "Undo last request",
+            "aria-disabled": isBusy ? "true" : null,
+            "aria-describedby": isBusy ? "agent-undo-busy-hint" : null,
+            on: {
+              click: (ev) => {
+                if (ev.currentTarget?.getAttribute("aria-disabled") === "true") return;
+                onUndoLastTurn?.();
+              },
+            },
+          },
+          iconSvg("undo")
+        )
+      );
+    }
+    if (msgText) {
+      buttons.push(createCopyIconButton({ getText: () => msgText, label: "Copy request", onCopied }));
+    }
+    if (buttons.length === 0) return null;
+    return h("div", { className: `agent-msg-actions is-user-actions${isLastUser ? " is-always-visible" : ""}` }, buttons);
+  }
+  if (msg.role === "assistant" && msgText) {
+    buttons.push(createCopyIconButton({ getText: () => msgText, label: "Copy response", onCopied }));
+    return h("div", { className: "agent-msg-actions is-assistant-actions is-always-visible" }, buttons);
+  }
+  return null;
+}
+
+export async function executeUndoLastTurn({ api, store, bridge, rootEl, composerInput, callbacks, setRefs, setBusy, force = false }) {
+  const sess = store.getState().activeSession;
+  if (!sess || sess.status === "running" || sess.status === "awaiting_approval") return;
+  setBusy(true);
+  try {
+    const resp = await api.undoLastTurn(sess.id, force);
+    composerInput.value = resp?.restored_prompt || "";
+    setRefs(Array.isArray(resp?.restored_context_refs) ? resp.restored_context_refs : []);
+    await callbacks.onSyncSession?.(sess.id);
+    composerInput.focus();
+    const n = Array.isArray(resp?.reverted_files) ? resp.reverted_files.length : 0;
+    const note = n > 0 ? `Undid last request (${n} file edit${n > 1 ? "s" : ""} reverted)` : "Undid last request";
+    bridge?.showToast?.(note, false);
+    announce(rootEl, note);
+  } catch (err) {
+    if (!force && err?.code === "UNDO_DRIFT_CONFLICT") {
+      const rel = err?.details?.rel_path || "Workspace file";
+      if (window.confirm(`${rel} changed outside this edit. Undo anyway and overwrite?`)) {
+        return executeUndoLastTurn({ api, store, bridge, rootEl, composerInput, callbacks, setRefs, setBusy, force: true });
+      }
+      return;
+    }
+    const msg = err?.message || "Failed to undo last request.";
+    bridge?.showToast?.(msg, true);
+    announce(rootEl, msg, "assertive");
+  } finally {
+    setBusy(false);
+  }
+}
+
+export function createLiveTurnArticle(reasoningOpenById) {
+  const reasoningBody = h("pre", { className: "agent-reasoning-body mono" });
+  const reasoningDetails = h(
+    "details",
+    {
+      className: "agent-compact-pill md-thinking agent-reasoning-details",
+      open: reasoningOpenById.has("live-turn") ? true : null,
+      on: { toggle: (ev) => (ev.currentTarget?.open ? reasoningOpenById.add("live-turn") : reasoningOpenById.delete("live-turn")) },
+    },
+    h(
+      "summary",
+      { className: "agent-compact-pill-summary" },
+      h("span", { className: "agent-compact-pill-left" }, h("span", { className: "agent-pill-glyph is-reasoning", "aria-hidden": "true", text: "✦" }), h("span", { className: "agent-pill-name", text: "Thinking…" })),
+      h("span", { className: "agent-compact-pill-right" }, h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: "▸" }))
+    ),
+    reasoningBody
+  );
+  const contentEl = h("div", { className: "agent-msg-text probe-markdown" });
+  const articleEl = h("article", { className: "agent-msg is-assistant is-streaming" }, h("div", { className: "agent-msg-head" }, h("span", { className: "agent-msg-role", text: "Agent" }), h("span", { className: "agent-streaming-pill", text: "Streaming…" })), h("div", { className: "agent-msg-body" }, reasoningDetails, contentEl));
+  return { articleEl, reasoningDetails, reasoningBody, contentEl };
 }

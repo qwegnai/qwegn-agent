@@ -20,6 +20,15 @@ const EFFORT_OPTIONS = [
   ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra High"],
 ];
 
+const WEB_PROVIDER_OPTIONS = [
+  ["auto", "Auto (Exa → Tavily → Brave → SearXNG → DDG)"],
+  ["exa", "Exa (EXA_API_KEY)"],
+  ["tavily", "Tavily (TAVILY_API_KEY)"],
+  ["brave", "Brave (BRAVE_SEARCH_API_KEY)"],
+  ["searxng", "SearXNG (endpoint / SEARXNG_URL)"],
+  ["ddg", "DuckDuckGo (keyless)"],
+];
+
 const ERGONOMIC_SPECS = [
   { key: "max_steps_per_turn", id: "agent-set-max-steps", errId: "agent-err-max-steps", label: "Max Steps / Turn (1–100)", tag: "input", attrs: { type: "number", className: "input mono select-sm", min: "1", max: "100", step: "1" }, def: 25, min: 1, max: 100, int: true },
   { key: "max_consecutive_tool_errors", id: "agent-set-max-errors", errId: "agent-err-max-errors", label: "Max Consecutive Tool Errors (1–10)", tag: "input", attrs: { type: "number", className: "input mono select-sm", min: "1", max: "10", step: "1" }, def: 3, min: 1, max: 10, int: true },
@@ -67,6 +76,41 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
     return { input, row: h("div", { className: "agent-radio-row" }, input, h("label", { for: id, text: label })) };
   });
 
+  const defaultWebInput = h("input", { id: "agent-set-default-web", type: "checkbox", switch: true });
+  if (!("switch" in HTMLInputElement.prototype)) {
+    defaultWebInput.setAttribute("role", "switch");
+    defaultWebInput.className = "agent-switch-fallback";
+  }
+  const webLockedNoteEl = h(
+    "p",
+    { id: "agent-settings-web-locked-note", className: "agent-locked-note mono", hidden: true },
+    h("span", { "aria-hidden": "true", text: "🔒" }),
+    " Locked off on disk via locked.allow_web_tools=false."
+  );
+  const webProviderSelect = h(
+    "select",
+    { id: "agent-set-web-provider", className: "select select-sm" },
+    WEB_PROVIDER_OPTIONS.map(([v, t]) => h("option", { value: v, text: t }))
+  );
+  const webTipBtn = h("button", {
+    id: "agent-web-help-btn",
+    type: "button",
+    className: "agent-info-btn",
+    interestfor: "agent-web-help-tip",
+    popovertarget: "agent-web-help-tip",
+    popovertargetaction: "show",
+    "aria-label": "How Web Access and search providers work",
+    "aria-expanded": "false",
+    text: "?",
+  });
+  const webTipEl = h("div", {
+    id: "agent-web-help-tip",
+    popover: "hint",
+    role: "tooltip",
+    className: "agent-tooltip",
+    text: "Toggle Web per chat in the composer. Requests enforce SSRF IP blocking and Qwegn rerank-screen. Search uses EXA_API_KEY, TAVILY_API_KEY, BRAVE_SEARCH_API_KEY, SEARXNG_URL, or DuckDuckGo fallback.",
+  });
+
   const fields = new Map();
   const fieldRows = ERGONOMIC_SPECS.map((spec) => {
     const children = spec.tag === "select" ? EFFORT_OPTIONS.map(([v, t]) => h("option", { value: v, text: t })) : [];
@@ -88,6 +132,14 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
     "form",
     { id: "agent-settings-form", novalidate: true },
     h("fieldset", { className: "agent-settings-group" }, h("legend", { text: "Default Tool Mode" }), autoNoteEl, ...modeRadios.map((r) => r.row)),
+    h(
+      "fieldset",
+      { className: "agent-settings-group" },
+      h("legend", { className: "agent-legend-inline" }, "Web Access & Search ", webTipBtn, webTipEl),
+      webLockedNoteEl,
+      h("label", { for: "agent-set-default-web", className: "agent-switch-row" }, h("span", { text: "Enable Web Tools by Default for New Chats" }), defaultWebInput),
+      h("div", { className: "agent-field-row" }, h("label", { for: "agent-set-web-provider", className: "agent-field-label", text: "Web Search Provider" }), webProviderSelect)
+    ),
     h("fieldset", { className: "agent-settings-group" }, h("legend", { text: "Loop, Compaction & Defaults" }), ...fieldRows),
     h(
       "fieldset",
@@ -185,6 +237,12 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
     if (checkedRadio && checkedRadio !== orig.default_approval_mode) {
       patch.default_approval_mode = checkedRadio;
     }
+    if (defaultWebInput.checked !== Boolean(orig.default_web_tools)) {
+      patch.default_web_tools = defaultWebInput.checked;
+    }
+    if (webProviderSelect.value !== (orig.web_search_provider || "auto")) {
+      patch.web_search_provider = webProviderSelect.value;
+    }
 
     for (const [key, { spec, input }] of fields.entries()) {
       if (spec.ratio) {
@@ -221,6 +279,12 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
     autoNoteEl.hidden = !diskIsAuto;
     for (const r of modeRadios) r.input.checked = !diskIsAuto && r.input.value === erg.default_approval_mode;
 
+    const webAllowed = settings.locked?.allow_web_tools !== false;
+    webLockedNoteEl.hidden = webAllowed;
+    defaultWebInput.disabled = !webAllowed;
+    defaultWebInput.checked = webAllowed && Boolean(erg.default_web_tools);
+    webProviderSelect.value = erg.web_search_provider || "auto";
+
     for (const [key, { spec, input }] of fields.entries()) {
       if (spec.ratio) input.value = String(Math.round((Number(erg[key]) || 0.75) * 100));
       else if (spec.nullableFloat) input.value = erg[key] === null || erg[key] === undefined ? "" : String(erg[key]);
@@ -254,6 +318,20 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
   }
 
   for (const r of modeRadios) r.input.addEventListener("change", recomputeDirty);
+  defaultWebInput.addEventListener("change", recomputeDirty);
+  webProviderSelect.addEventListener("change", recomputeDirty);
+
+  const probePopover = document.createElement("div");
+  probePopover.popover = "hint";
+  const hintUnsupported = probePopover.popover !== "hint";
+  const onWebTipBeforeToggle = (ev) => {
+    if (hintUnsupported && ev.newState === "open") webTipEl.popover = "auto";
+  };
+  const onWebTipToggle = (ev) => {
+    webTipBtn.setAttribute("aria-expanded", ev.newState === "open" ? "true" : "false");
+  };
+  webTipEl.addEventListener("beforetoggle", onWebTipBeforeToggle);
+  webTipEl.addEventListener("toggle", onWebTipToggle);
   for (const [key, { input }] of fields.entries()) {
     input.addEventListener("input", () => {
       touched.add(key);
@@ -339,6 +417,8 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
     },
     destroy() {
       observer.disconnect();
+      webTipEl.removeEventListener("beforetoggle", onWebTipBeforeToggle);
+      webTipEl.removeEventListener("toggle", onWebTipToggle);
       dialogEl.removeEventListener("cancel", onCancel);
       discardBtn.removeEventListener("click", onDiscard);
       keepBtn.removeEventListener("click", onKeep);

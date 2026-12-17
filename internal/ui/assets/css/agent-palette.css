@@ -193,3 +193,176 @@
   cursor: pointer;
   & input { margin-top: 2px; flex-shrink: 0; }
 }
+
+/* Accessible Composer Toolbar & Web Toggle (Modern Web Guidance) */
+.agent-composer-toolbar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agent-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.agent-toolbar-sep {
+  display: inline-block;
+  inline-size: 1px;
+  block-size: 16px;
+  border-inline-start: 1px solid rgba(255, 255, 255, 0.16);
+  margin-inline: 2px;
+}
+
+.agent-tb-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-inline-size: 28px;
+  min-block-size: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.03);
+  color: #cdd4e0;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid var(--accent, #67c8ff);
+    outline-offset: 2px;
+  }
+
+  &[aria-disabled="true"] {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+}
+
+.agent-tb-icon { padding: 0; }
+
+.agent-tb-toggle[aria-pressed="true"] {
+  background: rgba(103, 200, 255, 0.16);
+  border-color: rgba(103, 200, 255, 0.65);
+  color: #e0f2fe;
+  box-shadow: inset 0 0 0 1px rgba(103, 200, 255, 0.25);
+}
+
+@media (hover: hover) {
+  .agent-tb-btn:not([aria-disabled="true"]):hover {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.26);
+    color: #f5f7fa;
+  }
+  .agent-tb-toggle[aria-pressed="true"]:not([aria-disabled="true"]):hover {
+    background: rgba(103, 200, 255, 0.22);
+    border-color: rgba(103, 200, 255, 0.8);
+  }
+}
+
+@media (pointer: coarse) {
+  .agent-tb-btn {
+    min-inline-size: 36px;
+    min-block-size: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .agent-tb-btn {
+    transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+  }
+}
+
+@media (forced-colors: active) {
+  .agent-tb-btn { border-color: ButtonText; color: ButtonText; }
+  .agent-tb-toggle[aria-pressed="true"] {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+  .agent-tb-hint { border: 1px solid ButtonText; }
+}
+
+.agent-tb-hint {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: #12151c;
+  color: #f5f7fa;
+  font-size: 11.5px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+@supports (position-area: block-start) {
+  [popover="hint"].agent-tb-hint {
+    inset: auto;
+    margin: 0;
+    position-area: block-start;
+    position-try-fallbacks: flip-block;
+  }
+}
+
+/* Native HTML Switch + CSS fallback in Settings Drawer */
+.agent-legend-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  color: #f5f7fa;
+  cursor: pointer;
+}
+
+input[type="checkbox"][switch] {
+  accent-color: var(--accent, #67c8ff);
+  margin: 0;
+  cursor: pointer;
+}
+
+input[type="checkbox"][switch]:focus-visible {
+  outline: 3px solid var(--accent, #67c8ff);
+  outline-offset: 4px;
+}
+
+input[type="checkbox"].agent-switch-fallback {
+  appearance: none;
+  inline-size: 36px;
+  block-size: 20px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.12);
+  position: relative;
+  flex-shrink: 0;
+  cursor: pointer;
+
+  &::after {
+    content: "";
+    position: absolute;
+    inset-block-start: 2px;
+    inset-inline-start: 2px;
+    inline-size: 14px;
+    block-size: 14px;
+    border-radius: 50%;
+    background: #f5f7fa;
+  }
+
+  &:checked {
+    background: var(--accent, #67c8ff);
+    border-color: var(--accent, #67c8ff);
+    &::after { inset-inline-start: 18px; background: #0b0e14; }
+  }
+
+  &:disabled { opacity: 0.45; cursor: not-allowed; }
+}

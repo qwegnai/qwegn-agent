@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
+	"github.com/qwegnai/qwegn-agent/internal/server"
 )
 
 func TestProjectsPresetsSkillsMCPAndMentionsRoutes(t *testing.T) {
@@ -266,5 +268,119 @@ func TestDeleteProjectAndSessionCleanupPreservesWorkingDirectory(t *testing.T) {
 	}
 	if got, err := os.ReadFile(subFile); err != nil || string(got) != "do not delete\n" {
 		t.Fatalf("working directory sub/keep.txt altered/missing: %q err=%v", string(got), err)
+	}
+}
+
+func TestWorkspaceCreatePickAndCreateIfMissingProject(t *testing.T) {
+	t.Parallel()
+
+	pickedDir := ""
+	var cancelNext bool
+	env := newServerTestEnv(t, 4, server.WithWorkspacePicker(func(_ context.Context, _, _ string) (string, bool, error) {
+		if cancelNext {
+			return "", true, nil
+		}
+		return pickedDir, false, nil
+	}))
+
+	newDir := filepath.Join(env.wsDir, "new-sub", "tmp")
+	createBody, _ := json.Marshal(map[string]any{"path": newDir})
+	cResp := env.doReq(t, http.MethodPost, "/v1/agent/workspaces/create", string(createBody), nil)
+	var cOut struct {
+		CanonicalPath string `json:"canonical_path"`
+		Exists        bool   `json:"exists"`
+		IsDir         bool   `json:"is_dir"`
+		AgentAllowed  bool   `json:"agent_allowed"`
+		Created       bool   `json:"created"`
+	}
+	_ = json.NewDecoder(cResp.Body).Decode(&cOut)
+	_ = cResp.Body.Close()
+	if cResp.StatusCode != http.StatusOK || !cOut.Created || !cOut.Exists || !cOut.IsDir || !cOut.AgentAllowed || cOut.CanonicalPath != newDir {
+		t.Fatalf("create workspace = %d %+v", cResp.StatusCode, cOut)
+	}
+
+	pickedDir = newDir
+	pResp := env.doReq(t, http.MethodPost, "/v1/agent/workspaces/pick", `{"prompt":"Choose folder"}`, nil)
+	var pOut struct {
+		Cancelled     bool   `json:"cancelled"`
+		CanonicalPath string `json:"canonical_path"`
+		AgentAllowed  bool   `json:"agent_allowed"`
+	}
+	_ = json.NewDecoder(pResp.Body).Decode(&pOut)
+	_ = pResp.Body.Close()
+	if pResp.StatusCode != http.StatusOK || pOut.Cancelled || !pOut.AgentAllowed || pOut.CanonicalPath != newDir {
+		t.Fatalf("pick workspace = %d %+v", pResp.StatusCode, pOut)
+	}
+
+	cancelNext = true
+	cancelResp := env.doReq(t, http.MethodPost, "/v1/agent/workspaces/pick", `{}`, nil)
+	var cancelOut struct {
+		Cancelled bool `json:"cancelled"`
+	}
+	_ = json.NewDecoder(cancelResp.Body).Decode(&cancelOut)
+	_ = cancelResp.Body.Close()
+	if cancelResp.StatusCode != http.StatusOK || !cancelOut.Cancelled {
+		t.Fatalf("cancel pick = %d %+v", cancelResp.StatusCode, cancelOut)
+	}
+
+	missingNoCreate := filepath.Join(env.wsDir, "tmp-no-create")
+	projFailBody, _ := json.Marshal(map[string]any{"name": "Fail", "workspace_root": missingNoCreate})
+	fResp := env.doReq(t, http.MethodPost, "/v1/agent/projects", string(projFailBody), nil)
+	_ = fResp.Body.Close()
+	if fResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("create project missing dir without flag = %d, want 400", fResp.StatusCode)
+	}
+
+	autoDir := filepath.Join(env.wsDir, "tmp-auto-create")
+	projOKBody, _ := json.Marshal(map[string]any{"name": "AutoTmp", "workspace_root": autoDir, "create_if_missing": true})
+	okResp := env.doReq(t, http.MethodPost, "/v1/agent/projects", string(projOKBody), nil)
+	var okOut struct {
+		Project map[string]any `json:"project"`
+	}
+	_ = json.NewDecoder(okResp.Body).Decode(&okOut)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusCreated || okOut.Project["workspace_root"] != autoDir {
+		t.Fatalf("create project with create_if_missing = %d %+v", okResp.StatusCode, okOut)
+	}
+
+	home, _ := os.UserHomeDir()
+	badBody, _ := json.Marshal(map[string]any{"path": filepath.Join(home, ".qwg", "nope-dir")})
+	badResp := env.doReq(t, http.MethodPost, "/v1/agent/workspaces/create", string(badBody), nil)
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("create protected .qwg subdir = %d, want 403", badResp.StatusCode)
+	}
+}
+
+func TestUndoLastTurnRoute(t *testing.T) {
+	t.Parallel()
+	env := newServerTestEnv(t, 4)
+
+	sResp := env.doReq(t, http.MethodPost, "/v1/agent/sessions", `{"title":"Undo Route"}`, nil)
+	var sOut struct {
+		Session struct {
+			ID string `json:"id"`
+		} `json:"session"`
+	}
+	_ = json.NewDecoder(sResp.Body).Decode(&sOut)
+	_ = sResp.Body.Close()
+	sid := sOut.Session.ID
+
+	tResp := env.doReq(t, http.MethodPost, "/v1/agent/sessions/"+sid+"/turns", `{"content":"undo me"}`, nil)
+	_ = tResp.Body.Close()
+	if tResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("start turn = %d, want 202", tResp.StatusCode)
+	}
+
+	uResp := env.doReq(t, http.MethodPost, "/v1/agent/sessions/"+sid+"/undo-last-turn", `{}`, nil)
+	var uOut struct {
+		Undone          bool   `json:"undone"`
+		RemovedMessages int    `json:"removed_messages"`
+		RestoredPrompt  string `json:"restored_prompt"`
+	}
+	_ = json.NewDecoder(uResp.Body).Decode(&uOut)
+	_ = uResp.Body.Close()
+	if uResp.StatusCode != http.StatusOK || !uOut.Undone || uOut.RemovedMessages < 1 || uOut.RestoredPrompt != "undo me" {
+		t.Fatalf("undo-last-turn = %d %+v", uResp.StatusCode, uOut)
 	}
 }

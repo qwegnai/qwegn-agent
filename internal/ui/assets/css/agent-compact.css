@@ -172,6 +172,19 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   gap: 6px;
 }
 
+.agent-new-project-picker-row {
+  display: flex;
+  gap: 6px;
+  & .btn { flex: 1; justify-content: center; }
+}
+
+.agent-workspace-picker-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .agent-projects-tree {
   display: flex;
   flex-direction: column;
@@ -406,4 +419,61 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   color: #cdd4e0;
   cursor: pointer;
   &:hover { border-color: rgba(96, 165, 250, 0.45); color: #93c5fd; }
+}
+
+/* Message & Pill Action Icons (Undo under last request + Clipboard copy) */
+.agent-user-turn-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  align-self: flex-end;
+  max-width: 82%;
+  gap: 3px;
+  & > .agent-msg.is-user { max-width: 100%; align-self: stretch; }
+}
+
+.agent-msg-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0.45;
+  transition: opacity 0.14s ease;
+  &.is-always-visible { opacity: 0.88; }
+  &.is-assistant-actions { margin-top: 6px; }
+}
+
+.agent-user-turn-wrap:hover .agent-msg-actions,
+.agent-user-turn-wrap:focus-within .agent-msg-actions,
+.agent-msg.is-assistant:hover .agent-msg-actions,
+.agent-msg-actions:hover,
+.agent-msg-actions:focus-within { opacity: 1; }
+
+.agent-icon-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #8b94a5;
+  cursor: pointer;
+  transition: color 0.14s, background 0.14s, border-color 0.14s;
+  &:hover:not([aria-disabled="true"]),
+  &:focus-visible:not([aria-disabled="true"]) {
+    color: #f5f7fa;
+    background: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.12);
+  }
+  &[aria-disabled="true"] { opacity: 0.35; cursor: not-allowed; }
+  &.is-copied { color: #34d399; }
+}
+
+.agent-reasoning-tools {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 8px 0;
 }

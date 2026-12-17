@@ -811,13 +811,23 @@ func TestWebToolsIncludedOnlyWhenEnabled(t *testing.T) {
 	}
 	h := newTestHarness(t, eng, config.ModeSandboxAuto)
 
-	// 1. Default (WebToolsEnabled=false): frozen 8 tools only.
+	// 1. Default (DefaultWebTools=false): frozen 8 tools only.
 	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "turn 1"}); err != nil {
 		t.Fatalf("StartTurn 1: %v", err)
 	}
 	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
 
-	// 2. Enable locked.web_tools_enabled on disk and reload settings: 8 + 3 = 11 tools.
+	// 2. Toggle per-session web_enabled=true: 8 + 3 = 11 tools.
+	webOn := `{"web_enabled":true}`
+	if _, err := h.st.UpdateSession(t.Context(), h.sess.ID, store.SessionPatch{ParamsJSON: &webOn}); err != nil {
+		t.Fatalf("UpdateSession web_enabled=true: %v", err)
+	}
+	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "turn 2"}); err != nil {
+		t.Fatalf("StartTurn 2: %v", err)
+	}
+	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+	// 3. Disk-locked allow_web_tools=false overrides session web_enabled=true -> back to 8 tools.
 	settingsPath := h.cfgMgr.Path()
 	raw, err := os.ReadFile(settingsPath)
 	if err != nil {
@@ -828,7 +838,7 @@ func TestWebToolsIncludedOnlyWhenEnabled(t *testing.T) {
 		t.Fatalf("unmarshal settings: %v", err)
 	}
 	locked, _ := disk["locked"].(map[string]any)
-	locked["web_tools_enabled"] = true
+	locked["allow_web_tools"] = false
 	updated, _ := json.MarshalIndent(disk, "", "  ")
 	if err := os.WriteFile(settingsPath, updated, 0o600); err != nil {
 		t.Fatalf("write settings: %v", err)
@@ -837,15 +847,15 @@ func TestWebToolsIncludedOnlyWhenEnabled(t *testing.T) {
 		t.Fatalf("Reload: %v", err)
 	}
 
-	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "turn 2"}); err != nil {
-		t.Fatalf("StartTurn 2: %v", err)
+	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "turn 3"}); err != nil {
+		t.Fatalf("StartTurn 3: %v", err)
 	}
 	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(toolNames) != 2 {
-		t.Fatalf("expected 2 chat calls, got %d", len(toolNames))
+	if len(toolNames) != 3 {
+		t.Fatalf("expected 3 chat calls, got %d", len(toolNames))
 	}
 	if len(toolNames[0]) != 8 {
 		t.Fatalf("disabled web tools count = %d, want 8: %v", len(toolNames[0]), toolNames[0])
@@ -857,6 +867,9 @@ func TestWebToolsIncludedOnlyWhenEnabled(t *testing.T) {
 	}
 	if !slices.Equal(toolNames[1], wantEnabled) {
 		t.Fatalf("enabled web tools = %v, want %v", toolNames[1], wantEnabled)
+	}
+	if len(toolNames[2]) != 8 {
+		t.Fatalf("disk-locked allow_web_tools=false count = %d, want 8: %v", len(toolNames[2]), toolNames[2])
 	}
 }
 
@@ -871,4 +884,79 @@ func indexString(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func TestUndoLastTurnRevertsEditsDeletesMessagesAndRestoresPrompt(t *testing.T) {
+	t.Parallel()
+
+	eng := &fakeEngine{
+		chatHandler: func(_ context.Context, call int, _ engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			switch call {
+			case 1:
+				return onChunk(engine.ChatChunk{TextDelta: "Turn one reply.", FinishReason: "stop"})
+			case 2:
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index: 0,
+						ID:    "call_undo_turn",
+						Type:  "function",
+						Function: engine.ToolCallFunction{
+							Name:      "edit_file",
+							Arguments: `{"path":"note.txt","action":"create","replacement":"turn2\n"}`,
+						},
+					}},
+					FinishReason: "tool_calls",
+				})
+			default:
+				return onChunk(engine.ChatChunk{TextDelta: "Turn two created note.txt.", FinishReason: "stop"})
+			}
+		},
+	}
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+
+	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "first question"}); err != nil {
+		t.Fatalf("StartTurn 1: %v", err)
+	}
+	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{
+		Content:     "create note.txt please",
+		ContextRefs: []loop.ContextRef{{Kind: "skill", Label: "/test-skill", SkillName: "test-skill"}},
+	}); err != nil {
+		t.Fatalf("StartTurn 2: %v", err)
+	}
+	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+	for range 100 {
+		snapCheck, _ := h.mgr.SessionSnapshot(t.Context(), h.sess.ID)
+		if snapCheck.LiveTurn == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if _, err := os.Stat(filepath.Join(h.wsDir, "note.txt")); err != nil {
+		t.Fatalf("expected note.txt before undo: %v", err)
+	}
+
+	res, err := h.mgr.UndoLastTurn(t.Context(), h.sess.ID, false)
+	if err != nil {
+		t.Fatalf("UndoLastTurn: %v", err)
+	}
+	if res.RestoredPrompt != "create note.txt please" || res.RemovedMessages < 2 || len(res.RevertedFiles) != 1 || res.RevertedFiles[0] != "note.txt" {
+		t.Fatalf("unexpected UndoTurnResult: %+v", res)
+	}
+	if len(res.RestoredContextRefs) != 1 || res.RestoredContextRefs[0].Label != "/test-skill" {
+		t.Fatalf("expected restored context ref, got %+v", res.RestoredContextRefs)
+	}
+	if _, statErr := os.Stat(filepath.Join(h.wsDir, "note.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected note.txt reverted/removed, stat err=%v", statErr)
+	}
+
+	snap, err := h.mgr.SessionSnapshot(t.Context(), h.sess.ID)
+	if err != nil {
+		t.Fatalf("SessionSnapshot: %v", err)
+	}
+	if len(snap.Messages) != 2 || len(snap.ToolRuns) != 0 {
+		t.Fatalf("expected turn 1 only (2 msgs, 0 runs), got msgs=%d runs=%d", len(snap.Messages), len(snap.ToolRuns))
+	}
 }

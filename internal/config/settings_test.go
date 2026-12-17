@@ -78,8 +78,7 @@ func TestDecodeSettingsPatch(t *testing.T) {
 			`{"allowed_workspace_roots": ["/tmp"]}`,
 			`{"sandbox_extra_read_paths": ["/opt"]}`,
 			`{"approval_ttl_seconds": 60}`,
-			`{"web_tools_enabled": true}`,
-			`{"web_search_provider": "exa"}`,
+			`{"allow_web_tools": false}`,
 			`{"web_search_endpoint": "http://127.0.0.1:8888"}`,
 			`{"web_domain_allowlist": ["go.dev"]}`,
 			`{"web_domain_denylist": ["evil.example"]}`,
@@ -167,9 +166,23 @@ func TestValidateErgonomicAndLocked(t *testing.T) {
 		}
 	}
 
-	// Web locked settings validation.
+	// Ergonomic web defaults patch decoding & validation.
+	webPatch, err := DecodeSettingsPatch([]byte(`{"default_web_tools": true, "web_search_provider": "exa"}`))
+	if err != nil {
+		t.Fatalf("DecodeSettingsPatch web ergonomic: %v", err)
+	}
+	if webPatch.DefaultWebTools == nil || !*webPatch.DefaultWebTools || webPatch.WebSearchProvider == nil || *webPatch.WebSearchProvider != "exa" {
+		t.Fatalf("unexpected webPatch: %+v", webPatch)
+	}
+
+	// Web ergonomic & locked settings validation.
+	e = def.Ergonomic
+	e.WebSearchProvider = "bing"
+	if err := ValidateErgonomic(e, false); !errors.Is(err, ErrInvalidSetting) {
+		t.Errorf("invalid ergonomic WebSearchProvider err = %v, want ErrInvalidSetting", err)
+	}
+
 	l = def.Locked
-	l.WebSearchProvider = "searxng"
 	l.WebSearchEndpoint = "http://127.0.0.1:8888"
 	l.WebDomainAllowlist = []string{"*.go.dev", "github.com"}
 	l.WebDomainDenylist = []string{"internal.corp"}
@@ -179,7 +192,6 @@ func TestValidateErgonomicAndLocked(t *testing.T) {
 	}
 
 	badWebCases := []func(*LockedSettings){
-		func(ls *LockedSettings) { ls.WebSearchProvider = "bing" },
 		func(ls *LockedSettings) { ls.WebSearchEndpoint = "ftp://127.0.0.1:8888" },
 		func(ls *LockedSettings) { ls.WebDomainAllowlist = []string{"https://go.dev"} },
 		func(ls *LockedSettings) { ls.WebDomainDenylist = []string{"go.dev/path"} },

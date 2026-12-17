@@ -3,7 +3,7 @@
  * (Spec 03 §4.4). All diffs, outputs, and arguments render strictly via textContent.
  */
 
-import { capPreviewText, formatBytes, formatDuration, h, isValidSha256, shortSha } from "../dom.js";
+import { capPreviewText, createCopyIconButton, formatBytes, formatDuration, h, isValidSha256, shortSha } from "../dom.js";
 import { announce, requestCloseDialog } from "../platform.js";
 
 const SLICE_LIMIT = 1048576;
@@ -420,6 +420,15 @@ export function renderToolCard(run, opts) {
             opts.onUndo(run);
           },
         },
+      })
+    );
+  }
+  const copyPayload = run.diff_unified || rawOutput || (run.args && Object.keys(run.args).length > 0 ? JSON.stringify(run.args, null, 2) : "");
+  if (copyPayload) {
+    actions.push(
+      createCopyIconButton({
+        getText: () => copyPayload,
+        label: run.diff_unified ? "Copy diff" : "Copy tool output",
       })
     );
   }

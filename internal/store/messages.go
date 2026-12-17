@@ -158,3 +158,45 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 	}
 	return nil
 }
+
+// DeleteMessagesFromSeq removes all messages from seq >= fromSeq (cascading parts, tool_runs, and approvals),
+// removes invalidated compactions, and resets session status to idle.
+func (s *Store) DeleteMessagesFromSeq(ctx context.Context, sessionID string, fromSeq int) (int, error) {
+	var removed int64
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			"DELETE FROM messages WHERE session_id = ? AND seq >= ?",
+			sessionID, fromSeq,
+		)
+		if err != nil {
+			return fmt.Errorf("store: delete messages from seq %d: %w", fromSeq, err)
+		}
+		removed, _ = res.RowsAffected()
+		if _, err := tx.ExecContext(ctx,
+			"DELETE FROM compactions WHERE session_id = ? AND covers_through_seq >= ?",
+			sessionID, fromSeq,
+		); err != nil {
+			return fmt.Errorf("store: delete invalidated compactions: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE sessions
+SET status = 'idle',
+    pause_reason = NULL,
+    qwg_node_id = (
+      SELECT qwg_node_id FROM messages
+      WHERE session_id = ? AND qwg_node_id IS NOT NULL
+      ORDER BY seq DESC LIMIT 1
+    ),
+    updated_at = ?
+WHERE id = ?`,
+			sessionID, s.nowMS(), sessionID,
+		); err != nil {
+			return fmt.Errorf("store: reset session after turn undo: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return int(removed), nil
+}

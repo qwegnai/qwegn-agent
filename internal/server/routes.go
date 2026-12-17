@@ -28,6 +28,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/agent/settings", s.handleGetSettings)
 	mux.HandleFunc("PATCH /v1/agent/settings", s.handlePatchSettings)
 	mux.HandleFunc("POST /v1/agent/workspaces/validate", s.handleValidateWorkspace)
+	mux.HandleFunc("POST /v1/agent/workspaces/pick", s.handlePickWorkspace)
+	mux.HandleFunc("POST /v1/agent/workspaces/create", s.handleCreateWorkspace)
 
 	mux.HandleFunc("GET /v1/agent/projects", s.handleListProjects)
 	mux.HandleFunc("POST /v1/agent/projects", s.handleCreateProject)
@@ -53,6 +55,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/continue", s.handleContinueSession)
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/stop", s.handleStopSession)
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/compact", s.handleCompactSession)
+	mux.HandleFunc("POST /v1/agent/sessions/{id}/undo-last-turn", s.handleUndoLastTurn)
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/events", s.handleSessionEvents)
 
 	mux.HandleFunc("POST /v1/agent/approvals/{id}", s.handleResolveApproval)
@@ -186,25 +189,7 @@ func (s *Server) handleValidateWorkspace(w http.ResponseWriter, r *http.Request)
 	}
 	settings := s.settings.Get()
 	res := config.InspectWorkspace(req.Path, settings.Locked.AllowedWorkspaceRoots)
-
-	vaultAuthorized := false
-	if res.AgentAllowed && res.CanonicalPath != "" {
-		vaultAuthorized = s.isVaultAuthorized(r.Context(), res.CanonicalPath)
-	}
-	var denyReason *string
-	if res.DenyReason != "" {
-		d := res.DenyReason
-		denyReason = &d
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"canonical_path":   res.CanonicalPath,
-		"exists":           res.Exists,
-		"is_dir":           res.IsDir,
-		"agent_allowed":    res.AgentAllowed,
-		"vault_authorized": vaultAuthorized,
-		"deny_reason":      denyReason,
-	})
+	writeJSON(w, http.StatusOK, s.workspaceValidationPayload(r.Context(), res, nil))
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
@@ -258,17 +243,19 @@ type sessionParamsInput struct {
 	Temperature     *float64 `json:"temperature"`
 	ReasoningEffort string   `json:"reasoning_effort"`
 	MaxTokens       *int     `json:"max_tokens,omitempty"`
+	WebEnabled      *bool    `json:"web_enabled,omitempty"`
 }
 
 type createSessionRequest struct {
-	Title         string              `json:"title"`
-	ProjectID     *string             `json:"project_id"`
-	PresetID      string              `json:"preset_id"`
-	WorkspaceRoot string              `json:"workspace_root"`
-	ApprovalMode  config.ApprovalMode `json:"approval_mode"`
-	SystemPrompt  string              `json:"system_prompt"`
-	ModelID       *string             `json:"model_id"`
-	Params        *sessionParamsInput `json:"params"`
+	Title           string              `json:"title"`
+	ProjectID       *string             `json:"project_id"`
+	PresetID        string              `json:"preset_id"`
+	WorkspaceRoot   string              `json:"workspace_root"`
+	CreateIfMissing bool                `json:"create_if_missing"`
+	ApprovalMode    config.ApprovalMode `json:"approval_mode"`
+	SystemPrompt    string              `json:"system_prompt"`
+	ModelID         *string             `json:"model_id"`
+	Params          *sessionParamsInput `json:"params"`
 }
 
 func (s *Server) resolveInheritedProject(w http.ResponseWriter, r *http.Request, projectID *string) (*store.Project, bool) {
@@ -331,7 +318,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rawWS, mode, presetID, sysPrompt := applyCreateSessionDefaults(&req, settings, inheritedProj)
-	wsPath, ok := validateWorkspaceInput(w, r, rawWS, settings.Locked.AllowedWorkspaceRoots)
+	wsPath, ok := validateWorkspaceInputWithCreate(w, r, rawWS, settings.Locked.AllowedWorkspaceRoots, req.CreateIfMissing)
 	if !ok || !validateApprovalModeInput(w, r, mode, settings.Locked.AllowAutoMode) {
 		return
 	}
@@ -339,9 +326,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "system_prompt exceeds 32 KiB limit.", nil)
 		return
 	}
-	paramsJSON, err := encodeValidatedParams(req.Params)
-	if err != nil {
-		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+	paramsJSON, ok := encodeCreateSessionParams(w, r, req.Params, settings)
+	if !ok {
 		return
 	}
 
@@ -380,18 +366,19 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func validateWorkspaceInput(w http.ResponseWriter, r *http.Request, rawWS string, allowedRoots []string) (string, bool) {
+func validateWorkspaceInputWithCreate(w http.ResponseWriter, r *http.Request, rawWS string, allowedRoots []string, createIfMissing bool) (string, bool) {
 	trimmed := strings.TrimSpace(rawWS)
 	if trimmed == "" {
 		return "", true
 	}
-	res := config.InspectWorkspace(trimmed, allowedRoots)
-	if !res.Exists || !res.IsDir {
-		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_WORKSPACE", res.DenyReason, nil)
-		return "", false
+	var res config.WorkspaceValidation
+	if createIfMissing {
+		res, _ = config.CreateWorkspaceDir(trimmed, allowedRoots)
+	} else {
+		res = config.InspectWorkspace(trimmed, allowedRoots)
 	}
 	if !res.AgentAllowed {
-		writeAPIError(w, r, http.StatusForbidden, "permission_error", "WORKSPACE_DENIED", res.DenyReason, nil)
+		writeWorkspaceValidationError(w, r, res)
 		return "", false
 	}
 	return res.CanonicalPath, true
@@ -462,21 +449,22 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Title         *string              `json:"title"`
-		ProjectID     *string              `json:"project_id"`
-		PresetID      *string              `json:"preset_id"`
-		WorkspaceRoot *string              `json:"workspace_root"`
-		ApprovalMode  *config.ApprovalMode `json:"approval_mode"`
-		SystemPrompt  *string              `json:"system_prompt"`
-		Params        *sessionParamsInput  `json:"params"`
-		Archived      *bool                `json:"archived"`
+		Title           *string              `json:"title"`
+		ProjectID       *string              `json:"project_id"`
+		PresetID        *string              `json:"preset_id"`
+		WorkspaceRoot   *string              `json:"workspace_root"`
+		CreateIfMissing bool                 `json:"create_if_missing"`
+		ApprovalMode    *config.ApprovalMode `json:"approval_mode"`
+		SystemPrompt    *string              `json:"system_prompt"`
+		Params          *sessionParamsInput  `json:"params"`
+		Archived        *bool                `json:"archived"`
 	}
 	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &req) {
 		return
 	}
 
 	settings := s.settings.Get()
-	patch, ok := buildValidatedSessionPatch(w, r, settings, req.Title, req.ProjectID, req.PresetID, req.WorkspaceRoot, req.ApprovalMode, req.SystemPrompt, req.Params, req.Archived)
+	patch, ok := buildValidatedSessionPatch(w, r, settings, req.Title, req.ProjectID, req.PresetID, req.WorkspaceRoot, req.CreateIfMissing, req.ApprovalMode, req.SystemPrompt, req.Params, req.Archived)
 	if !ok {
 		return
 	}
@@ -506,6 +494,7 @@ func buildValidatedSessionPatch(
 	r *http.Request,
 	settings config.Settings,
 	title, projectID, presetID, workspaceRoot *string,
+	createIfMissing bool,
 	approvalMode *config.ApprovalMode,
 	systemPrompt *string,
 	params *sessionParamsInput,
@@ -522,7 +511,7 @@ func buildValidatedSessionPatch(
 		patch.ClearProject = true
 	}
 	if workspaceRoot != nil {
-		canon, ok := validateWorkspaceInput(w, r, *workspaceRoot, settings.Locked.AllowedWorkspaceRoots)
+		canon, ok := validateWorkspaceInputWithCreate(w, r, *workspaceRoot, settings.Locked.AllowedWorkspaceRoots, createIfMissing)
 		if !ok {
 			return store.SessionPatch{}, false
 		}
@@ -538,15 +527,30 @@ func buildValidatedSessionPatch(
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "system_prompt exceeds 32 KiB limit.", nil)
 		return store.SessionPatch{}, false
 	}
-	if params != nil {
-		encoded, err := encodeValidatedParams(params)
-		if err != nil {
-			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
-			return store.SessionPatch{}, false
-		}
-		patch.ParamsJSON = &encoded
+	encoded, ok := encodeSessionPatchParams(w, r, params, settings)
+	if !ok {
+		return store.SessionPatch{}, false
+	}
+	if encoded != nil {
+		patch.ParamsJSON = encoded
 	}
 	return patch, true
+}
+
+func encodeSessionPatchParams(w http.ResponseWriter, r *http.Request, params *sessionParamsInput, settings config.Settings) (*string, bool) {
+	if params == nil {
+		return nil, true
+	}
+	if params.WebEnabled != nil && *params.WebEnabled && !settings.Locked.AllowWebTools {
+		writeAPIError(w, r, http.StatusForbidden, "permission_error", "SETTING_LOCKED", "web tools are disabled by disk-locked policy (locked.allow_web_tools=false).", nil)
+		return nil, false
+	}
+	encoded, err := encodeValidatedParams(params)
+	if err != nil {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		return nil, false
+	}
+	return &encoded, true
 }
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
@@ -647,6 +651,27 @@ func buildSessionSummaryDTO(
 		"created_at":                 loop.FormatTime(sess.CreatedAt),
 		"updated_at":                 loop.FormatTime(sess.UpdatedAt),
 	}
+}
+
+func encodeCreateSessionParams(w http.ResponseWriter, r *http.Request, in *sessionParamsInput, settings config.Settings) (string, bool) {
+	if in != nil && in.WebEnabled != nil && *in.WebEnabled && !settings.Locked.AllowWebTools {
+		writeAPIError(w, r, http.StatusForbidden, "permission_error", "SETTING_LOCKED", "web tools are disabled by disk-locked policy (locked.allow_web_tools=false).", nil)
+		return "", false
+	}
+	var eff sessionParamsInput
+	if in != nil {
+		eff = *in
+	}
+	if eff.WebEnabled == nil {
+		def := settings.Ergonomic.DefaultWebTools && settings.Locked.AllowWebTools
+		eff.WebEnabled = &def
+	}
+	encoded, err := encodeValidatedParams(&eff)
+	if err != nil {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		return "", false
+	}
+	return encoded, true
 }
 
 func encodeValidatedParams(in *sessionParamsInput) (string, error) {

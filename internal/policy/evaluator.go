@@ -49,6 +49,7 @@ type EvalRequest struct {
 	Command            string // Populated for run_shell.
 	EditedPath         string // Clean relative workspace path for edit_file / download_file.
 	TargetURL          string // Target URL for web_fetch / download_file.
+	SessionWebEnabled  bool   // True when active session has web tools enabled.
 	VaultWorkspacePath string // Target workspace path for qwg_vault_mount.
 	SessionAllowRules  []string
 }
@@ -161,14 +162,29 @@ func evaluatePreModeReadOnly(mode config.ApprovalMode, settings config.Settings,
 	return EvalResult{}, false
 }
 
-func evaluateWebReadTool(mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
-	if !settings.Locked.WebToolsEnabled {
+func checkWebPolicyEnabled(settings config.Settings, req EvalRequest) (EvalResult, bool) {
+	if !settings.Locked.AllowWebTools {
 		return EvalResult{
 			Decision:     DecisionDeny,
-			Reason:       "web tools are disabled (set locked.web_tools_enabled=true in settings.json)",
+			Reason:       "web tools are disabled by disk-locked policy (locked.allow_web_tools=false)",
 			ErrorCode:    "WEB_TOOLS_DISABLED",
 			GuardVerdict: "skipped",
-		}
+		}, false
+	}
+	if !req.SessionWebEnabled {
+		return EvalResult{
+			Decision:     DecisionDeny,
+			Reason:       "web tools are off for this session; enable Web in the composer or settings",
+			ErrorCode:    "WEB_TOOLS_DISABLED",
+			GuardVerdict: "skipped",
+		}, false
+	}
+	return EvalResult{}, true
+}
+
+func evaluateWebReadTool(mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
+	if denied, ok := checkWebPolicyEnabled(settings, req); !ok {
+		return denied
 	}
 	host := extractURLHost(req.TargetURL)
 	targets := buildWebTargets(req.TargetURL, host)
@@ -212,13 +228,8 @@ func evaluateWebReadTool(mode config.ApprovalMode, settings config.Settings, req
 }
 
 func evaluateDownloadFile(mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
-	if !settings.Locked.WebToolsEnabled {
-		return EvalResult{
-			Decision:     DecisionDeny,
-			Reason:       "web tools are disabled (set locked.web_tools_enabled=true in settings.json)",
-			ErrorCode:    "WEB_TOOLS_DISABLED",
-			GuardVerdict: "skipped",
-		}
+	if denied, ok := checkWebPolicyEnabled(settings, req); !ok {
+		return denied
 	}
 	host := extractURLHost(req.TargetURL)
 	targets := buildDownloadTargets(req.EditedPath, req.TargetURL, host)

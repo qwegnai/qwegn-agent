@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -175,6 +176,51 @@ func (f *fakeLoop) UndoToolRun(_ context.Context, toolRunID string, force bool) 
 	}, nil
 }
 
+func (f *fakeLoop) UndoLastTurn(ctx context.Context, sessionID string, force bool) (loop.UndoTurnResult, error) {
+	if f.undoErr != nil {
+		return loop.UndoTurnResult{}, f.undoErr
+	}
+	if f.undoDrift && !force {
+		return loop.UndoTurnResult{}, &loop.UndoDriftError{
+			RelPath:        "a.go",
+			ExpectedSHA256: "aaaa",
+			ActualSHA256:   "bbbb",
+		}
+	}
+	msgs, partsByMsg, err := f.st.ListMessages(ctx, sessionID)
+	if err != nil {
+		return loop.UndoTurnResult{}, err
+	}
+	lastIdx := -1
+	for i, m := range slices.Backward(msgs) {
+		if m.Role == store.RoleUser {
+			lastIdx = i
+			break
+		}
+	}
+	if lastIdx < 0 {
+		return loop.UndoTurnResult{}, loop.ErrUndoUnsupported
+	}
+	prompt := ""
+	for _, p := range partsByMsg[msgs[lastIdx].ID] {
+		if p.Kind == store.PartText && p.TextBody != nil {
+			prompt = *p.TextBody
+			break
+		}
+	}
+	removed, err := f.st.DeleteMessagesFromSeq(ctx, sessionID, msgs[lastIdx].Seq)
+	if err != nil {
+		return loop.UndoTurnResult{}, err
+	}
+	return loop.UndoTurnResult{
+		RemovedMessages:     removed,
+		UndoneUserMessageID: msgs[lastIdx].ID,
+		RestoredPrompt:      prompt,
+		RestoredContextRefs: []loop.ContextRef{},
+		RevertedFiles:       []string{},
+	}, nil
+}
+
 func (f *fakeLoop) SessionSnapshot(ctx context.Context, sessionID string) (loop.SessionSnapshot, error) {
 	snapSeq := f.hub.SnapshotSeq(sessionID)
 	oldest := f.hub.RingOldestSeq(sessionID)
@@ -237,7 +283,7 @@ type serverTestEnv struct {
 	ts      *httptest.Server
 }
 
-func newServerTestEnv(t *testing.T, maxSSE int) *serverTestEnv {
+func newServerTestEnv(t *testing.T, maxSSE int, extraOpts ...server.Option) *serverTestEnv {
 	t.Helper()
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "agent")
@@ -261,6 +307,7 @@ func newServerTestEnv(t *testing.T, maxSSE int) *serverTestEnv {
 	lp := &fakeLoop{st: st, hub: hub}
 
 	eng := &fakeEngineHealth{vaultRoots: []string{canonWS}}
+	opts := append([]server.Option{server.WithSSEKeepalive(50 * time.Millisecond)}, extraOpts...)
 	srv, err := server.New(server.Deps{
 		Listen: server.ListenConfig{
 			Mode:        server.ListenLoopbackTCP,
@@ -275,7 +322,7 @@ func newServerTestEnv(t *testing.T, maxSSE int) *serverTestEnv {
 		MCPProbe: &fakeMCPHealth{},
 		DataDir:  dataDir,
 		Version:  "0.1.0-test",
-	}, server.WithSSEKeepalive(50*time.Millisecond))
+	}, opts...)
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}

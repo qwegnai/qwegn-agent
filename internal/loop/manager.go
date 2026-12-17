@@ -91,6 +91,7 @@ type SessionStore interface {
 	IncrementSummaryFiles(ctx context.Context, id string, delta int) error
 	AppendMessage(ctx context.Context, msg store.Message, parts []store.MessagePart) (store.Message, error)
 	ListMessages(ctx context.Context, sessionID string) ([]store.Message, map[string][]store.MessagePart, error)
+	DeleteMessagesFromSeq(ctx context.Context, sessionID string, fromSeq int) (int, error)
 	CreateToolRun(ctx context.Context, run store.ToolRun) (store.ToolRun, error)
 	UpdateToolRun(ctx context.Context, run store.ToolRun) error
 	GetToolRun(ctx context.Context, id string) (store.ToolRun, error)

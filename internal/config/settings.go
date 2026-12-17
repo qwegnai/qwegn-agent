@@ -80,6 +80,8 @@ type ErgonomicSettings struct {
 	DefaultSystemPrompt      string       `json:"default_system_prompt"`
 	DefaultReasoningEffort   string       `json:"default_reasoning_effort"`
 	DefaultTemperature       *float64     `json:"default_temperature"`
+	DefaultWebTools          bool         `json:"default_web_tools"`
+	WebSearchProvider        string       `json:"web_search_provider"`
 }
 
 // ToolRules defines disk-locked shell policy glob lists.
@@ -98,8 +100,7 @@ type LockedSettings struct {
 	AllowedWorkspaceRoots []string  `json:"allowed_workspace_roots"`
 	SandboxExtraReadPaths []string  `json:"sandbox_extra_read_paths"`
 	ApprovalTTLSeconds    int       `json:"approval_ttl_seconds"`
-	WebToolsEnabled       bool      `json:"web_tools_enabled"`
-	WebSearchProvider     string    `json:"web_search_provider"`
+	AllowWebTools         bool      `json:"allow_web_tools"`
 	WebSearchEndpoint     string    `json:"web_search_endpoint"`
 	WebDomainAllowlist    []string  `json:"web_domain_allowlist"`
 	WebDomainDenylist     []string  `json:"web_domain_denylist"`
@@ -155,6 +156,8 @@ type SettingsPatch struct {
 	DefaultSystemPrompt      *string           `json:"default_system_prompt,omitempty"`
 	DefaultReasoningEffort   *string           `json:"default_reasoning_effort,omitempty"`
 	DefaultTemperature       Optional[float64] `json:"default_temperature"`
+	DefaultWebTools          *bool             `json:"default_web_tools,omitempty"`
+	WebSearchProvider        *string           `json:"web_search_provider,omitempty"`
 }
 
 // LockedKeys returns a defensive copy of the disk-locked setting key names.
@@ -167,8 +170,7 @@ func LockedKeys() []string {
 		"allowed_workspace_roots",
 		"sandbox_extra_read_paths",
 		"approval_ttl_seconds",
-		"web_tools_enabled",
-		"web_search_provider",
+		"allow_web_tools",
 		"web_search_endpoint",
 		"web_domain_allowlist",
 		"web_domain_denylist",
@@ -190,6 +192,8 @@ func DefaultSettings(settingsPath string) Settings {
 			DefaultSystemPrompt:      "",
 			DefaultReasoningEffort:   DefaultReasoningEffort,
 			DefaultTemperature:       nil,
+			DefaultWebTools:          false,
+			WebSearchProvider:        DefaultWebSearchProvider,
 		},
 		Locked: LockedSettings{
 			EngineURL:         DefaultEngineURL,
@@ -203,8 +207,7 @@ func DefaultSettings(settingsPath string) Settings {
 			AllowedWorkspaceRoots: []string{},
 			SandboxExtraReadPaths: []string{},
 			ApprovalTTLSeconds:    DefaultApprovalTTLSeconds,
-			WebToolsEnabled:       false,
-			WebSearchProvider:     DefaultWebSearchProvider,
+			AllowWebTools:         true,
 			WebSearchEndpoint:     "",
 			WebDomainAllowlist:    []string{},
 			WebDomainDenylist:     []string{},
@@ -265,6 +268,9 @@ func ValidateErgonomic(e ErgonomicSettings, allowAutoOnDisk bool) error {
 	if !isValidReasoningEffort(e.DefaultReasoningEffort) {
 		return fmt.Errorf("%w: invalid default_reasoning_effort %q", ErrInvalidSetting, e.DefaultReasoningEffort)
 	}
+	if !isValidWebSearchProvider(e.WebSearchProvider) {
+		return fmt.Errorf("%w: invalid web_search_provider %q", ErrInvalidSetting, e.WebSearchProvider)
+	}
 	return validateOptionalTemperature(e.DefaultTemperature)
 }
 
@@ -320,9 +326,6 @@ func ValidateLocked(l LockedSettings) error {
 }
 
 func validateLockedWeb(l LockedSettings) error {
-	if !isValidWebSearchProvider(l.WebSearchProvider) {
-		return fmt.Errorf("%w: invalid web_search_provider %q", ErrInvalidSetting, l.WebSearchProvider)
-	}
 	if strings.TrimSpace(l.WebSearchEndpoint) != "" {
 		if err := validateHTTPURL(l.WebSearchEndpoint); err != nil {
 			return fmt.Errorf("%w: invalid web_search_endpoint: %w", ErrInvalidSetting, err)

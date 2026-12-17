@@ -94,12 +94,16 @@ func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal 
 
 func (m *Manager) cleanupActiveRun(run *activeRun) {
 	run.cancel()
+	m.releaseActiveRunMapping(run)
+	close(run.done)
+}
+
+func (m *Manager) releaseActiveRunMapping(run *activeRun) {
 	m.mu.Lock()
 	if m.activeRuns[run.sessionID] == run {
 		delete(m.activeRuns, run.sessionID)
 	}
 	m.mu.Unlock()
-	close(run.done)
 }
 
 func resolveTurnLimits(settings config.Settings, maxSteps int) (steps, maxErrs int) {
@@ -205,6 +209,23 @@ func (m *Manager) runLLMStepWithOverflowRetry(
 	return assembled, err
 }
 
+// ResolveSessionWebEnabled returns whether web tools are active for a session,
+// enforcing disk-locked AllowWebTools over session params and ergonomic defaults.
+func ResolveSessionWebEnabled(paramsJSON string, settings config.Settings) bool {
+	if !settings.Locked.AllowWebTools {
+		return false
+	}
+	if strings.TrimSpace(paramsJSON) != "" {
+		var parsed struct {
+			WebEnabled *bool `json:"web_enabled"`
+		}
+		if err := json.Unmarshal([]byte(paramsJSON), &parsed); err == nil && parsed.WebEnabled != nil {
+			return *parsed.WebEnabled
+		}
+	}
+	return settings.Ergonomic.DefaultWebTools
+}
+
 func resolveStepMaxTokens(paramsJSON string, budget int) int {
 	val := defaultAgentMaxTokens
 	if paramsJSON != "" {
@@ -243,7 +264,7 @@ func (m *Manager) streamOneAssistantStep(
 	}
 
 	turnTools := m.tools.FrozenDefinitions()
-	if settings.Locked.WebToolsEnabled {
+	if ResolveSessionWebEnabled(sess.ParamsJSON, settings) {
 		turnTools = append(turnTools, tools.WebToolDefs()...)
 	}
 	if appendMCPBridge {
@@ -670,6 +691,7 @@ func (m *Manager) finishCompleted(
 ) {
 	bgCtx := context.Background()
 	_ = m.store.UpdateSessionStatus(bgCtx, run.sessionID, status, pauseReason, nil)
+	m.releaseActiveRunMapping(run)
 	lastPrompt := 0
 	if sess, err := m.store.GetSession(bgCtx, run.sessionID); err == nil {
 		lastPrompt = sess.LastPromptTokens
@@ -697,6 +719,7 @@ func (m *Manager) finishStopped(run *activeRun, budget, stepCount, maxSteps int)
 	}
 	bgCtx := context.Background()
 	_ = m.store.UpdateSessionStatus(bgCtx, run.sessionID, store.SessionIdle, store.PauseReasonNone, nil)
+	m.releaseActiveRunMapping(run)
 	lastPrompt := 0
 	if sess, err := m.store.GetSession(bgCtx, run.sessionID); err == nil {
 		lastPrompt = sess.LastPromptTokens
@@ -718,6 +741,7 @@ func (m *Manager) finishStopped(run *activeRun, budget, stepCount, maxSteps int)
 func (m *Manager) finishError(run *activeRun, code, msg string, retryable bool, stepCount, maxSteps, budget int) {
 	bgCtx := context.Background()
 	_ = m.store.UpdateSessionStatus(bgCtx, run.sessionID, store.SessionError, store.PauseReasonNone, nil)
+	m.releaseActiveRunMapping(run)
 	lastPrompt := 0
 	if sess, err := m.store.GetSession(bgCtx, run.sessionID); err == nil {
 		lastPrompt = sess.LastPromptTokens

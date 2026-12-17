@@ -46,6 +46,7 @@ type LoopController interface {
 	CompactNow(ctx context.Context, sessionID string, keepTailCount int) (store.Compaction, error)
 	ResolveApproval(ctx context.Context, approvalID string, decision store.ApprovalStatus) (store.ApprovalView, error)
 	UndoToolRun(ctx context.Context, toolRunID string, force bool) (loop.UndoResult, error)
+	UndoLastTurn(ctx context.Context, sessionID string, force bool) (loop.UndoTurnResult, error)
 	SessionSnapshot(ctx context.Context, sessionID string) (loop.SessionSnapshot, error)
 	ActiveRunCount() int
 	PendingApprovalCount() int
@@ -137,6 +138,17 @@ func WithSSEKeepalive(d time.Duration) Option {
 	}
 }
 
+// WithWorkspacePicker overrides the OS directory picker handler (primarily for unit tests).
+func WithWorkspacePicker(fn WorkspacePickerFunc) Option {
+	return func(s *Server) error {
+		if fn == nil {
+			return errors.New("server: workspace picker must not be nil")
+		}
+		s.pickerFn = fn
+		return nil
+	}
+}
+
 // Server serves /v1/agent/* and /ui/agent/* over 0o600 UDS or loopback TCP.
 type Server struct {
 	listen     ListenConfig
@@ -158,6 +170,8 @@ type Server struct {
 	handler      http.Handler
 	sseKeepalive time.Duration
 	activeSSE    atomic.Int64
+	pickerFn     WorkspacePickerFunc
+	pickingDir   atomic.Bool
 
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
@@ -215,6 +229,7 @@ func New(deps Deps, opts ...Option) (*Server, error) {
 		nowFn:        nowFn,
 		startedAt:    nowFn(),
 		sseKeepalive: defaultSSEKeepaliveInterval,
+		pickerFn:     pickDirectoryNative,
 		shutdownCh:   make(chan struct{}),
 	}
 	for _, opt := range opts {

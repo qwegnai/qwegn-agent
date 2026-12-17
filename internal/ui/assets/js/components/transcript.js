@@ -8,15 +8,12 @@ import { formatBytes, h, makeClientId, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
 import { renderApprovalCard } from "./approval-card.js";
 import { createComposerPalettes } from "./composer-palette.js";
+import { createComposerToolbar, toggleSessionWebAccess } from "./composer-toolbar.js";
 import { renderToolCard } from "./tool-card.js";
 import {
-  collectMediaAttachments,
-  handleSlashCommand,
-  patchLiveToolOutputs,
-  patchUndoBusyGuardsDOM,
-  renderEmptyConversationStage,
-  renderMarkdownInto,
-  renderMessagePartsGrouped,
+  buildMessageActionsFooter, collectMediaAttachments, createLiveTurnArticle, executeUndoLastTurn,
+  handleSlashCommand, patchLiveToolOutputs, patchUndoBusyGuardsDOM, renderEmptyConversationStage,
+  renderMarkdownInto, renderMessagePartsGrouped,
 } from "./transcript-render.js";
 
 const SCROLL_LATCH_PX = 48;
@@ -36,6 +33,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   let pendingContextRefs = [];
   let sending = false;
   let stopping = false;
+  let undoingTurn = false;
   let rafId = 0;
   let toolOutputRafId = 0;
   let lastAnnouncedApprovalId = "";
@@ -59,14 +57,28 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   const visionWarnEl = h("p", { id: "agent-vision-warn", className: "agent-vision-warn", role: "status", hidden: true, text: "Loaded model does not report vision support; image/video attachments may be ignored." });
   const composerInput = h("textarea", { id: "agent-composer-input", name: "content", rows: "3", className: "input chat-composer-input", placeholder: "Ask anything… type / for skills & MCP tools, @ for files & chats" });
   const fileInput = h("input", { id: "agent-file-input", type: "file", accept: "image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm", multiple: true, hidden: true });
-  const attachBtn = h("button", { id: "agent-attach-btn", type: "button", className: "btn btn-sm", text: "Attach", on: { click: () => fileInput.click() } });
-  const slashBtn = h("button", { id: "agent-slash-btn", type: "button", className: "btn btn-sm", text: "/ Skills & MCP" });
-  const mentionBtn = h("button", { id: "agent-mention-btn", type: "button", className: "btn btn-sm", text: "@ Files & Chats" });
-  const presetBtn = h("button", { id: "agent-preset-btn", type: "button", className: "btn btn-sm", text: "Preset: Coding Agent ▾" });
   const composerStatusEl = h("span", { id: "agent-composer-status", className: "panel-sub mono", text: "Ready" });
   const effortSelect = h("select", { id: "agent-effort-select", name: "reasoning_effort", className: "select select-sm" }, EFFORT_CHOICES.map(([v, t]) => h("option", { value: v, text: t })));
   const stopBtn = h("button", { id: "agent-stop-btn", type: "button", className: "btn btn-danger btn-sm", hidden: true, text: "Stop" });
   const sendBtn = h("button", { id: "agent-send-btn", type: "submit", className: "btn btn-primary btn-sm", text: "Send" });
+
+  let palettes = null;
+  let togglingWeb = false;
+  async function toggleSessionWeb() {
+    if (togglingWeb) return;
+    togglingWeb = true;
+    try { await toggleSessionWebAccess({ store, api, bridge, rootEl: callbacks.rootEl }); }
+    finally { togglingWeb = false; }
+  }
+
+  const toolbar = createComposerToolbar({
+    inputId: "agent-composer-input",
+    onOpenSlash: () => palettes?.openSlash(),
+    onOpenMention: () => palettes?.openMention(),
+    onAttachClick: () => fileInput.click(),
+    onToggleWeb: () => toggleSessionWeb(),
+    onOpenPresets: () => palettes?.openPresets(),
+  });
 
   const composerForm = h(
     "form",
@@ -79,7 +91,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     h(
       "div",
       { className: "chat-composer-bar" },
-      h("div", { className: "chat-composer-left" }, slashBtn, mentionBtn, presetBtn, fileInput, attachBtn, composerStatusEl),
+      h("div", { className: "chat-composer-left" }, toolbar.el, fileInput, composerStatusEl),
       h("div", { className: "chat-composer-right" }, h("label", { for: "agent-effort-select", className: "chat-effort-label", text: "Effort" }), effortSelect, stopBtn, sendBtn)
     )
   );
@@ -158,7 +170,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     }
   }
 
-  const palettes = createComposerPalettes(composerWrap, composerInput, store, api, {
+  palettes = createComposerPalettes(composerWrap, composerInput, store, api, {
     onAttachRef: attachContextRef,
     onSelectPreset: async (preset) => {
       const sess = store.getState().activeSession;
@@ -172,13 +184,14 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     },
     onCommand: (cmd) => {
       composerInput.value = "";
-      handleSlashCommand(cmd, { store, api, bridge, callbacks, palettes, clearRefs: () => { pendingContextRefs = []; renderContextChips(); updateComposerState(store.getState()); } });
+      handleSlashCommand(cmd, {
+        store, api, bridge, callbacks, palettes,
+        onToggleWeb: () => toggleSessionWeb(),
+        clearRefs: () => { pendingContextRefs = []; renderContextChips(); updateComposerState(store.getState()); },
+      });
     },
   });
 
-  slashBtn.addEventListener("click", () => palettes.openSlash());
-  mentionBtn.addEventListener("click", () => palettes.openMention());
-  presetBtn.addEventListener("click", () => palettes.openPresets());
   composerInput.addEventListener("input", () => palettes.handleInput());
 
   function updateVisionWarning(state) {
@@ -321,6 +334,15 @@ export function createTranscript(container, store, api, bridge, callbacks) {
 
   const renderDeps = { api, bridge, reasoningOpenById, buildToolCardOpts, buildToolCardNode, mountApprovalNode };
 
+  async function triggerUndoLastTurn() {
+    if (undoingTurn) return;
+    await executeUndoLastTurn({
+      api, store, bridge, rootEl: callbacks.rootEl, composerInput, callbacks,
+      setRefs: (refs) => { pendingContextRefs = refs; renderContextChips(); },
+      setBusy: (b) => { undoingTurn = b; if (!b) updateComposerState(store.getState()); },
+    });
+  }
+
   function renderHistory(state) {
     for (const fn of approvalCardCleanups) fn();
     approvalCardCleanups = [];
@@ -330,6 +352,11 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       return;
     }
 
+    const isBusy = state.activeSession.status === "running" || state.activeSession.status === "awaiting_approval";
+    let lastUserMsgId = "";
+    for (let i = state.messages.length - 1; i >= 0; i--) {
+      if (state.messages[i].role === "user" && !state.messages[i]._optimistic) { lastUserMsgId = state.messages[i].id; break; }
+    }
     const mountedRunIds = new Set();
     const mountedApprovalIds = new Set();
     const nodes = [];
@@ -348,13 +375,18 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       else if (msg.compaction_state === "dropped") head.push(h("span", { className: "agent-compacted-badge", text: "Compacted · archived" }));
       if (msg._optimistic) head.push(h("span", { className: "agent-pending-badge", text: "Sending…" }));
 
-      const assistantText = msg.role === "assistant" ? (msg.parts || []).filter((p) => p.kind === "text" && p.text_body).map((p) => p.text_body).join("\n\n") : "";
-      if (msg.role === "assistant" && assistantText && typeof bridge?.openDecisionsWithPrefill === "function") {
-        head.push(h("button", { type: "button", className: "btn btn-sm agent-decisions-btn", text: "Decisions →", on: { click: () => bridge.openDecisionsWithPrefill(assistantText, []) } }));
+      const msgText = (msg.parts || []).filter((p) => p.kind === "text" && p.text_body).map((p) => p.text_body).join("\n\n");
+      if (msg.role === "assistant" && msgText && typeof bridge?.openDecisionsWithPrefill === "function") {
+        head.push(h("button", { type: "button", className: "btn btn-sm agent-decisions-btn", text: "Decisions →", on: { click: () => bridge.openDecisionsWithPrefill(msgText, []) } }));
       }
 
       const parts = renderMessagePartsGrouped(msg, state, renderDeps, mountedRunIds, mountedApprovalIds);
-      nodes.push(h("article", { className: isUser ? "agent-msg is-user" : "agent-msg is-assistant", dataset: { messageId: msg.id, compaction: msg.compaction_state || "active" } }, h("div", { className: "agent-msg-head" }, head), h("div", { className: "agent-msg-body" }, parts)));
+      const footer = msg._optimistic ? null : buildMessageActionsFooter(msg, {
+        isUser, isLastUser: isUser && msg.id === lastUserMsgId, isBusy, msgText,
+        onUndoLastTurn: () => triggerUndoLastTurn(false), rootEl: callbacks.rootEl, bridge,
+      });
+      const article = h("article", { className: isUser ? "agent-msg is-user" : "agent-msg is-assistant", dataset: { messageId: msg.id, compaction: msg.compaction_state || "active" } }, h("div", { className: "agent-msg-head" }, head), h("div", { className: "agent-msg-body" }, parts), isUser ? null : footer);
+      nodes.push(isUser ? h("div", { className: "agent-user-turn-wrap" }, article, footer) : article);
     }
 
     for (const run of state.toolRunsById.values()) if (!mountedRunIds.has(run.id)) nodes.push(buildToolCardNode(run, state));
@@ -378,29 +410,11 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       return;
     }
     if (!liveArticleEl) {
-      liveReasoningBody = h("pre", { className: "agent-reasoning-body mono" });
-      liveReasoningDetails = h(
-        "details",
-        {
-          className: "agent-compact-pill md-thinking agent-reasoning-details",
-          open: reasoningOpenById.has("live-turn") ? true : null,
-          on: { toggle: (ev) => (ev.currentTarget?.open ? reasoningOpenById.add("live-turn") : reasoningOpenById.delete("live-turn")) },
-        },
-        h(
-          "summary",
-          { className: "agent-compact-pill-summary" },
-          h(
-            "span",
-            { className: "agent-compact-pill-left" },
-            h("span", { className: "agent-pill-glyph is-reasoning", "aria-hidden": "true", text: "✦" }),
-            h("span", { className: "agent-pill-name", text: "Thinking…" })
-          ),
-          h("span", { className: "agent-compact-pill-right" }, h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: "▸" }))
-        ),
-        liveReasoningBody
-      );
-      liveContentEl = h("div", { className: "agent-msg-text probe-markdown" });
-      liveArticleEl = h("article", { className: "agent-msg is-assistant is-streaming" }, h("div", { className: "agent-msg-head" }, h("span", { className: "agent-msg-role", text: "Agent" }), h("span", { className: "agent-streaming-pill", text: "Streaming…" })), h("div", { className: "agent-msg-body" }, liveReasoningDetails, liveContentEl));
+      const built = createLiveTurnArticle(reasoningOpenById);
+      liveArticleEl = built.articleEl;
+      liveReasoningDetails = built.reasoningDetails;
+      liveReasoningBody = built.reasoningBody;
+      liveContentEl = built.contentEl;
       liveHostEl.replaceChildren(liveArticleEl);
     }
     liveReasoningDetails.hidden = !live.reasoning;
@@ -428,9 +442,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     sendBtn.disabled = !session || sending;
     effortSelect.disabled = !session;
     effortSelect.value = session?.params?.reasoning_effort || "inherit";
-    const activePreset = (state.presets || []).find((p) => p.id === (session?.preset_id || "coding-agent"));
-    presetBtn.textContent = `Preset: ${activePreset?.name || "Coding Agent"} ▾`;
-    presetBtn.disabled = !session;
+    toolbar.update({ session, settings: state.settings, presets: state.presets });
     composerStatusEl.textContent = !session ? "No session" : isActiveTurn ? (session.status === "awaiting_approval" ? "Awaiting approval…" : `Running (step ${session.step_count || 1}/${session.max_steps || 25})…`) : "Ready";
   }
 
@@ -466,6 +478,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       for (const fn of approvalCardCleanups) fn();
       approvalCardCleanups = [];
       palettes.destroy();
+      toolbar.destroy();
       transcriptEl.removeEventListener("wheel", onWheel);
       transcriptEl.removeEventListener("scroll", onScroll);
       fileInput.removeEventListener("change", onFileChange);

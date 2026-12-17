@@ -300,14 +300,22 @@ func TestEvaluator_ToolRulesOnEditFileAndVaultMountPathsDocs(t *testing.T) {
 func TestEvaluator_WebAndDownloadTools(t *testing.T) {
 	t.Parallel()
 
-	t.Run("disabled by default returns WEB_TOOLS_DISABLED", func(t *testing.T) {
+	t.Run("disabled by session or disk kill switch returns WEB_TOOLS_DISABLED", func(t *testing.T) {
 		t.Parallel()
 		s := config.DefaultSettings("/tmp/settings.json")
 		s.Locked.AllowAutoMode = true
-		eval, err := NewEvaluator(stubSettings{s: s}, nil)
+		s.Locked.AllowWebTools = false
+		evalLocked, err := NewEvaluator(stubSettings{s: s}, nil)
 		if err != nil {
-			t.Fatalf("NewEvaluator: %v", err)
+			t.Fatalf("NewEvaluator locked: %v", err)
 		}
+		s2 := config.DefaultSettings("/tmp/settings.json")
+		s2.Locked.AllowAutoMode = true
+		evalSessionOff, err := NewEvaluator(stubSettings{s: s2}, nil)
+		if err != nil {
+			t.Fatalf("NewEvaluator sessionOff: %v", err)
+		}
+
 		for _, tc := range []struct {
 			name     string
 			mutating bool
@@ -316,14 +324,26 @@ func TestEvaluator_WebAndDownloadTools(t *testing.T) {
 			{name: "web_fetch", mutating: false},
 			{name: "download_file", mutating: true},
 		} {
-			res, evalErr := eval.Evaluate(t.Context(), EvalRequest{
-				Mode:      config.ModeAuto,
-				ToolName:  tc.name,
-				Mutating:  tc.mutating,
-				TargetURL: "https://go.dev/doc/",
+			res, evalErr := evalLocked.Evaluate(t.Context(), EvalRequest{
+				Mode:              config.ModeAuto,
+				ToolName:          tc.name,
+				Mutating:          tc.mutating,
+				TargetURL:         "https://go.dev/doc/",
+				SessionWebEnabled: true,
 			})
 			if evalErr != nil || res.Decision != DecisionDeny || res.ErrorCode != "WEB_TOOLS_DISABLED" {
-				t.Errorf("%s disabled got (%+v, %v), want DecisionDeny WEB_TOOLS_DISABLED", tc.name, res, evalErr)
+				t.Errorf("%s disk-locked got (%+v, %v), want DecisionDeny WEB_TOOLS_DISABLED", tc.name, res, evalErr)
+			}
+
+			resOff, evalOffErr := evalSessionOff.Evaluate(t.Context(), EvalRequest{
+				Mode:              config.ModeAuto,
+				ToolName:          tc.name,
+				Mutating:          tc.mutating,
+				TargetURL:         "https://go.dev/doc/",
+				SessionWebEnabled: false,
+			})
+			if evalOffErr != nil || resOff.Decision != DecisionDeny || resOff.ErrorCode != "WEB_TOOLS_DISABLED" {
+				t.Errorf("%s session-off got (%+v, %v), want DecisionDeny WEB_TOOLS_DISABLED", tc.name, resOff, evalOffErr)
 			}
 		}
 	})
@@ -331,24 +351,23 @@ func TestEvaluator_WebAndDownloadTools(t *testing.T) {
 	t.Run("web_search and web_fetch modes and rules", func(t *testing.T) {
 		t.Parallel()
 		s := config.DefaultSettings("/tmp/settings.json")
-		s.Locked.WebToolsEnabled = true
 		s.Locked.ToolRules.Deny = []string{"web_fetch:blocked.example"}
 		eval, err := NewEvaluator(stubSettings{s: s}, nil)
 		if err != nil {
 			t.Fatalf("NewEvaluator: %v", err)
 		}
 
-		if res, err := eval.Evaluate(t.Context(), EvalRequest{Mode: config.ModeReadOnly, ToolName: "web_search"}); err != nil || res.Decision != DecisionAllow {
+		if res, err := eval.Evaluate(t.Context(), EvalRequest{Mode: config.ModeReadOnly, ToolName: "web_search", SessionWebEnabled: true}); err != nil || res.Decision != DecisionAllow {
 			t.Errorf("web_search read-only got (%+v, %v), want DecisionAllow", res, err)
 		}
-		if res, err := eval.Evaluate(t.Context(), EvalRequest{Mode: config.ModeSandboxAuto, ToolName: "web_fetch", TargetURL: "https://go.dev"}); err != nil || res.Decision != DecisionAllow {
+		if res, err := eval.Evaluate(t.Context(), EvalRequest{Mode: config.ModeSandboxAuto, ToolName: "web_fetch", TargetURL: "https://go.dev", SessionWebEnabled: true}); err != nil || res.Decision != DecisionAllow {
 			t.Errorf("web_fetch sandbox-auto got (%+v, %v), want DecisionAllow", res, err)
 		}
-		if res, err := eval.Evaluate(t.Context(), EvalRequest{Mode: config.ModeSandboxAuto, ToolName: "web_fetch", TargetURL: "https://blocked.example/a"}); err != nil || res.Decision != DecisionDeny || res.ErrorCode != "POLICY_DENIED" {
+		if res, err := eval.Evaluate(t.Context(), EvalRequest{Mode: config.ModeSandboxAuto, ToolName: "web_fetch", TargetURL: "https://blocked.example/a", SessionWebEnabled: true}); err != nil || res.Decision != DecisionDeny || res.ErrorCode != "POLICY_DENIED" {
 			t.Errorf("web_fetch denied host got (%+v, %v), want DecisionDeny POLICY_DENIED", res, err)
 		}
 
-		askRes, err := eval.Evaluate(t.Context(), EvalRequest{Mode: config.ModeAsk, ToolName: "web_fetch", TargetURL: "https://go.dev/doc"})
+		askRes, err := eval.Evaluate(t.Context(), EvalRequest{Mode: config.ModeAsk, ToolName: "web_fetch", TargetURL: "https://go.dev/doc", SessionWebEnabled: true})
 		if err != nil || askRes.Decision != DecisionAsk || !askRes.CanApproveSession || askRes.AllowPattern != "web_fetch:go.dev" {
 			t.Errorf("web_fetch ask got (%+v, %v), want DecisionAsk web_fetch:go.dev", askRes, err)
 		}
@@ -356,6 +375,7 @@ func TestEvaluator_WebAndDownloadTools(t *testing.T) {
 			Mode:              config.ModeAsk,
 			ToolName:          "web_fetch",
 			TargetURL:         "https://go.dev/doc",
+			SessionWebEnabled: true,
 			SessionAllowRules: []string{"web_fetch:go.dev"},
 		})
 		if err != nil || allowRes.Decision != DecisionAllow {
@@ -366,23 +386,23 @@ func TestEvaluator_WebAndDownloadTools(t *testing.T) {
 	t.Run("download_file modes, host scoping, and sensitive path guard", func(t *testing.T) {
 		t.Parallel()
 		s := config.DefaultSettings("/tmp/settings.json")
-		s.Locked.WebToolsEnabled = true
 		s.Locked.AllowAutoMode = true
 		eval, err := NewEvaluator(stubSettings{s: s}, nil)
 		if err != nil {
 			t.Fatalf("NewEvaluator: %v", err)
 		}
 
-		if res, err := eval.Evaluate(t.Context(), EvalRequest{Mode: config.ModeReadOnly, ToolName: "download_file", Mutating: true, TargetURL: "https://go.dev/dl.tar.gz", EditedPath: "dl.tar.gz"}); err != nil || res.Decision != DecisionDeny || res.ErrorCode != "READ_ONLY_MODE" {
+		if res, err := eval.Evaluate(t.Context(), EvalRequest{Mode: config.ModeReadOnly, ToolName: "download_file", Mutating: true, TargetURL: "https://go.dev/dl.tar.gz", EditedPath: "dl.tar.gz", SessionWebEnabled: true}); err != nil || res.Decision != DecisionDeny || res.ErrorCode != "READ_ONLY_MODE" {
 			t.Errorf("download_file read-only got (%+v, %v), want READ_ONLY_MODE", res, err)
 		}
 		for _, mode := range []config.ApprovalMode{config.ModeAsk, config.ModeSandboxAuto} {
 			askRes, err := eval.Evaluate(t.Context(), EvalRequest{
-				Mode:       mode,
-				ToolName:   "download_file",
-				Mutating:   true,
-				TargetURL:  "https://go.dev/dl.tar.gz",
-				EditedPath: "tmp/dl.tar.gz",
+				Mode:              mode,
+				ToolName:          "download_file",
+				Mutating:          true,
+				TargetURL:         "https://go.dev/dl.tar.gz",
+				EditedPath:        "tmp/dl.tar.gz",
+				SessionWebEnabled: true,
 			})
 			if err != nil || askRes.Decision != DecisionAsk || !askRes.CanApproveSession || askRes.AllowPattern != "download_file:go.dev" {
 				t.Errorf("mode=%s download_file ask got (%+v, %v), want DecisionAsk download_file:go.dev", mode, askRes, err)
@@ -395,6 +415,7 @@ func TestEvaluator_WebAndDownloadTools(t *testing.T) {
 			Mutating:          true,
 			TargetURL:         "https://go.dev/dl.tar.gz",
 			EditedPath:        "tmp/dl.tar.gz",
+			SessionWebEnabled: true,
 			SessionAllowRules: []string{"download_file:go.dev"},
 		})
 		if err != nil || allowRes.Decision != DecisionAllow {
@@ -408,6 +429,7 @@ func TestEvaluator_WebAndDownloadTools(t *testing.T) {
 			Mutating:          true,
 			TargetURL:         "https://go.dev/evil.sh",
 			EditedPath:        ".git/hooks/pre-commit",
+			SessionWebEnabled: true,
 			SessionAllowRules: []string{"download_file:go.dev"},
 		})
 		if err != nil || sensRes.Decision != DecisionAsk || sensRes.CanApproveSession {
