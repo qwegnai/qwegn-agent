@@ -67,13 +67,14 @@ type fakeLoop struct {
 	st  *store.Store
 	hub *loop.EventHub
 
-	mu           sync.Mutex
-	undoDrift    bool
-	undoErr      error
-	approvalErr  error
-	continueErr  error
-	startTurnErr error
-	stopped      bool
+	mu                 sync.Mutex
+	undoDrift          bool
+	undoErr            error
+	approvalErr        error
+	continueErr        error
+	startTurnErr       error
+	stopped            bool
+	releasedWorkspaces []string
 }
 
 func (f *fakeLoop) StartTurn(ctx context.Context, sessionID string, req loop.TurnRequest) (loop.TurnInfo, error) {
@@ -218,6 +219,11 @@ func (f *fakeLoop) Subscribe(ctx context.Context, sessionID string, afterSeq *ui
 }
 func (f *fakeLoop) SnapshotSeq(sessionID string) uint64 { return f.hub.SnapshotSeq(sessionID) }
 func (f *fakeLoop) DropSession(sessionID string)        { f.hub.DropSession(sessionID) }
+func (f *fakeLoop) ReleaseWorkspaceLock(workspacePath string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.releasedWorkspaces = append(f.releasedWorkspaces, workspacePath)
+}
 
 type serverTestEnv struct {
 	dataDir string
@@ -650,16 +656,43 @@ func TestSessionLifecycleUndoDriftAndSSEQuotaAndReplay(t *testing.T) {
 	cancel1()
 	cancel2()
 
-	// Stop & Delete session
+	// Stop & Delete session (requires explicit ?confirm=true, preserves working directory)
 	stopResp := env.doReq(t, http.MethodPost, "/v1/agent/sessions/"+sessID+"/stop", "", map[string]string{"Content-Type": ""})
 	_ = stopResp.Body.Close()
 	if stopResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on empty-body stop, got %d", stopResp.StatusCode)
 	}
-	delResp := env.doReq(t, http.MethodDelete, "/v1/agent/sessions/"+sessID, "", nil)
+	keepFile := filepath.Join(env.wsDir, "keep.txt")
+	if err := os.WriteFile(keepFile, []byte("untouchable\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sessScratch := filepath.Join(env.dataDir, "scratch", sessID, "env", "tmp")
+	sessManagedWS := filepath.Join(env.dataDir, "workspaces", sessID)
+	for _, d := range []string{sessScratch, sessManagedWS} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	unconfResp := env.doReq(t, http.MethodDelete, "/v1/agent/sessions/"+sessID, "", nil)
+	_ = unconfResp.Body.Close()
+	if unconfResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 CONFIRMATION_REQUIRED without ?confirm=true, got %d", unconfResp.StatusCode)
+	}
+
+	delResp := env.doReq(t, http.MethodDelete, "/v1/agent/sessions/"+sessID+"?confirm=true", "", nil)
 	_ = delResp.Body.Close()
 	if delResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on delete session, got %d", delResp.StatusCode)
+		t.Fatalf("expected 200 on confirmed delete session, got %d", delResp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(env.dataDir, "scratch", sessID)); !os.IsNotExist(err) {
+		t.Errorf("expected session scratch removed, stat err = %v", err)
+	}
+	if _, err := os.Stat(sessManagedWS); !os.IsNotExist(err) {
+		t.Errorf("expected session managed workspace removed, stat err = %v", err)
+	}
+	if got, err := os.ReadFile(keepFile); err != nil || string(got) != "untouchable\n" {
+		t.Fatalf("working directory file modified or missing: %q err=%v", string(got), err)
 	}
 }
 

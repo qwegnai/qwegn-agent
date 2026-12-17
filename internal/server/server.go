@@ -31,7 +31,7 @@ type SessionStore interface {
 	GetSession(ctx context.Context, id string) (store.Session, error)
 	ListSessions(ctx context.Context, filter store.SessionListFilter) (store.SessionListPage, error)
 	UpdateSession(ctx context.Context, id string, patch store.SessionPatch) (store.Session, error)
-	DeleteSession(ctx context.Context, id string) error
+	DeleteSession(ctx context.Context, id string) (store.DeleteSessionResult, error)
 	ImportChats(ctx context.Context, sessions []store.Session, messagesBySession map[string][]store.Message, partsByMsg map[string][]store.MessagePart, skipExisting bool) (store.ImportResult, error)
 	PutBlob(ctx context.Context, purpose store.BlobPurpose, mime, name string, data []byte) (store.Blob, error)
 	GetBlobRange(ctx context.Context, sha256Hex string, offset, limit int64) (store.Blob, []byte, error)
@@ -52,6 +52,7 @@ type LoopController interface {
 	Subscribe(ctx context.Context, sessionID string, afterSeq *uint64) (<-chan loop.Event, uint64, bool, func())
 	SnapshotSeq(sessionID string) uint64
 	DropSession(sessionID string)
+	ReleaseWorkspaceLock(workspacePath string)
 }
 
 // SettingsController exposes immutable settings reads and ergonomic HTTP patching.
@@ -72,8 +73,9 @@ type ProjectStore interface {
 	CreateProject(ctx context.Context, p store.Project) (store.Project, error)
 	GetProject(ctx context.Context, id string) (store.Project, error)
 	ListProjects(ctx context.Context) ([]store.ProjectSummary, error)
+	ListProjectSessionIDs(ctx context.Context, projectID string) ([]string, error)
 	UpdateProject(ctx context.Context, id string, patch store.ProjectPatch) (store.Project, error)
-	DeleteProject(ctx context.Context, id string) error
+	DeleteProject(ctx context.Context, id string) (store.DeleteProjectResult, error)
 }
 
 // MCPHealthProbe checks curated Qwegn MCP availability.

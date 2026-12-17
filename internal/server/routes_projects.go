@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -138,19 +139,68 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, r, http.StatusNotImplemented, "server_error", "UNSUPPORTED", "Projects store unavailable.", nil)
 		return
 	}
-	id := r.PathValue("id")
-	if err := s.projects.DeleteProject(r.Context(), id); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "PROJECT_NOT_FOUND", "Project not found.", nil)
-			return
-		}
-		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to delete project.", nil)
+	if !requireDeleteConfirmation(w, r) {
 		return
 	}
+	id := r.PathValue("id")
+	if !s.stopProjectSessions(w, r, id) {
+		return
+	}
+
+	res, err := s.projects.DeleteProject(r.Context(), id)
+	if err != nil {
+		s.writeDeleteProjectError(w, r, err)
+		return
+	}
+
+	for _, sid := range res.DeletedSessionIDs {
+		s.loop.DropSession(sid)
+		s.removeSessionScratch(sid)
+	}
+	s.removeProjectScratchAndWorkspace(id)
+	if res.WorkspaceUnreferenced && res.WorkspacePath != "" {
+		s.loop.ReleaseWorkspaceLock(res.WorkspacePath)
+	}
+	s.triggerAsyncBlobGC()
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"deleted":    true,
-		"project_id": id,
+		"deleted":                   true,
+		"project_id":                id,
+		"deleted_session_ids":       res.DeletedSessionIDs,
+		"workspace_unreferenced":    res.WorkspaceUnreferenced,
+		"working_directory_touched": false,
 	})
+}
+
+func (s *Server) stopProjectSessions(w http.ResponseWriter, r *http.Request, projectID string) bool {
+	sessionIDs, err := s.projects.ListProjectSessionIDs(r.Context(), projectID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "PROJECT_NOT_FOUND", "Project not found.", nil)
+			return false
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to list project sessions.", nil)
+		return false
+	}
+	ctx := context.WithoutCancel(r.Context())
+	for _, sid := range sessionIDs {
+		if _, stopErr := s.loop.StopSession(ctx, sid); stopErr != nil && !errors.Is(stopErr, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to stop active session run.", nil)
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) writeDeleteProjectError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeAPIError(w, r, http.StatusNotFound, "not_found_error", "PROJECT_NOT_FOUND", "Project not found.", nil)
+	case errors.Is(err, store.ErrConflict):
+		writeAPIError(w, r, http.StatusConflict, "conflict_error", "PROJECT_BUSY", "Project has an active session.", nil)
+	default:
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to delete project.", nil)
+	}
 }
 
 func buildProjectDTO(p store.Project, sessionCount int) map[string]any {

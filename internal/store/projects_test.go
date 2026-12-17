@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
@@ -71,15 +72,47 @@ func TestProjectsCRUDAndSessionPropagation(t *testing.T) {
 		t.Fatalf("reloadedSess = %+v", reloadedSess)
 	}
 
-	// Delete project -> session survives with nil ProjectID (moved to Quick Chats)
-	if err := st.DeleteProject(ctx, proj.ID); err != nil {
+	// Delete project -> cascades linked sessions and reports workspace unreferenced when no other refs exist.
+	// First verify active running session blocks direct DeleteProject with ErrConflict.
+	if err := st.UpdateSessionStatus(ctx, sess.ID, store.SessionRunning, store.PauseReasonNone, nil); err != nil {
 		t.Fatal(err)
 	}
-	orphaned, err := st.GetSession(ctx, sess.ID)
+	if _, err := st.DeleteProject(ctx, proj.ID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict deleting project with running session, got %v", err)
+	}
+	if err := st.UpdateSessionStatus(ctx, sess.ID, store.SessionIdle, store.PauseReasonNone, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Shared workspace project keeps WorkspaceUnreferenced=false until last reference is deleted.
+	proj2, err := st.CreateProject(ctx, store.Project{
+		Name:          "qwegine-copy",
+		WorkspacePath: newWS,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if orphaned.ProjectID != nil {
-		t.Fatalf("expected nil ProjectID after project delete, got %v", *orphaned.ProjectID)
+	ids, err := st.ListProjectSessionIDs(ctx, proj.ID)
+	if err != nil || len(ids) != 1 || ids[0] != sess.ID {
+		t.Fatalf("ListProjectSessionIDs = %v, %v; want [%s]", ids, err, sess.ID)
+	}
+
+	del1, err := st.DeleteProject(ctx, proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if del1.WorkspacePath != newWS || del1.WorkspaceUnreferenced || len(del1.DeletedSessionIDs) != 1 || del1.DeletedSessionIDs[0] != sess.ID {
+		t.Fatalf("unexpected del1: %+v", del1)
+	}
+	if _, err := st.GetSession(ctx, sess.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected cascaded session delete, got err=%v", err)
+	}
+
+	del2, err := st.DeleteProject(ctx, proj2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !del2.WorkspaceUnreferenced || del2.WorkspacePath != newWS {
+		t.Fatalf("expected WorkspaceUnreferenced=true on last project delete, got %+v", del2)
 	}
 }

@@ -29,14 +29,13 @@ const STATUS_BADGE_MAP = {
  *   onSelectSession: (id: string) => void,
  *   onCreateSession: () => void,
  *   onDeleteSession: (id: string) => void,
+ *   onDeleteProject?: (project: Record<string, any>) => void,
  *   onRemoteFilter: (q: string) => void,
  *   onLoadMore: () => void,
  *   onImported: () => void,
  * }} callbacks
  */
 export function createSidebar(container, store, api, bridge, callbacks) {
-  let armedDeleteId = null;
-  let armResetTimer = 0;
   let searchDebounce = 0;
   let serverHasMore = false;
   let remoteFilterActive = false;
@@ -220,7 +219,6 @@ export function createSidebar(container, store, api, bridge, callbacks) {
   function buildSessionItemNode(session, state) {
     const isActive = session.id === state.activeSessionId;
     const badge = STATUS_BADGE_MAP[session.status] || STATUS_BADGE_MAP.idle;
-    const isArmed = armedDeleteId === session.id;
     const titleText = session.title || "Untitled session";
 
     const selectBtn = h(
@@ -243,41 +241,15 @@ export function createSidebar(container, store, api, bridge, callbacks) {
       )
     );
 
-    const setDelBtnState = (btn, armed) => {
-      btn.className = armed ? "agent-session-del is-armed" : "agent-session-del";
-      btn.setAttribute("aria-label", armed ? `Confirm delete session ${titleText}` : `Delete session ${titleText}`);
-      btn.textContent = armed ? "Confirm" : "×";
-    };
-
     const delBtn = h("button", {
       type: "button",
-      className: isArmed ? "agent-session-del is-armed" : "agent-session-del",
-      "aria-label": isArmed ? `Confirm delete session ${titleText}` : `Delete session ${titleText}`,
-      text: isArmed ? "Confirm" : "×",
+      className: "agent-session-del",
+      "aria-label": `Delete session ${titleText}`,
+      title: `Delete session ${titleText}`,
+      text: "×",
       on: {
         click: (ev) => {
           ev.stopPropagation();
-          const btn = ev.currentTarget;
-          if (armedDeleteId !== session.id) {
-            const prevBtn = listEl.querySelector(".agent-session-del.is-armed");
-            if (prevBtn instanceof HTMLElement && prevBtn !== btn) {
-              prevBtn.className = "agent-session-del";
-              prevBtn.textContent = "×";
-            }
-            armedDeleteId = session.id;
-            if (btn instanceof HTMLElement) setDelBtnState(btn, true);
-            announce(callbacks.rootEl, `Press again to confirm deleting ${titleText}`);
-            window.clearTimeout(armResetTimer);
-            armResetTimer = window.setTimeout(() => {
-              if (armedDeleteId === session.id) {
-                armedDeleteId = null;
-                if (btn instanceof HTMLElement && btn.isConnected) setDelBtnState(btn, false);
-              }
-            }, 4000);
-            return;
-          }
-          armedDeleteId = null;
-          window.clearTimeout(armResetTimer);
           callbacks.onDeleteSession(session.id);
         },
       },
@@ -360,13 +332,30 @@ export function createSidebar(container, store, api, bridge, callbacks) {
                 h("div", { className: "agent-project-cwd mono", text: wsLabel })
               )
             ),
-            h("button", {
-              type: "button",
-              className: "agent-project-add-chat",
-              title: `New chat in ${proj.name}`,
-              text: "+",
-              on: { click: () => callbacks.onCreateSession(proj.id) },
-            })
+            h(
+              "div",
+              { className: "agent-project-actions" },
+              h("button", {
+                type: "button",
+                className: "agent-project-add-chat",
+                title: `New chat in ${proj.name}`,
+                text: "+",
+                on: { click: () => callbacks.onCreateSession(proj.id) },
+              }),
+              h("button", {
+                type: "button",
+                className: "agent-project-del",
+                "aria-label": `Delete project ${proj.name}`,
+                title: `Delete project ${proj.name}`,
+                text: "×",
+                on: {
+                  click: (ev) => {
+                    ev.stopPropagation();
+                    callbacks.onDeleteProject?.(proj);
+                  },
+                },
+              })
+            )
           ),
           h("ul", { className: "agent-project-chats", hidden: isCollapsed }, chats.map((s) => buildSessionItemNode(s, state)))
         )
@@ -404,7 +393,6 @@ export function createSidebar(container, store, api, bridge, callbacks) {
       importer.update();
     },
     destroy() {
-      window.clearTimeout(armResetTimer);
       window.clearTimeout(searchDebounce);
       filterInput.removeEventListener("input", onFilterInput);
       importer.destroy();

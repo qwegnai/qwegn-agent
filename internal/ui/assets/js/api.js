@@ -137,8 +137,9 @@ export function createAgentApi(bridge = null) {
     });
   }
 
-  function deleteSession(sessionId) {
-    return requestJson("DELETE", `/v1/agent/sessions/${encodeURIComponent(sessionId)}`, undefined, {
+  function deleteSession(sessionId, confirm = false) {
+    const suffix = confirm ? "?confirm=true" : "";
+    return requestJson("DELETE", `/v1/agent/sessions/${encodeURIComponent(sessionId)}${suffix}`, undefined, {
       sessionId,
     });
   }

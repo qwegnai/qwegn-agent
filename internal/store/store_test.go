@@ -311,8 +311,10 @@ func TestBlobsGlobalDedupRangeAndSweepGC(t *testing.T) {
 	}
 
 	// Deleting s1 must NOT delete shared blob still referenced by s2!
-	if err := st.DeleteSession(ctx, s1.ID); err != nil {
+	if res, err := st.DeleteSession(ctx, s1.ID); err != nil {
 		t.Fatalf("delete s1: %v", err)
+	} else if res.SessionID != s1.ID {
+		t.Fatalf("delete s1 unexpected result: %+v", res)
 	}
 	mu.Lock()
 	now = now.Add(5 * time.Minute)
@@ -323,7 +325,7 @@ func TestBlobsGlobalDedupRangeAndSweepGC(t *testing.T) {
 	}
 
 	// Delete s2, then re-insert same blob content BEFORE sweep: ON CONFLICT refreshes created_at!
-	if err := st.DeleteSession(ctx, s2.ID); err != nil {
+	if _, err := st.DeleteSession(ctx, s2.ID); err != nil {
 		t.Fatalf("delete s2: %v", err)
 	}
 	if _, err := st.PutBlob(ctx, store.BlobPurposeToolOutput, "text/plain", "out.txt", payload); err != nil {

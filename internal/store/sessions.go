@@ -296,15 +296,46 @@ WHERE id = ?`,
 }
 
 // DeleteSession removes a session and cascades all child rows (messages, parts, tool_runs, approvals, rules, compactions).
-func (s *Store) DeleteSession(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?", id)
+func (s *Store) DeleteSession(ctx context.Context, id string) (DeleteSessionResult, error) {
+	var res DeleteSessionResult
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		var (
+			projectID     sql.NullString
+			workspacePath string
+		)
+		err := tx.QueryRowContext(ctx, "SELECT project_id, workspace_path FROM sessions WHERE id = ?", id).Scan(&projectID, &workspacePath)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("store: load session %s for delete: %w", id, err)
+		}
+
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?", id); err != nil {
+			return fmt.Errorf("store: delete session %s: %w", id, err)
+		}
+
+		res = DeleteSessionResult{
+			SessionID:     id,
+			ProjectID:     nullStringPtr(projectID),
+			WorkspacePath: workspacePath,
+		}
+		if res.ProjectID != nil && *res.ProjectID != "" {
+			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions WHERE project_id = ?", *res.ProjectID).Scan(&res.ProjectRemainingSessions); err != nil {
+				return fmt.Errorf("store: count remaining project sessions: %w", err)
+			}
+		}
+		unref, err := isWorkspaceUnreferencedTx(ctx, tx, workspacePath)
+		if err != nil {
+			return err
+		}
+		res.WorkspaceUnreferenced = unref
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("store: delete session %s: %w", id, err)
+		return DeleteSessionResult{}, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return res, nil
 }
 
 // ImportChats idempotently imports browser localStorage sessions and messages in one transaction.

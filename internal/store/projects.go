@@ -193,16 +193,115 @@ WHERE project_id = ? AND status NOT IN ('running','awaiting_approval')`,
 	return updated, nil
 }
 
-// DeleteProject deletes a project (linked sessions retain their history with project_id = NULL).
-func (s *Store) DeleteProject(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM projects WHERE id = ?", id)
+// ListProjectSessionIDs returns all session IDs belonging to projectID, or ErrNotFound if absent.
+func (s *Store) ListProjectSessionIDs(ctx context.Context, projectID string) ([]string, error) {
+	var exists int
+	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM projects WHERE id = ?", projectID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("store: check project %s: %w", projectID, err)
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT id FROM sessions WHERE project_id = ? ORDER BY id ASC", projectID)
 	if err != nil {
-		return fmt.Errorf("store: delete project %s: %w", id, err)
+		return nil, fmt.Errorf("store: list project sessions %s: %w", projectID, err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+	defer func() { _ = rows.Close() }()
+
+	ids := make([]string, 0)
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			return nil, fmt.Errorf("store: scan project session id: %w", err)
+		}
+		ids = append(ids, sid)
 	}
-	return nil
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate project sessions %s: %w", projectID, err)
+	}
+	return ids, nil
+}
+
+// DeleteProject deletes a project and cascades deletion to all linked sessions inside a transaction.
+func (s *Store) DeleteProject(ctx context.Context, id string) (DeleteProjectResult, error) {
+	var res DeleteProjectResult
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		var workspacePath string
+		if err := tx.QueryRowContext(ctx, "SELECT workspace_path FROM projects WHERE id = ?", id).Scan(&workspacePath); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("store: load project %s for delete: %w", id, err)
+		}
+
+		ids, err := loadProjectSessionIDsForDeleteTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE project_id = ?", id); err != nil {
+			return fmt.Errorf("store: delete project sessions %s: %w", id, err)
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM projects WHERE id = ?", id); err != nil {
+			return fmt.Errorf("store: delete project %s: %w", id, err)
+		}
+
+		unref, err := isWorkspaceUnreferencedTx(ctx, tx, workspacePath)
+		if err != nil {
+			return err
+		}
+		res = DeleteProjectResult{
+			ProjectID:             id,
+			WorkspacePath:         workspacePath,
+			DeletedSessionIDs:     ids,
+			WorkspaceUnreferenced: unref,
+		}
+		return nil
+	})
+	if err != nil {
+		return DeleteProjectResult{}, err
+	}
+	return res, nil
+}
+
+func loadProjectSessionIDsForDeleteTx(ctx context.Context, tx *sql.Tx, projectID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT id, status FROM sessions WHERE project_id = ? ORDER BY id ASC", projectID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list project sessions for delete: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	ids := make([]string, 0)
+	for rows.Next() {
+		var sid, status string
+		if err := rows.Scan(&sid, &status); err != nil {
+			return nil, fmt.Errorf("store: scan project session for delete: %w", err)
+		}
+		if SessionStatus(status) == SessionRunning || SessionStatus(status) == SessionAwaitingApproval {
+			return nil, fmt.Errorf("%w: project has active session %s", ErrConflict, sid)
+		}
+		ids = append(ids, sid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate project sessions for delete: %w", err)
+	}
+	return ids, nil
+}
+
+func isWorkspaceUnreferencedTx(ctx context.Context, tx *sql.Tx, workspacePath string) (bool, error) {
+	if strings.TrimSpace(workspacePath) == "" {
+		return false, nil
+	}
+	var count int
+	err := tx.QueryRowContext(ctx, `
+SELECT (SELECT COUNT(*) FROM projects WHERE workspace_path = ?)
+     + (SELECT COUNT(*) FROM sessions WHERE workspace_path = ?)`,
+		workspacePath, workspacePath,
+	).Scan(&count)
+	if err != nil {
+		return false, fmt.Errorf("store: count workspace references: %w", err)
+	}
+	return count == 0, nil
 }
 
 const projectSelectSQL = `

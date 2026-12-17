@@ -47,6 +47,7 @@ var (
 	_ loop.PolicyEvaluator      = (*policy.Evaluator)(nil)
 	_ loop.ToolExecutor         = (*tools.Registry)(nil)
 	_ server.SessionStore       = (*store.Store)(nil)
+	_ server.ProjectStore       = (*store.Store)(nil)
 	_ server.LoopController     = (*loop.Manager)(nil)
 	_ server.SettingsController = (*config.Manager)(nil)
 	_ server.EngineHealthClient = (*engine.Client)(nil)
@@ -498,21 +499,108 @@ func sweepExpiredScratchDirs(ctx context.Context, dataDir string, ttlDays int, s
 	if ttlDays <= 0 {
 		ttlDays = config.DefaultScratchTTLDays
 	}
+	cutoff := time.Now().UTC().Add(-time.Duration(ttlDays) * 24 * time.Hour)
 	scratchRoot := filepath.Join(dataDir, "scratch")
-	entries, err := os.ReadDir(scratchRoot)
+	if entries, err := os.ReadDir(scratchRoot); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() || entry.Name() == "projects" || !shouldSweepScratchEntry(ctx, entry, cutoff, st) {
+				continue
+			}
+			target := filepath.Join(scratchRoot, entry.Name())
+			if err := os.RemoveAll(target); err != nil {
+				logger.Warn("scratch TTL cleanup failed", "path", target, "err", err)
+			}
+		}
+	}
+	sweepExpiredProjectScratchDirs(ctx, dataDir, cutoff, st, logger)
+	sweepExpiredManagedWorkspaceDirs(ctx, dataDir, cutoff, st, logger)
+}
+
+func sweepExpiredProjectScratchDirs(ctx context.Context, dataDir string, cutoff time.Time, st *store.Store, logger *slog.Logger) {
+	projRoot := filepath.Join(dataDir, "scratch", "projects")
+	entries, err := os.ReadDir(projRoot)
 	if err != nil {
 		return
 	}
-	cutoff := time.Now().UTC().Add(-time.Duration(ttlDays) * 24 * time.Hour)
 	for _, entry := range entries {
-		if !entry.IsDir() || !shouldSweepScratchEntry(ctx, entry, cutoff, st) {
+		if !entry.IsDir() || !shouldSweepProjectEntry(ctx, entry, cutoff, st) {
 			continue
 		}
-		target := filepath.Join(scratchRoot, entry.Name())
+		target := filepath.Join(projRoot, entry.Name())
 		if err := os.RemoveAll(target); err != nil {
-			logger.Warn("scratch TTL cleanup failed", "path", target, "err", err)
+			logger.Warn("project scratch TTL cleanup failed", "path", target, "err", err)
 		}
 	}
+}
+
+func sweepExpiredManagedWorkspaceDirs(ctx context.Context, dataDir string, cutoff time.Time, st *store.Store, logger *slog.Logger) {
+	wsRoot := filepath.Join(dataDir, "workspaces")
+	entries, err := os.ReadDir(wsRoot)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !shouldSweepManagedWorkspaceEntry(ctx, entry, cutoff, st) {
+			continue
+		}
+		target := filepath.Join(wsRoot, entry.Name())
+		if err := os.RemoveAll(target); err != nil {
+			logger.Warn("managed workspace TTL cleanup failed", "path", target, "err", err)
+		}
+	}
+}
+
+func shouldSweepManagedWorkspaceEntry(ctx context.Context, entry os.DirEntry, cutoff time.Time, st *store.Store) bool {
+	if st != nil {
+		sweep, decided := checkManagedWorkspaceStore(ctx, entry.Name(), cutoff, st)
+		if decided {
+			return sweep
+		}
+	}
+	info, err := entry.Info()
+	if err != nil {
+		return false
+	}
+	return info.ModTime().Before(cutoff)
+}
+
+func checkManagedWorkspaceStore(ctx context.Context, id string, cutoff time.Time, st *store.Store) (sweep, decided bool) {
+	sess, err := st.GetSession(ctx, id)
+	if err == nil {
+		if sess.Status == store.SessionRunning || sess.Status == store.SessionAwaitingApproval {
+			return false, true
+		}
+		return sess.UpdatedAt.Before(cutoff), true
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return false, true
+	}
+
+	proj, err := st.GetProject(ctx, id)
+	if err == nil {
+		return proj.UpdatedAt.Before(cutoff), true
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return false, true
+	}
+	return false, false
+}
+
+func shouldSweepProjectEntry(ctx context.Context, entry os.DirEntry, cutoff time.Time, st *store.Store) bool {
+	if st != nil {
+		proj, err := st.GetProject(ctx, entry.Name())
+		if err == nil {
+			return proj.UpdatedAt.Before(cutoff)
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return false
+		}
+	}
+	info, err := entry.Info()
+	if err != nil {
+		return false
+	}
+	return info.ModTime().Before(cutoff)
 }
 
 func shouldSweepScratchEntry(ctx context.Context, entry os.DirEntry, cutoff time.Time, st *store.Store) bool {

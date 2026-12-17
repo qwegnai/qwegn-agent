@@ -550,6 +550,9 @@ func buildValidatedSessionPatch(
 }
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	if !requireDeleteConfirmation(w, r) {
+		return
+	}
 	id := r.PathValue("id")
 	if _, err := s.loop.StopSession(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -559,7 +562,8 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to stop active session run.", nil)
 		return
 	}
-	if err := s.store.DeleteSession(r.Context(), id); err != nil {
+	res, err := s.store.DeleteSession(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
 			return
@@ -568,12 +572,20 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.loop.DropSession(id)
+	if res.WorkspaceUnreferenced && res.WorkspacePath != "" {
+		s.loop.ReleaseWorkspaceLock(res.WorkspacePath)
+	}
 	s.removeSessionScratch(id)
+	if res.ProjectID != nil && *res.ProjectID != "" && res.ProjectRemainingSessions == 0 {
+		s.removeConfinedDataDirEntry([]string{"scratch", "projects"}, *res.ProjectID)
+	}
 	s.triggerAsyncBlobGC()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"deleted":    true,
-		"session_id": id,
+		"deleted":                   true,
+		"session_id":                id,
+		"workspace_unreferenced":    res.WorkspaceUnreferenced,
+		"working_directory_touched": false,
 	})
 }
 

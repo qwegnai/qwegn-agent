@@ -444,16 +444,59 @@ func isSessionIDByte(c byte) bool {
 	return c == '-' || c == '_'
 }
 
-func (s *Server) removeSessionScratch(sessionID string) {
-	if s.dataDir == "" || !isSafeSessionIDSegment(sessionID) {
-		return
+func requireDeleteConfirmation(w http.ResponseWriter, r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("confirm")), "true") {
+		return true
 	}
-	scratchRoot, err := os.OpenRoot(filepath.Join(s.dataDir, "scratch"))
+	writeAPIError(
+		w,
+		r,
+		http.StatusBadRequest,
+		"invalid_request_error",
+		"CONFIRMATION_REQUIRED",
+		"Explicit deletion confirmation required (?confirm=true).",
+		nil,
+	)
+	return false
+}
+
+// removeConfinedDataDirEntry removes only agent-owned entries strictly beneath s.dataDir
+// via os.OpenRoot, never touching any user working directory on disk.
+func (s *Server) removeConfinedDataDirEntry(subdirParts []string, leafID string) bool {
+	if s.dataDir == "" || !isSafeSessionIDSegment(leafID) {
+		return false
+	}
+	parts := make([]string, 0, 1+len(subdirParts))
+	parts = append(parts, s.dataDir)
+	parts = append(parts, subdirParts...)
+	baseDir := filepath.Join(parts...)
+
+	root, err := os.OpenRoot(baseDir)
 	if err != nil {
-		return
+		if !errors.Is(err, os.ErrNotExist) && s.logger != nil {
+			s.logger.Warn("open confined cleanup root failed", "dir", baseDir, "err", err)
+		}
+		return false
 	}
-	defer func() { _ = scratchRoot.Close() }()
-	_ = scratchRoot.RemoveAll(sessionID)
+	defer func() { _ = root.Close() }()
+
+	if err := root.RemoveAll(leafID); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if s.logger != nil {
+			s.logger.Warn("confined cleanup failed", "dir", baseDir, "id", leafID, "err", err)
+		}
+		return false
+	}
+	return true
+}
+
+func (s *Server) removeSessionScratch(sessionID string) {
+	s.removeConfinedDataDirEntry([]string{"scratch"}, sessionID)
+	s.removeConfinedDataDirEntry([]string{"workspaces"}, sessionID)
+}
+
+func (s *Server) removeProjectScratchAndWorkspace(projectID string) {
+	s.removeConfinedDataDirEntry([]string{"scratch", "projects"}, projectID)
+	s.removeConfinedDataDirEntry([]string{"workspaces"}, projectID)
 }
 
 func (s *Server) triggerAsyncBlobGC() {

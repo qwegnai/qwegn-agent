@@ -5,6 +5,7 @@
  */
 
 import { createAgentApi } from "./js/api.js";
+import { createConfirmDeleteDialog } from "./js/components/confirm-delete-dialog.js";
 import { createContextMeter } from "./js/components/context-meter.js";
 import { createSettingsDrawer } from "./js/components/settings-drawer.js";
 import { createSidebar } from "./js/components/sidebar.js";
@@ -45,18 +46,8 @@ export function mountAgentApp(rootEl, bridge = {}) {
   let unsubStore = null;
 
   // Build root layout slots.
-  const livePolite = h("p", {
-    id: "agent-live-polite",
-    className: "sr-only",
-    "aria-live": "polite",
-    "aria-atomic": "true",
-  });
-  const liveAssertive = h("p", {
-    id: "agent-live-assertive",
-    className: "sr-only",
-    role: "alert",
-    "aria-atomic": "true",
-  });
+  const livePolite = h("p", { id: "agent-live-polite", className: "sr-only", "aria-live": "polite", "aria-atomic": "true" });
+  const liveAssertive = h("p", { id: "agent-live-assertive", className: "sr-only", role: "alert", "aria-atomic": "true" });
 
   const statusSlot = h("div", { className: "agent-status-slot" });
   const sidebarSlot = h("div", { className: "agent-sidebar-slot" });
@@ -65,19 +56,14 @@ export function mountAgentApp(rootEl, bridge = {}) {
   const transcriptSlot = h("div", { className: "agent-transcript-slot" });
   const settingsSlot = h("div", { className: "agent-settings-slot" });
 
-  const mainPanel = h(
-    "section",
-    { className: "card-panel agent-main", "aria-labelledby": "agent-main-heading" },
-    workspaceSlot,
-    contextSlot,
-    transcriptSlot
-  );
+  const mainPanel = h("section", { className: "card-panel agent-main", "aria-labelledby": "agent-main-heading" }, workspaceSlot, contextSlot, transcriptSlot);
 
   const bodyGrid = h("div", { className: "agent-body-grid" }, sidebarSlot, mainPanel);
   rootEl.replaceChildren(livePolite, liveAssertive, statusSlot, bodyGrid, settingsSlot);
 
   const cleanupPlatform = initPlatformEnhancements(rootEl);
   const toolDialogs = createToolDialogs(rootEl, store, api, bridge);
+  const confirmDelete = createConfirmDeleteDialog(rootEl);
 
   function closeStreamOnly() {
     sseStreamHealthy = false;
@@ -227,20 +213,40 @@ export function mountAgentApp(rootEl, bridge = {}) {
     }
   }
 
-  async function deleteSessionById(sessionId) {
+  async function deleteEntity(kind, item) {
+    const isProj = kind === "project";
+    const id = isProj ? item?.id : item;
+    if (!id) return;
+    const st = store.getState();
+    const sess = isProj ? null : st.sessions.find((s) => s.id === id);
+    const sessionCount = isProj ? st.sessions.filter((s) => s.project_id === id).length : 0;
+    const ok = await confirmDelete.confirm({
+      kind,
+      name: isProj ? item.name || "Untitled project" : sess?.title || "Untitled session",
+      workspacePath: isProj ? item.workspace_root || "" : sess?.workspace_root || "",
+      sessionCount,
+    });
+    if (!ok) return;
     try {
-      const wasActive = store.getState().activeSessionId === sessionId;
+      const wasActive = isProj ? st.activeSession?.project_id === id : st.activeSessionId === id;
       if (wasActive) closeStreamOnly();
-      await api.deleteSession(sessionId);
-      if (destroyed) return;
-      store.removeSession(sessionId);
-      announce(rootEl, "Session deleted");
+      if (isProj) {
+        const resp = await api.deleteProject(id, true);
+        if (destroyed) return;
+        store.removeProject(id, resp?.deleted_session_ids || []);
+        announce(rootEl, `Project ${item.name || ""} deleted`);
+      } else {
+        await api.deleteSession(id, true);
+        if (destroyed) return;
+        store.removeSession(id);
+        announce(rootEl, "Session deleted");
+      }
       if (wasActive) {
         const next = store.getState().sessions[0];
         if (next) await hydrateAndSubscribe(next.id);
       }
     } catch (err) {
-      bridge?.showToast?.(err?.message || "Failed to delete session.", true);
+      bridge?.showToast?.(err?.message || `Failed to delete ${isProj ? "project" : "session"}.`, true);
     }
   }
 
@@ -314,7 +320,8 @@ export function mountAgentApp(rootEl, bridge = {}) {
     rootEl,
     onSelectSession: (id) => hydrateAndSubscribe(id),
     onCreateSession: (projectId = "") => createNewSession(projectId ? { project_id: projectId } : {}),
-    onDeleteSession: (id) => deleteSessionById(id),
+    onDeleteSession: (id) => deleteEntity("session", id),
+    onDeleteProject: (proj) => deleteEntity("project", proj),
     onRemoteFilter: (q) => refreshSessions(false, { q }),
     onLoadMore: () => {
       const cursor = store.getState().nextCursor;
@@ -433,6 +440,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
       transcript.destroy();
       settingsDrawer.destroy();
       toolDialogs.destroy();
+      confirmDelete.destroy();
       cleanupPlatform();
       rootEl.replaceChildren();
     },

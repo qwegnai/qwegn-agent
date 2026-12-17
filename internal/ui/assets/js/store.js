@@ -3,7 +3,7 @@
  * and deterministic reducers for all 17 /v1/agent/sessions/:id/events SSE event types.
  */
 
-import { appendLiveOutput } from "./store-live.js";
+import { appendLiveOutput, rebuildRecentWorkspaces } from "./store-live.js";
 
 const MAX_WARNINGS = 8;
 
@@ -417,9 +417,7 @@ export function createAgentStore() {
     setProjects(projects) {
       state.projects = Array.isArray(projects) ? projects.slice() : [];
       for (const p of state.projects) if (p.workspace_root) rememberWorkspace(p.workspace_root);
-      if (!state.activeProjectId && state.projects.length > 0) {
-        state.activeProjectId = state.projects[0].id;
-      }
+      if (!state.activeProjectId && state.projects.length > 0) state.activeProjectId = state.projects[0].id;
       emit("projects");
     },
     upsertProject(project) {
@@ -430,23 +428,27 @@ export function createAgentStore() {
       if (project.workspace_root) rememberWorkspace(project.workspace_root);
       emit("projects");
     },
-    removeProject(projectId) {
+    removeProject(projectId, deletedSessionIds = []) {
+      const deletedSet = new Set(Array.isArray(deletedSessionIds) ? deletedSessionIds : []);
+      const activeDeleted = state.activeSessionId && (deletedSet.has(state.activeSessionId) || state.activeSession?.project_id === projectId);
       state.projects = state.projects.filter((p) => p.id !== projectId);
+      state.sessions = state.sessions.filter((s) => s.project_id !== projectId && !deletedSet.has(s.id));
       if (state.activeProjectId === projectId) state.activeProjectId = state.projects[0]?.id || null;
+      if (activeDeleted) clearActiveSession();
+      const wsChanged = rebuildRecentWorkspaces(state);
       emit("projects");
+      emit("sessions");
+      if (activeDeleted) emit("session");
+      if (wsChanged) emit("workspace");
     },
-    setActiveProjectId(projectId) {
-      state.activeProjectId = projectId || null;
-      emit("projects");
-    },
+    setActiveProjectId(projectId) { state.activeProjectId = projectId || null; emit("projects"); },
     setPresets(presets) { state.presets = Array.isArray(presets) ? presets.slice() : []; emit("catalog"); },
     setSkills(skills) { state.skills = Array.isArray(skills) ? skills.slice() : []; emit("catalog"); },
     setMcpServers(servers) { state.mcpServers = Array.isArray(servers) ? servers.slice() : []; emit("mcp"); },
     upsertMcpServer(server) {
       if (!server?.id) return;
       const idx = state.mcpServers.findIndex((s) => s.id === server.id || s.name === server.name);
-      if (idx >= 0) state.mcpServers[idx] = server;
-      else state.mcpServers.push(server);
+      if (idx >= 0) state.mcpServers[idx] = server; else state.mcpServers.push(server);
       emit("mcp");
     },
     upsertSessionSummary,
@@ -454,8 +456,10 @@ export function createAgentStore() {
       const wasActive = state.activeSessionId === sessionId;
       state.sessions = state.sessions.filter((s) => s.id !== sessionId);
       if (wasActive) clearActiveSession();
+      const wsChanged = rebuildRecentWorkspaces(state);
       emit("sessions");
       if (wasActive) emit("session");
+      if (wsChanged) emit("workspace");
     },
     hydrateSessionDetail,
     setFilterQuery(q) { state.filterQuery = String(q || ""); emit("filter"); },

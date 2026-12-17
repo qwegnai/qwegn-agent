@@ -8,8 +8,8 @@ export function createCatalogApiMethods(requestJson) {
     createProject: (payload = {}) => requestJson("POST", "/v1/agent/projects", payload),
     patchProject: (projectId, patch = {}) =>
       requestJson("PATCH", `/v1/agent/projects/${encodeURIComponent(projectId)}`, patch),
-    deleteProject: (projectId) =>
-      requestJson("DELETE", `/v1/agent/projects/${encodeURIComponent(projectId)}`),
+    deleteProject: (projectId, confirm = false) =>
+      requestJson("DELETE", `/v1/agent/projects/${encodeURIComponent(projectId)}${confirm ? "?confirm=true" : ""}`),
     listPresets: () => requestJson("GET", "/v1/agent/presets"),
     listSkills: (workspace = "") =>
       requestJson("GET", `/v1/agent/skills${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`),

@@ -42,3 +42,21 @@ export function appendLiveOutput(prev, chunk, serverTruncated) {
   entry.text = `${utf8Decoder.decode(entry.headBytes)}\n… [${formatBytes(omitted)} omitted — open View Full Output] …\n${utf8Decoder.decode(entry.tailBytes)}`;
   return entry;
 }
+
+export function rebuildRecentWorkspaces(state) {
+  const seen = new Set();
+  const next = [];
+  const add = (p) => {
+    const clean = String(p || "").trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      next.push(clean);
+    }
+  };
+  for (const p of state.projects) add(p.workspace_root);
+  for (const s of state.sessions) add(s.workspace_root);
+  for (const r of state.settings?.locked?.allowed_workspace_roots || []) add(r);
+  const prev = state.recentWorkspaces;
+  state.recentWorkspaces = next.slice(0, 16);
+  return prev.length !== state.recentWorkspaces.length || prev.some((v, i) => v !== state.recentWorkspaces[i]);
+}

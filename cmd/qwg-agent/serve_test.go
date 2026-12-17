@@ -178,18 +178,23 @@ func TestSweepExpiredScratchDirs(t *testing.T) {
 	orphanOld := filepath.Join(dataDir, "scratch", store.NewID())
 	orphanFresh := filepath.Join(dataDir, "scratch", store.NewID())
 	activeDir := filepath.Join(dataDir, "scratch", activeSess.ID)
-	for _, d := range []string{orphanOld, orphanFresh, activeDir} {
+	proj, err := st.CreateProject(t.Context(), store.Project{Name: "active-proj"})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	activeProjScratch := filepath.Join(dataDir, "scratch", "projects", proj.ID)
+	orphanProjScratch := filepath.Join(dataDir, "scratch", "projects", store.NewID())
+	for _, d := range []string{orphanOld, orphanFresh, activeDir, activeProjScratch, orphanProjScratch} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("MkdirAll %s: %v", d, err)
 		}
 	}
 
 	oldTime := time.Now().Add(-10 * 24 * time.Hour)
-	if err := os.Chtimes(orphanOld, oldTime, oldTime); err != nil {
-		t.Fatalf("Chtimes orphanOld: %v", err)
-	}
-	if err := os.Chtimes(activeDir, oldTime, oldTime); err != nil {
-		t.Fatalf("Chtimes activeDir: %v", err)
+	for _, d := range []string{orphanOld, activeDir, orphanProjScratch} {
+		if err := os.Chtimes(d, oldTime, oldTime); err != nil {
+			t.Fatalf("Chtimes %s: %v", d, err)
+		}
 	}
 
 	sweepExpiredScratchDirs(t.Context(), dataDir, 7, st, slog.New(slog.DiscardHandler))
@@ -202,6 +207,12 @@ func TestSweepExpiredScratchDirs(t *testing.T) {
 	}
 	if _, err := os.Stat(activeDir); err != nil {
 		t.Errorf("expected active session scratch dir kept, stat err = %v", err)
+	}
+	if _, err := os.Stat(orphanProjScratch); !os.IsNotExist(err) {
+		t.Errorf("expected old orphan project scratch dir swept, stat err = %v", err)
+	}
+	if _, err := os.Stat(activeProjScratch); err != nil {
+		t.Errorf("expected active project scratch dir kept, stat err = %v", err)
 	}
 }
 

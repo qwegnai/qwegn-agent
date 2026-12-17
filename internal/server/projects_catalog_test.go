@@ -113,3 +113,158 @@ func TestProjectsPresetsSkillsMCPAndMentionsRoutes(t *testing.T) {
 		t.Fatalf("unexpected files mention response: %d %+v", fResp.StatusCode, fOut.Files)
 	}
 }
+
+func TestDeleteProjectAndSessionCleanupPreservesWorkingDirectory(t *testing.T) {
+	t.Parallel()
+	env := newServerTestEnv(t, 4)
+
+	ws := env.wsDir
+	mainFile := filepath.Join(ws, "main.go")
+	subFile := filepath.Join(ws, "sub", "keep.txt")
+	if err := os.MkdirAll(filepath.Dir(subFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mainFile, []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subFile, []byte("do not delete\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	createProj := func(name string) string {
+		body, _ := json.Marshal(map[string]any{"name": name, "workspace_root": ws})
+		resp := env.doReq(t, http.MethodPost, "/v1/agent/projects", string(body), nil)
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create project %s status = %d", name, resp.StatusCode)
+		}
+		var out struct {
+			Project map[string]any `json:"project"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		id, _ := out.Project["id"].(string)
+		return id
+	}
+	createSess := func(projID, title string) string {
+		body, _ := json.Marshal(map[string]any{"project_id": projID, "title": title})
+		resp := env.doReq(t, http.MethodPost, "/v1/agent/sessions", string(body), nil)
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create session %s status = %d", title, resp.StatusCode)
+		}
+		var out struct {
+			Session map[string]any `json:"session"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		id, _ := out.Session["id"].(string)
+		return id
+	}
+
+	projA := createProj("proj-a")
+	projB := createProj("proj-b")
+	sessA1 := createSess(projA, "A1")
+	sessA2 := createSess(projA, "A2")
+	sessB1 := createSess(projB, "B1")
+
+	for _, dir := range []string{
+		filepath.Join(env.dataDir, "scratch", sessA1, "env", "tmp"),
+		filepath.Join(env.dataDir, "scratch", sessA2, "env", "tmp"),
+		filepath.Join(env.dataDir, "scratch", sessB1, "env", "tmp"),
+		filepath.Join(env.dataDir, "scratch", "projects", projA),
+		filepath.Join(env.dataDir, "scratch", "projects", projB),
+		filepath.Join(env.dataDir, "workspaces", projA),
+		filepath.Join(env.dataDir, "workspaces", projB),
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "marker"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Missing ?confirm=true must be rejected with 400 CONFIRMATION_REQUIRED and delete nothing.
+	unconfResp := env.doReq(t, http.MethodDelete, "/v1/agent/projects/"+projA, "", nil)
+	_ = unconfResp.Body.Close()
+	if unconfResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 without ?confirm=true, got %d", unconfResp.StatusCode)
+	}
+	if _, err := env.st.GetProject(t.Context(), projA); err != nil {
+		t.Fatalf("project A should remain after unconfirmed delete: %v", err)
+	}
+
+	// Delete Project A with ?confirm=true -> deletes projA, sessA1, sessA2, and their scratch/workspaces,
+	// while keeping projB's scratch and leaving wsDir files untouched.
+	delAResp := env.doReq(t, http.MethodDelete, "/v1/agent/projects/"+projA+"?confirm=true", "", nil)
+	var delAOut struct {
+		Deleted                 bool     `json:"deleted"`
+		ProjectID               string   `json:"project_id"`
+		DeletedSessionIDs       []string `json:"deleted_session_ids"`
+		WorkspaceUnreferenced   bool     `json:"workspace_unreferenced"`
+		WorkingDirectoryTouched bool     `json:"working_directory_touched"`
+	}
+	_ = json.NewDecoder(delAResp.Body).Decode(&delAOut)
+	_ = delAResp.Body.Close()
+	if delAResp.StatusCode != http.StatusOK || !delAOut.Deleted || delAOut.WorkspaceUnreferenced || delAOut.WorkingDirectoryTouched || len(delAOut.DeletedSessionIDs) != 2 {
+		t.Fatalf("unexpected project A delete response: status=%d body=%+v", delAResp.StatusCode, delAOut)
+	}
+
+	for _, gone := range []string{
+		filepath.Join(env.dataDir, "scratch", sessA1),
+		filepath.Join(env.dataDir, "scratch", sessA2),
+		filepath.Join(env.dataDir, "scratch", "projects", projA),
+		filepath.Join(env.dataDir, "workspaces", projA),
+	} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("expected %s removed, stat err=%v", gone, err)
+		}
+	}
+	for _, kept := range []string{
+		filepath.Join(env.dataDir, "scratch", sessB1),
+		filepath.Join(env.dataDir, "scratch", "projects", projB),
+		filepath.Join(env.dataDir, "workspaces", projB),
+	} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Errorf("expected projB path %s preserved: %v", kept, err)
+		}
+	}
+
+	// Delete last session of Project B -> cleans session scratch + project scratch, keeps working directory untouched.
+	delB1Resp := env.doReq(t, http.MethodDelete, "/v1/agent/sessions/"+sessB1+"?confirm=true", "", nil)
+	_ = delB1Resp.Body.Close()
+	if delB1Resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete sessB1 status = %d", delB1Resp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(env.dataDir, "scratch", "projects", projB)); !os.IsNotExist(err) {
+		t.Errorf("expected projB scratch removed after last session delete, stat err=%v", err)
+	}
+
+	// Delete Project B -> workspace becomes unreferenced and lock is released.
+	delBResp := env.doReq(t, http.MethodDelete, "/v1/agent/projects/"+projB+"?confirm=true", "", nil)
+	var delBOut struct {
+		WorkspaceUnreferenced bool `json:"workspace_unreferenced"`
+	}
+	_ = json.NewDecoder(delBResp.Body).Decode(&delBOut)
+	_ = delBResp.Body.Close()
+	if delBResp.StatusCode != http.StatusOK || !delBOut.WorkspaceUnreferenced {
+		t.Fatalf("expected projB delete 200 with workspace_unreferenced=true, got %d %+v", delBResp.StatusCode, delBOut)
+	}
+	if _, err := os.Stat(filepath.Join(env.dataDir, "workspaces", projB)); !os.IsNotExist(err) {
+		t.Errorf("expected projB managed workspace removed, stat err=%v", err)
+	}
+
+	env.lp.mu.Lock()
+	released := append([]string(nil), env.lp.releasedWorkspaces...)
+	env.lp.mu.Unlock()
+	if len(released) != 1 || released[0] != ws {
+		t.Fatalf("expected ReleaseWorkspaceLock once for %q, got %v", ws, released)
+	}
+
+	// Working directory and all files inside it must be completely untouched.
+	if got, err := os.ReadFile(mainFile); err != nil || string(got) != "package main\n" {
+		t.Fatalf("working directory main.go altered/missing: %q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(subFile); err != nil || string(got) != "do not delete\n" {
+		t.Fatalf("working directory sub/keep.txt altered/missing: %q err=%v", string(got), err)
+	}
+}

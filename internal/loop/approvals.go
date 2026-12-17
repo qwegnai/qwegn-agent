@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -140,6 +141,24 @@ func (m *Manager) workspaceLock(workspacePath string) *sync.Mutex {
 	mu := &sync.Mutex{}
 	m.wsLocks[key] = mu
 	return mu
+}
+
+// ReleaseWorkspaceLock removes an idle per-workspace mutex when no remaining session or project references workspacePath.
+func (m *Manager) ReleaseWorkspaceLock(workspacePath string) {
+	if strings.TrimSpace(workspacePath) == "" {
+		return
+	}
+	key := filepath.Clean(workspacePath)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mu, ok := m.wsLocks[key]
+	if !ok {
+		return
+	}
+	if mu.TryLock() {
+		delete(m.wsLocks, key)
+		mu.Unlock()
+	}
 }
 
 func (m *Manager) approvalEligibility(view store.ApprovalView) (bool, string) {

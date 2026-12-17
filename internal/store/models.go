@@ -165,6 +165,23 @@ type ProjectSummary struct {
 	SessionCount int
 }
 
+// DeleteSessionResult summarizes metadata freed when deleting a session.
+type DeleteSessionResult struct {
+	SessionID                string
+	ProjectID                *string
+	WorkspacePath            string
+	ProjectRemainingSessions int
+	WorkspaceUnreferenced    bool
+}
+
+// DeleteProjectResult summarizes metadata and sessions freed when deleting a project.
+type DeleteProjectResult struct {
+	ProjectID             string
+	WorkspacePath         string
+	DeletedSessionIDs     []string
+	WorkspaceUnreferenced bool
+}
+
 // Session maps 1:1 to the sessions SQLite table.
 type Session struct {
 	ID                   string
