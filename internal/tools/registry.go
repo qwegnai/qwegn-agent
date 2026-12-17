@@ -196,7 +196,7 @@ func readFileToolDef() engine.ToolDef {
 		Type: "function",
 		Function: engine.ToolFunction{
 			Name:        "read_file",
-			Description: "Read UTF-8 text lines from a workspace file (capped at 400 lines / 32 KiB) or from a session-owned output blob_id.",
+			Description: "Read UTF-8 text lines from a workspace file (capped at 400 lines / 32 KiB), list a workspace directory (honoring .gitignore; use '.' for root), or read from a session-owned output blob_id.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"Relative path inside workspace"},"blob_id":{"type":"string","description":"64-hex SHA-256 of a session-owned tool output blob"},"offset_line":{"type":"integer","minimum":1},"limit_lines":{"type":"integer","minimum":1,"maximum":400}},"additionalProperties":false}`),
 		},
 	}
@@ -207,8 +207,8 @@ func searchFilesToolDef() engine.ToolDef {
 		Type: "function",
 		Function: engine.ToolFunction{
 			Name:        "search_files",
-			Description: "Search workspace files using regex or literal matching while honoring .gitignore and skipping binary files (max 100 matches / 32 KiB).",
-			Parameters:  json.RawMessage(`{"type":"object","required":["pattern"],"properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"literal":{"type":"boolean"},"case_insensitive":{"type":"boolean"},"max_results":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}`),
+			Description: "Search file contents (mode='content') or list matching workspace file paths (mode='files') using .gitignore rules and optional glob/regex filtering.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"mode":{"type":"string","enum":["content","files"],"description":"'content' (default when pattern is set) searches inside files; 'files' lists matching relative file paths without reading file contents"},"pattern":{"type":"string","description":"Regex or literal pattern (matched against file lines in 'content' mode, or relative paths in 'files' mode)"},"path":{"type":"string"},"glob":{"type":"string","description":"Filename or relative path glob (supports ** in path globs)"},"literal":{"type":"boolean"},"case_insensitive":{"type":"boolean"},"max_results":{"type":"integer","minimum":1,"maximum":200}},"additionalProperties":false}`),
 		},
 	}
 }
@@ -218,8 +218,8 @@ func editFileToolDef() engine.ToolDef {
 		Type: "function",
 		Function: engine.ToolFunction{
 			Name:        "edit_file",
-			Description: "Create, modify (exact target replacement), or delete a workspace file with atomic write and hash-checked Undo support.",
-			Parameters:  json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"action":{"type":"string","enum":["modify","create","delete"],"description":"Operation: 'modify' (default), 'create' (new file; put full file contents in 'replacement'), or 'delete'"},"target":{"type":"string","description":"Exact text to replace when action is 'modify' (unused for 'create')"},"replacement":{"type":"string","description":"Replacement text for 'modify', or full file content when action is 'create'"},"replace_all":{"type":"boolean"}},"additionalProperties":false}`),
+			Description: "Create, modify (single exact replacement or atomic multi-hunk edits[]), or delete a workspace file with atomic write and hash-checked Undo support.",
+			Parameters:  json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"action":{"type":"string","enum":["modify","create","delete"],"description":"Operation: 'modify' (default), 'create' (new file; put full file contents in 'replacement'), or 'delete'"},"target":{"type":"string","description":"Exact text to replace for single-hunk 'modify' (unused for 'create' or when 'edits' is set)"},"replacement":{"type":"string","description":"Replacement text for single-hunk 'modify', or full file content when action is 'create'"},"replace_all":{"type":"boolean"},"edits":{"type":"array","minItems":1,"description":"Atomic multi-hunk replacements against the original file for action='modify'","items":{"type":"object","required":["target"],"properties":{"target":{"type":"string"},"replacement":{"type":"string"},"replace_all":{"type":"boolean"}},"additionalProperties":false}},"expected_sha256":{"type":"string","description":"Optional 64-hex SHA-256 guard against concurrent modification before modify/delete"}},"additionalProperties":false}`),
 		},
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"sort"
 	"strings"
 
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
@@ -20,12 +21,20 @@ import (
 
 const maxEditableFileBytes = 8 * 1024 * 1024
 
-type editFileArgs struct {
-	Path        string `json:"path"`
-	Action      string `json:"action"` // "modify" (default), "create", "delete"
+type editHunk struct {
 	Target      string `json:"target"`
 	Replacement string `json:"replacement"`
 	ReplaceAll  bool   `json:"replace_all"`
+}
+
+type editFileArgs struct {
+	Path           string     `json:"path"`
+	Action         string     `json:"action"` // "modify" (default), "create", "delete"
+	Target         string     `json:"target"`
+	Replacement    string     `json:"replacement"`
+	ReplaceAll     bool       `json:"replace_all"`
+	Edits          []editHunk `json:"edits"`
+	ExpectedSHA256 string     `json:"expected_sha256"`
 }
 
 func executeEditFile(ctx context.Context, env ExecEnv, blobs BlobStore, rawArgs json.RawMessage) (Output, error) {
@@ -62,6 +71,12 @@ func executeEditFile(ctx context.Context, env ExecEnv, blobs BlobStore, rawArgs 
 }
 
 func applyCreate(ctx context.Context, root *os.Root, blobs BlobStore, args editFileArgs) (Output, error) {
+	if len(args.Edits) > 0 {
+		return Output{}, fmt.Errorf("%w: edit_file create does not accept edits[]", ErrInvalidArgs)
+	}
+	if args.ExpectedSHA256 != "" {
+		return Output{}, fmt.Errorf("%w: edit_file create does not accept expected_sha256", ErrInvalidArgs)
+	}
 	clean, err := ensureParentDirsNoSymlinks(root, args.Path)
 	if err != nil {
 		return Output{}, err
@@ -103,8 +118,9 @@ func applyModify(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 	if err != nil {
 		return Output{}, err
 	}
-	if args.Target == "" {
-		return Output{}, fmt.Errorf("%w: edit_file modify requires non-empty target", ErrInvalidArgs)
+	hunks, err := resolveModifyHunks(args)
+	if err != nil {
+		return Output{}, err
 	}
 
 	oldBytes, perm, err := readRegularFileInRoot(root, clean)
@@ -114,21 +130,14 @@ func applyModify(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 	if looksBinary(oldBytes) {
 		return Output{}, fmt.Errorf("%w: refusing to text-edit binary file %q", ErrBinaryFile, clean)
 	}
+	if err := verifyExpectedSHA256(clean, args.ExpectedSHA256, oldBytes); err != nil {
+		return Output{}, err
+	}
 
 	oldText := string(oldBytes)
-	count := strings.Count(oldText, args.Target)
-	if count == 0 {
-		return Output{}, fmt.Errorf("%w: target text not found in %q", ErrInvalidArgs, clean)
-	}
-	if count > 1 && !args.ReplaceAll {
-		return Output{}, fmt.Errorf("%w: target text matched %d times in %q; provide more context or set replace_all=true", ErrInvalidArgs, count, clean)
-	}
-
-	var newText string
-	if args.ReplaceAll {
-		newText = strings.ReplaceAll(oldText, args.Target, args.Replacement)
-	} else {
-		newText = strings.Replace(oldText, args.Target, args.Replacement, 1)
+	newText, err := applyModifyHunks(clean, oldText, hunks)
+	if err != nil {
+		return Output{}, err
 	}
 	newBytes := []byte(newText)
 
@@ -158,13 +167,138 @@ func applyModify(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 	}, nil
 }
 
+type editSpan struct {
+	start       int
+	end         int
+	replacement string
+}
+
+func resolveModifyHunks(args editFileArgs) ([]editHunk, error) {
+	if len(args.Edits) > 0 {
+		if args.Target != "" || args.Replacement != "" || args.ReplaceAll {
+			return nil, fmt.Errorf("%w: edit_file modify cannot mix top-level target/replacement with edits[]", ErrInvalidArgs)
+		}
+		for i, h := range args.Edits {
+			if h.Target == "" {
+				return nil, fmt.Errorf("%w: edit_file edits[%d] requires non-empty target", ErrInvalidArgs, i)
+			}
+		}
+		return args.Edits, nil
+	}
+	if args.Target == "" {
+		return nil, fmt.Errorf("%w: edit_file modify requires non-empty target or edits", ErrInvalidArgs)
+	}
+	return []editHunk{{Target: args.Target, Replacement: args.Replacement, ReplaceAll: args.ReplaceAll}}, nil
+}
+
+func verifyExpectedSHA256(clean, expected string, actualBytes []byte) error {
+	if expected == "" {
+		return nil
+	}
+	norm := strings.ToLower(strings.TrimSpace(expected))
+	if !store.ValidateSHA256(norm) {
+		return fmt.Errorf("%w: invalid expected_sha256 %q", ErrInvalidArgs, expected)
+	}
+	sum := sha256.Sum256(actualBytes)
+	actual := hex.EncodeToString(sum[:])
+	if actual != norm {
+		return &UndoDriftError{
+			RelPath:        clean,
+			ExpectedSHA256: norm,
+			ActualSHA256:   actual,
+		}
+	}
+	return nil
+}
+
+func applyModifyHunks(clean, oldText string, hunks []editHunk) (string, error) {
+	multi := len(hunks) > 1
+	var spans []editSpan
+	var errs []string
+	for i, h := range hunks {
+		matched, errMsg := collectHunkSpans(clean, oldText, i, multi, h)
+		if errMsg != "" {
+			errs = append(errs, errMsg)
+			continue
+		}
+		spans = append(spans, matched...)
+	}
+	if len(errs) > 0 {
+		return "", fmt.Errorf("%w: %s", ErrInvalidArgs, strings.Join(errs, "; "))
+	}
+
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end < spans[j].end
+	})
+	for i := 1; i < len(spans); i++ {
+		if spans[i].start < spans[i-1].end {
+			return "", fmt.Errorf("%w: overlapping edit hunks in %q", ErrInvalidArgs, clean)
+		}
+	}
+
+	var sb strings.Builder
+	cursor := 0
+	for _, sp := range spans {
+		sb.WriteString(oldText[cursor:sp.start])
+		sb.WriteString(sp.replacement)
+		cursor = sp.end
+	}
+	sb.WriteString(oldText[cursor:])
+	return sb.String(), nil
+}
+
+func collectHunkSpans(clean, oldText string, idx int, multi bool, h editHunk) ([]editSpan, string) {
+	prefix := ""
+	if multi {
+		prefix = fmt.Sprintf("hunk %d: ", idx+1)
+	}
+	positions := findAllTargetOffsets(oldText, h.Target)
+	if len(positions) == 0 {
+		return nil, fmt.Sprintf("%starget text not found in %q", prefix, clean)
+	}
+	if len(positions) > 1 && !h.ReplaceAll {
+		return nil, fmt.Sprintf("%starget text matched %d times in %q; provide more context or set replace_all=true", prefix, len(positions), clean)
+	}
+	if !h.ReplaceAll {
+		positions = positions[:1]
+	}
+	out := make([]editSpan, len(positions))
+	for i, start := range positions {
+		out[i] = editSpan{start: start, end: start + len(h.Target), replacement: h.Replacement}
+	}
+	return out, ""
+}
+
+func findAllTargetOffsets(haystack, needle string) []int {
+	var offsets []int
+	from := 0
+	for {
+		idx := strings.Index(haystack[from:], needle)
+		if idx < 0 {
+			return offsets
+		}
+		start := from + idx
+		offsets = append(offsets, start)
+		from = start + len(needle)
+	}
+}
+
 func applyDelete(ctx context.Context, root *os.Root, blobs BlobStore, args editFileArgs) (Output, error) {
+	if len(args.Edits) > 0 {
+		return Output{}, fmt.Errorf("%w: edit_file delete does not accept edits[]", ErrInvalidArgs)
+	}
 	clean, err := sandbox.VerifyNoSymlinkComponents(root, args.Path, false)
 	if err != nil {
 		return Output{}, err
 	}
 	oldBytes, _, err := readRegularFileInRoot(root, clean)
 	if err != nil {
+		return Output{}, err
+	}
+	if err := verifyExpectedSHA256(clean, args.ExpectedSHA256, oldBytes); err != nil {
 		return Output{}, err
 	}
 

@@ -17,9 +17,13 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 )
 
-const maxSearchFileBytes = 2 * 1024 * 1024
+const (
+	maxSearchFileBytes   = 2 * 1024 * 1024
+	maxSearchFileResults = 200
+)
 
 type searchFilesArgs struct {
+	Mode            string `json:"mode"`
 	Pattern         string `json:"pattern"`
 	Path            string `json:"path"`
 	Glob            string `json:"glob"`
@@ -40,21 +44,27 @@ func executeSearchFiles(ctx context.Context, env ExecEnv, rawArgs json.RawMessag
 		return Output{}, ErrNoWorkspace
 	}
 
-	re, err := compileSearchPattern(args)
+	mode, err := resolveSearchMode(args)
 	if err != nil {
 		return Output{}, err
 	}
-	maxMatches := args.MaxResults
-	if maxMatches <= 0 || maxMatches > MaxSearchMatches {
-		maxMatches = MaxSearchMatches
+	if err := validateFileGlob(args.Glob); err != nil {
+		return Output{}, err
 	}
+	re, err := compileOptionalSearchPattern(args)
+	if err != nil {
+		return Output{}, err
+	}
+	filesOnly := mode == "files"
+	maxMatches := resolveMaxSearchResults(args.MaxResults, filesOnly)
 
 	root := env.Jail.WorkspaceRoot()
 	state := &searchState{
 		root:       root,
 		gi:         LoadGitignore(root),
 		re:         re,
-		fileGlob:   args.Glob,
+		fileGlob:   strings.TrimPrefix(args.Glob, "./"),
+		filesOnly:  filesOnly,
 		maxMatches: maxMatches,
 	}
 	if err := state.runFromPath(ctx, args.Path); err != nil {
@@ -64,14 +74,52 @@ func executeSearchFiles(ctx context.Context, env ExecEnv, rawArgs json.RawMessag
 		return Output{Raw: []byte("No matches found.\n")}, nil
 	}
 	if state.truncated {
-		fmt.Fprintf(&state.out, "\n... [truncated at %d matches / %d bytes] ...\n", state.matches, state.out.Len())
+		unit := "matches"
+		if filesOnly {
+			unit = "files"
+		}
+		fmt.Fprintf(&state.out, "\n... [truncated at %d %s / %d bytes] ...\n", state.matches, unit, state.out.Len())
 	}
 	return Output{Raw: []byte(state.out.String())}, nil
 }
 
-func compileSearchPattern(args searchFilesArgs) (*regexp.Regexp, error) {
+func resolveSearchMode(args searchFilesArgs) (string, error) {
+	mode := strings.TrimSpace(args.Mode)
+	switch mode {
+	case "":
+		if args.Pattern != "" {
+			return "content", nil
+		}
+		if args.Glob != "" || args.Path != "" {
+			return "files", nil
+		}
+		return "", fmt.Errorf("%w: search_files requires pattern, glob, path, or mode=\"files\"", ErrInvalidArgs)
+	case "content":
+		if args.Pattern == "" {
+			return "", fmt.Errorf("%w: search_files requires non-empty pattern in content mode", ErrInvalidArgs)
+		}
+		return "content", nil
+	case "files":
+		return "files", nil
+	default:
+		return "", fmt.Errorf("%w: unknown search_files mode %q", ErrInvalidArgs, args.Mode)
+	}
+}
+
+func resolveMaxSearchResults(requested int, filesOnly bool) int {
+	capLimit := MaxSearchMatches
+	if filesOnly {
+		capLimit = maxSearchFileResults
+	}
+	if requested <= 0 || requested > capLimit {
+		return capLimit
+	}
+	return requested
+}
+
+func compileOptionalSearchPattern(args searchFilesArgs) (*regexp.Regexp, error) {
 	if args.Pattern == "" {
-		return nil, fmt.Errorf("%w: search_files requires non-empty pattern", ErrInvalidArgs)
+		return nil, nil
 	}
 	expr := args.Pattern
 	if args.Literal {
@@ -87,11 +135,34 @@ func compileSearchPattern(args searchFilesArgs) (*regexp.Regexp, error) {
 	return re, nil
 }
 
+func validateFileGlob(glob string) error {
+	clean := strings.TrimPrefix(glob, "./")
+	if clean == "" {
+		return nil
+	}
+	if !strings.Contains(clean, "**") {
+		if _, err := path.Match(clean, "x"); err != nil {
+			return fmt.Errorf("%w: invalid glob %q: %w", ErrInvalidArgs, glob, err)
+		}
+		return nil
+	}
+	for seg := range strings.SplitSeq(clean, "/") {
+		if seg == "**" || seg == "" {
+			continue
+		}
+		if _, err := path.Match(seg, "x"); err != nil {
+			return fmt.Errorf("%w: invalid glob %q: %w", ErrInvalidArgs, glob, err)
+		}
+	}
+	return nil
+}
+
 type searchState struct {
 	root       *os.Root
 	gi         *GitignoreMatcher
 	re         *regexp.Regexp
 	fileGlob   string
+	filesOnly  bool
 	maxMatches int
 	matches    int
 	truncated  bool
@@ -113,7 +184,14 @@ func (s *searchState) runFromPath(ctx context.Context, rawPath string) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: symlink %q not followed", sandbox.ErrSymlinkBlocked, clean)
 	}
+	loadGitignoreAncestors(s.root, s.gi, clean)
 	if !info.IsDir() {
+		if s.filesOnly {
+			if matchFileGlob(s.fileGlob, clean, path.Base(clean)) && (s.re == nil || s.re.MatchString(clean)) {
+				s.appendFilePath(clean)
+			}
+			return nil
+		}
 		return s.searchOneFile(ctx, clean)
 	}
 	return s.walkDir(ctx, clean)
@@ -180,12 +258,66 @@ func (s *searchState) visitEntry(ctx context.Context, relDir string, entry os.Di
 	if !entry.Type().IsRegular() || s.gi.Match(childRel, false) {
 		return nil
 	}
-	if s.fileGlob != "" {
-		if ok, _ := path.Match(s.fileGlob, name); !ok {
-			return nil
+	return s.visitFile(ctx, childRel, name)
+}
+
+func (s *searchState) visitFile(ctx context.Context, childRel, name string) error {
+	if !matchFileGlob(s.fileGlob, childRel, name) {
+		return nil
+	}
+	if s.filesOnly {
+		if s.re == nil || s.re.MatchString(childRel) {
+			s.appendFilePath(childRel)
 		}
+		return nil
 	}
 	return s.searchOneFile(ctx, childRel)
+}
+
+func matchFileGlob(glob, relPath, baseName string) bool {
+	if glob == "" {
+		return true
+	}
+	if !strings.Contains(glob, "/") {
+		ok, _ := path.Match(glob, baseName)
+		return ok
+	}
+	if !strings.Contains(glob, "**") {
+		ok, _ := path.Match(glob, relPath)
+		return ok
+	}
+	return matchDoublestarSegments(strings.Split(glob, "/"), strings.Split(relPath, "/"))
+}
+
+func matchDoublestarSegments(patSegs, pathSegs []string) bool {
+	if len(patSegs) == 0 {
+		return len(pathSegs) == 0
+	}
+	if patSegs[0] == "**" {
+		for len(patSegs) > 1 && patSegs[1] == "**" {
+			patSegs = patSegs[1:]
+		}
+		if matchDoublestarSegments(patSegs[1:], pathSegs) {
+			return true
+		}
+		return len(pathSegs) > 0 && matchDoublestarSegments(patSegs, pathSegs[1:])
+	}
+	if len(pathSegs) == 0 {
+		return false
+	}
+	ok, _ := path.Match(patSegs[0], pathSegs[0])
+	return ok && matchDoublestarSegments(patSegs[1:], pathSegs[1:])
+}
+
+func (s *searchState) appendFilePath(relPath string) bool {
+	entry := relPath + "\n"
+	if s.matches >= s.maxMatches || s.out.Len()+len(entry) > MaxSearchBytes {
+		s.truncated = true
+		return false
+	}
+	s.out.WriteString(entry)
+	s.matches++
+	return true
 }
 
 func (s *searchState) searchOneFile(ctx context.Context, relPath string) error {
