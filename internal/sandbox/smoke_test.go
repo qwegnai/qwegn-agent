@@ -1,0 +1,94 @@
+//go:build integration
+
+package sandbox
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSeatbeltSmoke(t *testing.T) {
+	t.Parallel()
+
+	runner, err := NewSeatbeltRunner()
+	if err != nil {
+		t.Fatalf("NewSeatbeltRunner: %v", err)
+	}
+
+	// 1. Run built-in SmokeTest (used by qwg-agent doctor).
+	if err := runner.SmokeTest(t.Context(), t.TempDir()); err != nil {
+		t.Fatalf("SmokeTest failed: %v", err)
+	}
+
+	// 2. Run extended Apple Silicon toolchain probes (git status, python3, go test, clang link).
+	base := t.TempDir()
+	wsDir := filepath.Join(base, "repo")
+	agentRoot := filepath.Join(base, "qwg-root")
+	scratchDir := filepath.Join(agentRoot, "agent", "scratch", smokeUUIDv7)
+	blobsDir := filepath.Join(agentRoot, "agent", "blobs")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+
+	// Initialize tiny git repo + pure stdlib Go package + tiny C program inside wsDir.
+	if err := os.WriteFile(filepath.Join(wsDir, "go.mod"), []byte("module example.com/smoke\n\ngo 1.27\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "add_test.go"), []byte("package smoke\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if 1+1 != 2 { t.Fatal() } }\n"), 0o600); err != nil {
+		t.Fatalf("write add_test.go: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsDir, "csrc"), 0o700); err != nil {
+		t.Fatalf("mkdir csrc: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "csrc", "hello.c"), []byte("#include <stdio.h>\nint main(void){ puts(\"ok\"); return 0; }\n"), 0o600); err != nil {
+		t.Fatalf("write hello.c: %v", err)
+	}
+
+	jail, err := OpenWorkspaceJail(wsDir, scratchDir, blobsDir)
+	if err != nil {
+		t.Fatalf("OpenWorkspaceJail: %v", err)
+	}
+	defer func() { _ = jail.Close() }()
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+
+	baseReq := ShellRequest{
+		WorkspaceRoot: jail.WorkspacePath(),
+		ScratchEnvDir: jail.ScratchEnvDir(),
+		AgentDataDir:  agentRoot,
+		RealHomeDir:   home,
+		Timeout:       30 * time.Second,
+	}
+
+	probes := []struct {
+		name string
+		bin  string
+		cmd  string
+	}{
+		{name: "git_init_and_status", bin: "git", cmd: "git init -q && git status --short"},
+		{name: "python3", bin: "python3", cmd: `python3 -c "print('py-ok')"`},
+		{name: "go_test", bin: "go", cmd: "go test ./..."},
+		{name: "clang_link", bin: "clang", cmd: "clang csrc/hello.c -o csrc/hello && ./csrc/hello"},
+	}
+
+	for _, p := range probes {
+		t.Run(p.name, func(t *testing.T) {
+			if _, err := exec.LookPath(p.bin); err != nil {
+				t.Skipf("%s not installed", p.bin)
+			}
+			req := baseReq
+			req.Command = p.cmd
+			res, runErr := runner.RunShell(t.Context(), req)
+			if runErr != nil || res.ExitCode != 0 {
+				t.Fatalf("%s failed (rc=%d err=%v stdout=%q stderr=%q)", p.name, res.ExitCode, runErr, strings.TrimSpace(string(res.Stdout)), strings.TrimSpace(string(res.Stderr)))
+			}
+		})
+	}
+}

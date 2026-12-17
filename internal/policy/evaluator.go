@@ -1,0 +1,688 @@
+package policy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
+	"github.com/qwegnai/qwegn-agent/internal/engine"
+)
+
+const defaultGuardActingRail = 0.70
+
+// Decision represents the outcome of evaluating a tool call against policy and qwg_guard.
+type Decision uint8
+
+const (
+	DecisionUnknown Decision = iota
+	DecisionAllow
+	DecisionAsk
+	DecisionDeny
+)
+
+// SettingsProvider supplies the active immutable Settings snapshot.
+type SettingsProvider interface {
+	Get() config.Settings
+}
+
+// GuardClient invokes Qwegn's POST /v1/cognitive/guard endpoint.
+type GuardClient interface {
+	Guard(ctx context.Context, req engine.GuardRequest) (engine.GuardResponse, error)
+}
+
+// EvalRequest carries all inputs needed to authorize one tool invocation.
+type EvalRequest struct {
+	SessionID          string
+	Mode               config.ApprovalMode
+	WorkspaceRoot      string
+	RealHomeDir        string
+	ToolName           string
+	Mutating           bool
+	ArgsJSON           string
+	Command            string // Populated for run_shell.
+	EditedPath         string // Clean relative workspace path for edit_file.
+	VaultWorkspacePath string // Target workspace path for qwg_vault_mount.
+	SessionAllowRules  []string
+}
+
+// EvalResult reports the authorization decision, risk/guard telemetry, and approval eligibility.
+type EvalResult struct {
+	Decision          Decision
+	Reason            string
+	ErrorCode         string // "", "GUARD_DENIED", "POLICY_DENIED", "READ_ONLY_MODE"
+	CanApproveSession bool   // True only when !GuardRedLine and edit_file/MCP/AST-simple run_shell.
+	AllowPattern      string // Canonical pattern persisted on approve_session.
+	GuardVerdict      string // "allow", "confirm", "deny", "skipped"
+	GuardConfidence   float64
+	GuardReason       string
+	GuardRedLine      bool
+	GuardDegraded     bool
+}
+
+// Option configures an Evaluator.
+type Option func(*Evaluator) error
+
+// WithActingRail overrides the minimum qwg_guard allow confidence threshold (default 0.70).
+func WithActingRail(rail float64) Option {
+	return func(e *Evaluator) error {
+		if rail <= 0 || rail > 1.0 {
+			return errors.New("policy: acting rail must be in (0, 1]")
+		}
+		e.actingRail = rail
+		return nil
+	}
+}
+
+// Evaluator enforces Deny -> Ask -> Allow across all modes, AST shell globs, and qwg_guard.
+type Evaluator struct {
+	settings   SettingsProvider
+	guard      GuardClient
+	actingRail float64
+}
+
+// NewEvaluator constructs an Evaluator wired to settings and optional guard client.
+func NewEvaluator(settings SettingsProvider, guard GuardClient, opts ...Option) (*Evaluator, error) {
+	if settings == nil {
+		return nil, errors.New("policy: settings provider must not be nil")
+	}
+	e := &Evaluator{
+		settings:   settings,
+		guard:      guard,
+		actingRail: defaultGuardActingRail,
+	}
+	for _, opt := range opts {
+		if err := opt(e); err != nil {
+			return nil, err
+		}
+	}
+	return e, nil
+}
+
+// Evaluate authorizes req under Spec 02 §§5.3-5.4.
+func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, error) {
+	if err := ctx.Err(); err != nil {
+		return EvalResult{}, err
+	}
+	settings := e.settings.Get()
+	mode := req.Mode
+	if !mode.Valid() {
+		mode = settings.Ergonomic.DefaultApprovalMode
+	}
+	if mode == config.ModeAuto && !settings.Locked.AllowAutoMode {
+		mode = config.ModeAsk // Fail closed if auto mode is not explicitly opted in on disk.
+	}
+
+	if !req.Mutating && isReadOnlyTool(req.ToolName) {
+		return EvalResult{
+			Decision:     DecisionAllow,
+			Reason:       "read-only tool allowed in all modes",
+			GuardVerdict: "skipped",
+		}, nil
+	}
+
+	if mode == config.ModeReadOnly {
+		return EvalResult{
+			Decision:     DecisionDeny,
+			Reason:       fmt.Sprintf("tool %q denied in read-only mode", req.ToolName),
+			ErrorCode:    "READ_ONLY_MODE",
+			GuardVerdict: "skipped",
+		}, nil
+	}
+
+	switch req.ToolName {
+	case "edit_file":
+		return e.evaluateEditFile(mode, settings, req), nil
+	case "qwg_vault_mount":
+		return e.evaluateVaultMount(mode, settings, req), nil
+	case "run_shell":
+		return e.evaluateRunShell(ctx, mode, settings, req)
+	default:
+		return evaluateOtherTool(mode, settings, req), nil
+	}
+}
+
+func evaluateOtherTool(mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
+	if hit := matchToolRuleSet(settings.Locked.ToolRules.Deny, req.ToolName, nil); hit != "" {
+		return EvalResult{
+			Decision:          DecisionDeny,
+			Reason:            fmt.Sprintf("tool %q matched deny rule %q", req.ToolName, hit),
+			ErrorCode:         "POLICY_DENIED",
+			CanApproveSession: false,
+			GuardVerdict:      "skipped",
+		}
+	}
+	if hit := matchToolRuleSet(settings.Locked.ToolRules.Ask, req.ToolName, nil); hit != "" {
+		return EvalResult{
+			Decision:          DecisionAsk,
+			Reason:            fmt.Sprintf("tool %q matched ask rule %q", req.ToolName, hit),
+			CanApproveSession: false,
+			GuardVerdict:      "skipped",
+		}
+	}
+	if !req.Mutating {
+		return EvalResult{
+			Decision:     DecisionAllow,
+			Reason:       "non-mutating tool allowed",
+			GuardVerdict: "skipped",
+		}
+	}
+	if mode == config.ModeAuto {
+		return EvalResult{Decision: DecisionAllow, Reason: "auto mode", GuardVerdict: "skipped"}
+	}
+	if matchesAnyPattern(req.ToolName, req.SessionAllowRules) {
+		return EvalResult{Decision: DecisionAllow, Reason: "matched session allow rule", GuardVerdict: "skipped"}
+	}
+	return EvalResult{
+		Decision:          DecisionAsk,
+		Reason:            fmt.Sprintf("mutating tool %q requires user approval", req.ToolName),
+		CanApproveSession: true,
+		AllowPattern:      req.ToolName,
+		GuardVerdict:      "skipped",
+	}
+}
+
+func (e *Evaluator) evaluateEditFile(mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
+	var targets []string
+	if cleanEdit := strings.TrimSpace(req.EditedPath); cleanEdit != "" {
+		targets = []string{cleanEdit}
+	}
+	if hit := matchToolRuleSet(settings.Locked.ToolRules.Deny, "edit_file", targets); hit != "" {
+		return EvalResult{
+			Decision:          DecisionDeny,
+			Reason:            fmt.Sprintf("edit_file matched deny rule %q", hit),
+			ErrorCode:         "POLICY_DENIED",
+			CanApproveSession: false,
+			GuardVerdict:      "skipped",
+		}
+	}
+	if hit := matchToolRuleSet(settings.Locked.ToolRules.Ask, "edit_file", targets); hit != "" {
+		return EvalResult{
+			Decision:          DecisionAsk,
+			Reason:            fmt.Sprintf("edit_file matched ask rule %q", hit),
+			CanApproveSession: false,
+			GuardVerdict:      "skipped",
+		}
+	}
+
+	sensitive := isSensitiveFilePath(req.EditedPath)
+	pattern := "edit_file"
+	if sensitive && req.EditedPath != "" {
+		pattern = "edit_file:" + req.EditedPath
+	}
+
+	if mode == config.ModeAsk {
+		if matchesAnyPattern(pattern, req.SessionAllowRules) || (!sensitive && matchesAnyPattern("edit_file", req.SessionAllowRules)) {
+			return EvalResult{Decision: DecisionAllow, Reason: "matched session allow rule", GuardVerdict: "skipped"}
+		}
+		return EvalResult{
+			Decision:          DecisionAsk,
+			Reason:            fmt.Sprintf("edit_file on %q requires approval in ask mode", req.EditedPath),
+			CanApproveSession: true,
+			AllowPattern:      pattern,
+			GuardVerdict:      "skipped",
+		}
+	}
+
+	if mode == config.ModeSandboxAuto && sensitive {
+		if matchesAnyPattern(pattern, req.SessionAllowRules) {
+			return EvalResult{Decision: DecisionAllow, Reason: "matched session allow rule for sensitive file", GuardVerdict: "skipped"}
+		}
+		return EvalResult{
+			Decision:          DecisionAsk,
+			Reason:            fmt.Sprintf("editing sensitive file %q requires approval", req.EditedPath),
+			CanApproveSession: true,
+			AllowPattern:      pattern,
+			GuardVerdict:      "skipped",
+		}
+	}
+
+	return EvalResult{
+		Decision:     DecisionAllow,
+		Reason:       "workspace edit allowed",
+		GuardVerdict: "skipped",
+	}
+}
+
+// ExtractVaultMountTargets parses workspace_path, paths, and docs from qwg_vault_mount arguments.
+func ExtractVaultMountTargets(argsJSON, fallbackWorkspacePath string) ([]string, error) {
+	var rawTargets []string
+	if strings.TrimSpace(argsJSON) != "" {
+		var parsed struct {
+			WorkspacePath string   `json:"workspace_path"`
+			Paths         []string `json:"paths"`
+			Docs          []string `json:"docs"`
+		}
+		if err := json.Unmarshal([]byte(argsJSON), &parsed); err != nil {
+			return nil, fmt.Errorf("policy: parse qwg_vault_mount args: %w", err)
+		}
+		rawTargets = append(rawTargets, parsed.WorkspacePath)
+		rawTargets = append(rawTargets, parsed.Paths...)
+		rawTargets = append(rawTargets, parsed.Docs...)
+	}
+	if strings.TrimSpace(fallbackWorkspacePath) != "" {
+		rawTargets = append(rawTargets, fallbackWorkspacePath)
+	}
+	return dedupeTrimmed(rawTargets), nil
+}
+
+func dedupeTrimmed(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func (e *Evaluator) evaluateVaultMount(mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
+	targets, parseErr := ExtractVaultMountTargets(req.ArgsJSON, req.VaultWorkspacePath)
+	if parseErr != nil {
+		return EvalResult{
+			Decision:          DecisionAsk,
+			Reason:            "qwg_vault_mount arguments could not be parsed; failing closed to ask",
+			CanApproveSession: false,
+			GuardVerdict:      "skipped",
+		}
+	}
+	if len(targets) == 0 && strings.TrimSpace(req.WorkspaceRoot) != "" {
+		targets = []string{strings.TrimSpace(req.WorkspaceRoot)}
+	}
+
+	if hit := matchToolRuleSet(settings.Locked.ToolRules.Deny, "qwg_vault_mount", targets); hit != "" {
+		return EvalResult{
+			Decision:          DecisionDeny,
+			Reason:            fmt.Sprintf("qwg_vault_mount matched deny rule %q", hit),
+			ErrorCode:         "POLICY_DENIED",
+			CanApproveSession: false,
+			GuardVerdict:      "skipped",
+		}
+	}
+	if hit := matchToolRuleSet(settings.Locked.ToolRules.Ask, "qwg_vault_mount", targets); hit != "" {
+		return EvalResult{
+			Decision:          DecisionAsk,
+			Reason:            fmt.Sprintf("qwg_vault_mount matched ask rule %q", hit),
+			CanApproveSession: false,
+			GuardVerdict:      "skipped",
+		}
+	}
+
+	externalTargets := findExternalVaultTargets(targets, req.WorkspaceRoot)
+	sameWorkspace := len(targets) > 0 && len(externalTargets) == 0
+
+	if !sameWorkspace {
+		return evaluateExternalVaultTargets(externalTargets, req.SessionAllowRules)
+	}
+	if mode == config.ModeAsk {
+		if matchesAnyPattern("qwg_vault_mount", req.SessionAllowRules) {
+			return EvalResult{Decision: DecisionAllow, Reason: "matched session allow rule", GuardVerdict: "skipped"}
+		}
+		return EvalResult{
+			Decision:          DecisionAsk,
+			Reason:            "qwg_vault_mount requires approval in ask mode",
+			CanApproveSession: true,
+			AllowPattern:      "qwg_vault_mount",
+			GuardVerdict:      "skipped",
+		}
+	}
+	return EvalResult{
+		Decision:     DecisionAllow,
+		Reason:       "qwg_vault_mount targets active session workspace",
+		GuardVerdict: "skipped",
+	}
+}
+
+func evaluateExternalVaultTargets(externalTargets, sessionAllowRules []string) EvalResult {
+	if len(externalTargets) > 0 && allTargetsAllowed("qwg_vault_mount", externalTargets, sessionAllowRules) {
+		return EvalResult{Decision: DecisionAllow, Reason: "matched session allow rule", GuardVerdict: "skipped"}
+	}
+	canApproveSession := len(externalTargets) == 1
+	allowPattern := ""
+	reason := "qwg_vault_mount targets paths outside active workspace"
+	if len(externalTargets) == 1 {
+		allowPattern = "qwg_vault_mount:" + externalTargets[0]
+		reason = fmt.Sprintf("qwg_vault_mount targets external path %q", externalTargets[0])
+	}
+	return EvalResult{
+		Decision:          DecisionAsk,
+		Reason:            reason,
+		CanApproveSession: canApproveSession,
+		AllowPattern:      allowPattern,
+		GuardVerdict:      "skipped",
+	}
+}
+
+func findExternalVaultTargets(targets []string, workspaceRoot string) []string {
+	wsCanon := canonicalizeBestEffort(workspaceRoot)
+	var external []string
+	for _, target := range targets {
+		resolved := resolveVaultTarget(target, wsCanon)
+		if wsCanon == "" || resolved == "" || !config.IsPathContained(resolved, wsCanon) {
+			external = append(external, target)
+		}
+	}
+	return external
+}
+
+func resolveVaultTarget(target, wsCanon string) string {
+	candidate := target
+	if !filepath.IsAbs(candidate) && wsCanon != "" {
+		candidate = filepath.Join(wsCanon, candidate)
+	}
+	return canonicalizeBestEffort(candidate)
+}
+
+func canonicalizeBestEffort(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(abs)
+}
+
+func allTargetsAllowed(toolName string, targets, sessionAllowRules []string) bool {
+	for _, t := range targets {
+		if !matchesAnyPattern(toolName+":"+t, sessionAllowRules) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchToolRuleSet(patterns []string, toolName string, targets []string) string {
+	for _, pat := range patterns {
+		if pat == "" {
+			continue
+		}
+		if MatchShellGlob(pat, toolName) {
+			return pat
+		}
+		for _, target := range targets {
+			if target != "" && MatchShellGlob(pat, toolName+":"+target) {
+				return pat
+			}
+		}
+	}
+	return ""
+}
+
+func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMode, settings config.Settings, req EvalRequest) (EvalResult, error) {
+	if strings.TrimSpace(req.Command) == "" {
+		return EvalResult{
+			Decision:     DecisionDeny,
+			Reason:       "empty shell command",
+			ErrorCode:    "POLICY_DENIED",
+			GuardVerdict: "deny",
+		}, nil
+	}
+	realHome := req.RealHomeDir
+	if realHome == "" {
+		realHome, _ = os.UserHomeDir()
+	}
+
+	parsed, err := ParseShellCommandWithHome(req.Command, realHome)
+	if err != nil {
+		return EvalResult{}, err
+	}
+	if denied, ok := checkShellStaticDenies(settings.Locked.ToolRules.Deny, req.Command, parsed); ok {
+		return denied, nil
+	}
+
+	explicitAsk := matchShellRuleSet(settings.Locked.ToolRules.Ask, req.Command, parsed)
+	if mode == config.ModeSandboxAuto && explicitAsk == "" && parsed.Simple {
+		if allowed, ok := checkShellFastAllow(settings.Locked.ToolRules.Allow, req.SessionAllowRules, parsed.Canonical); ok {
+			return allowed, nil
+		}
+	}
+
+	guardRes := e.callGuard(ctx, req.Command, realHome)
+	return e.finalizeShellDecision(mode, explicitAsk, parsed, req.SessionAllowRules, guardRes), nil
+}
+
+func checkShellStaticDenies(denyRules []string, rawCmd string, parsed ParsedShell) (EvalResult, bool) {
+	if parsed.RedLineHit != "" {
+		return EvalResult{
+			Decision:          DecisionDeny,
+			Reason:            fmt.Sprintf("shell command blocked by hard red-line: %s", parsed.RedLineHit),
+			ErrorCode:         "GUARD_DENIED",
+			CanApproveSession: false,
+			GuardVerdict:      "deny",
+			GuardReason:       parsed.RedLineHit,
+			GuardRedLine:      true,
+		}, true
+	}
+	if hit := matchShellRuleSet(denyRules, rawCmd, parsed); hit != "" {
+		return EvalResult{
+			Decision:          DecisionDeny,
+			Reason:            fmt.Sprintf("shell command matched deny rule %q", hit),
+			ErrorCode:         "POLICY_DENIED",
+			CanApproveSession: false,
+			GuardVerdict:      "deny",
+			GuardReason:       "matched tool_rules.deny",
+		}, true
+	}
+	return EvalResult{}, false
+}
+
+func checkShellFastAllow(diskAllow, sessionAllow []string, canonical string) (EvalResult, bool) {
+	if hit := matchSimpleAllow(diskAllow, canonical); hit != "" {
+		return EvalResult{
+			Decision:     DecisionAllow,
+			Reason:       fmt.Sprintf("simple command matched allow rule %q", hit),
+			GuardVerdict: "skipped",
+		}, true
+	}
+	if hit := matchSimpleAllow(sessionAllow, canonical); hit != "" {
+		return EvalResult{
+			Decision:     DecisionAllow,
+			Reason:       fmt.Sprintf("simple command matched session allow rule %q", hit),
+			GuardVerdict: "skipped",
+		}, true
+	}
+	return EvalResult{}, false
+}
+
+func (e *Evaluator) finalizeShellDecision(
+	mode config.ApprovalMode,
+	explicitAsk string,
+	parsed ParsedShell,
+	sessionAllow []string,
+	guardRes EvalResult,
+) EvalResult {
+	if guardRes.GuardVerdict == "deny" || guardRes.GuardRedLine {
+		guardRes.Decision = DecisionDeny
+		guardRes.ErrorCode = "GUARD_DENIED"
+		guardRes.CanApproveSession = false
+		return guardRes
+	}
+
+	canApproveSession := parsed.Simple && !guardRes.GuardRedLine
+	allowPattern := ""
+	if canApproveSession {
+		allowPattern = parsed.Canonical
+	}
+
+	if explicitAsk != "" {
+		guardRes.Decision = DecisionAsk
+		guardRes.Reason = fmt.Sprintf("shell command matched ask rule %q", explicitAsk)
+		guardRes.CanApproveSession = canApproveSession
+		guardRes.AllowPattern = allowPattern
+		return guardRes
+	}
+
+	switch mode {
+	case config.ModeAsk:
+		if parsed.Simple && matchSimpleAllow(sessionAllow, parsed.Canonical) != "" {
+			guardRes.Decision = DecisionAllow
+			guardRes.Reason = "matched session allow rule"
+			return guardRes
+		}
+		guardRes.Decision = DecisionAsk
+		if guardRes.Reason == "" {
+			guardRes.Reason = "run_shell requires approval in ask mode"
+		}
+		guardRes.CanApproveSession = canApproveSession
+		guardRes.AllowPattern = allowPattern
+		return guardRes
+
+	case config.ModeAuto:
+		guardRes.Decision = DecisionAllow
+		guardRes.Reason = "allowed inside Seatbelt under disk-opted auto mode"
+		return guardRes
+
+	case config.ModeSandboxAuto:
+		return e.applySandboxAutoGuard(guardRes, canApproveSession, allowPattern)
+
+	default:
+		guardRes.Decision = DecisionAsk
+		guardRes.CanApproveSession = canApproveSession
+		guardRes.AllowPattern = allowPattern
+		return guardRes
+	}
+}
+
+func (e *Evaluator) applySandboxAutoGuard(guardRes EvalResult, canApproveSession bool, allowPattern string) EvalResult {
+	if guardRes.GuardDegraded {
+		guardRes.Decision = DecisionAsk
+		guardRes.Reason = "decision sidecar degraded; failing closed to ask"
+		guardRes.CanApproveSession = canApproveSession
+		guardRes.AllowPattern = allowPattern
+		return guardRes
+	}
+	if guardRes.GuardVerdict == "allow" && guardRes.GuardConfidence >= e.actingRail {
+		guardRes.Decision = DecisionAllow
+		guardRes.Reason = "cleared qwg_guard allow rail inside Seatbelt"
+		return guardRes
+	}
+	guardRes.Decision = DecisionAsk
+	if guardRes.Reason == "" {
+		guardRes.Reason = "qwg_guard requested confirmation"
+	}
+	guardRes.CanApproveSession = canApproveSession
+	guardRes.AllowPattern = allowPattern
+	return guardRes
+}
+
+func (e *Evaluator) callGuard(ctx context.Context, command, realHome string) EvalResult {
+	if e.guard == nil {
+		return EvalResult{
+			GuardVerdict:  "confirm",
+			GuardReason:   "guard client not configured; fail-closed confirm",
+			GuardDegraded: true,
+		}
+	}
+
+	resp, err := e.guard.Guard(ctx, engine.GuardRequest{
+		Command:       command,
+		ActingRail:    e.actingRail,
+		ExtraRedLines: DefaultExtraRedLines(realHome),
+	})
+	if err != nil {
+		return EvalResult{
+			GuardVerdict:  "confirm",
+			GuardReason:   fmt.Sprintf("qwg_guard unavailable (%v); fail-closed confirm", err),
+			GuardDegraded: true,
+		}
+	}
+
+	degraded := resp.IsDegraded()
+	verdict := strings.ToLower(strings.TrimSpace(resp.Decision))
+	switch verdict {
+	case "allow", "confirm", "deny":
+	default:
+		verdict = "confirm"
+		degraded = true
+	}
+
+	return EvalResult{
+		Reason:          resp.Reason,
+		GuardVerdict:    verdict,
+		GuardConfidence: resp.Confidence,
+		GuardReason:     resp.Reason,
+		GuardRedLine:    resp.RedLineTriggered,
+		GuardDegraded:   degraded,
+	}
+}
+
+func isReadOnlyTool(name string) bool {
+	switch name {
+	case "read_file", "search_files", "qwg_vault_query", "qwg_vault_status", "qwg_episodic_recover":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSensitiveFilePath(relPath string) bool {
+	if relPath == "" {
+		return false
+	}
+	clean := strings.TrimPrefix(path.Clean("/"+relPath), "/")
+	low := strings.ToLower(clean)
+	if low == ".git/config" || low == ".git/hooks" || strings.HasPrefix(low, ".git/hooks/") {
+		return true
+	}
+	base := path.Base(low)
+	return base == ".env" || strings.HasPrefix(base, ".env.") || base == ".mcp.json"
+}
+
+func matchShellRuleSet(patterns []string, rawCmd string, parsed ParsedShell) string {
+	for _, pat := range patterns {
+		if pat == "" {
+			continue
+		}
+		if MatchShellGlob(pat, rawCmd) {
+			return pat
+		}
+		if parsed.Canonical != "" && MatchShellGlob(pat, parsed.Canonical) {
+			return pat
+		}
+		for _, cmd := range parsed.Commands {
+			if MatchShellGlob(pat, cmd) {
+				return pat
+			}
+		}
+	}
+	return ""
+}
+
+func matchSimpleAllow(patterns []string, canonical string) string {
+	for _, pat := range patterns {
+		if pat == "" {
+			continue
+		}
+		if MatchShellGlob(pat, canonical) {
+			return pat
+		}
+	}
+	return ""
+}
+
+func matchesAnyPattern(target string, patterns []string) bool {
+	for _, pat := range patterns {
+		if pat != "" && MatchShellGlob(pat, target) {
+			return true
+		}
+	}
+	return false
+}

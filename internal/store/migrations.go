@@ -1,0 +1,245 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+const schemaV1DDL = `
+CREATE TABLE sessions (
+  id                     TEXT PRIMARY KEY,
+  parent_session_id      TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+  fork_from_seq          INTEGER,
+  title                  TEXT NOT NULL,
+  workspace_path         TEXT NOT NULL DEFAULT '',
+  approval_mode          TEXT NOT NULL CHECK (approval_mode IN ('read-only','ask','sandbox-auto','auto')),
+  model_id               TEXT,
+  system_prompt          TEXT NOT NULL DEFAULT '',
+  params_json            TEXT NOT NULL DEFAULT '{}',
+  cache_salt             TEXT NOT NULL,
+  qwg_session_id         TEXT NOT NULL,
+  qwg_node_id            TEXT,
+  import_source_id       TEXT,
+  enabled_mcps_json      TEXT NOT NULL DEFAULT '["qwegn"]',
+  tokens_input           INTEGER NOT NULL DEFAULT 0 CHECK (tokens_input >= 0),
+  tokens_output          INTEGER NOT NULL DEFAULT 0 CHECK (tokens_output >= 0),
+  tokens_cache_read      INTEGER NOT NULL DEFAULT 0 CHECK (tokens_cache_read >= 0),
+  last_prompt_tokens     INTEGER NOT NULL DEFAULT 0 CHECK (last_prompt_tokens >= 0),
+  summary_files          INTEGER NOT NULL DEFAULT 0 CHECK (summary_files >= 0),
+  status                 TEXT NOT NULL CHECK (status IN ('idle','running','awaiting_approval','paused','error','archived')),
+  pause_reason           TEXT CHECK (pause_reason IS NULL OR pause_reason IN ('max_steps','repeated_tool_errors')),
+  interrupted_on_restart INTEGER NOT NULL DEFAULT 0 CHECK (interrupted_on_restart IN (0, 1)),
+  created_at             INTEGER NOT NULL,
+  updated_at             INTEGER NOT NULL
+);
+
+CREATE TABLE blobs (
+  sha256     TEXT PRIMARY KEY CHECK (length(sha256) = 64),
+  purpose    TEXT NOT NULL CHECK (purpose IN ('media','edit_before','edit_after','tool_output')),
+  mime       TEXT NOT NULL,
+  bytes      INTEGER NOT NULL CHECK (bytes >= 0),
+  name       TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE messages (
+  id               TEXT PRIMARY KEY,
+  session_id       TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seq              INTEGER NOT NULL CHECK (seq >= 1),
+  role             TEXT NOT NULL CHECK (role IN ('system','user','assistant','tool')),
+  qwg_node_id      TEXT,
+  qwg_response_id  TEXT,
+  compaction_state TEXT NOT NULL DEFAULT 'active' CHECK (compaction_state IN ('active','summarized','dropped')),
+  usage_json       TEXT,
+  created_at       INTEGER NOT NULL,
+  UNIQUE(session_id, seq)
+);
+
+CREATE TABLE message_parts (
+  id           TEXT PRIMARY KEY,
+  message_id   TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  seq          INTEGER NOT NULL CHECK (seq >= 1),
+  kind         TEXT NOT NULL CHECK (kind IN ('text','reasoning','tool_call','tool_result','blob','error')),
+  text_body    TEXT,
+  payload_json TEXT,
+  blob_id      TEXT REFERENCES blobs(sha256) ON DELETE SET NULL,
+  UNIQUE(message_id, seq)
+);
+
+CREATE TABLE tool_runs (
+  id               TEXT PRIMARY KEY,
+  tool_call_id     TEXT NOT NULL,
+  session_id       TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  message_id       TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  source           TEXT NOT NULL CHECK (source IN ('builtin','mcp')),
+  server_name      TEXT NOT NULL DEFAULT 'builtin',
+  tool_name        TEXT NOT NULL,
+  args_json        TEXT NOT NULL,
+  guard_verdict    TEXT NOT NULL CHECK (guard_verdict IN ('allow','confirm','deny','skipped')),
+  guard_confidence REAL,
+  guard_reason     TEXT,
+  guard_red_line   INTEGER NOT NULL DEFAULT 0 CHECK (guard_red_line IN (0, 1)),
+  guard_degraded   INTEGER NOT NULL DEFAULT 0 CHECK (guard_degraded IN (0, 1)),
+  status           TEXT NOT NULL CHECK (status IN ('pending_approval','running','succeeded','failed','denied','cancelled','timed_out')),
+  exit_code        INTEGER,
+  error_code       TEXT,
+  output_inline    TEXT CHECK (output_inline IS NULL OR length(CAST(output_inline AS BLOB)) <= 65536),
+  output_blob_id   TEXT REFERENCES blobs(sha256) ON DELETE SET NULL,
+  output_bytes     INTEGER NOT NULL DEFAULT 0 CHECK (output_bytes >= 0),
+  edited_path      TEXT,
+  edit_action      TEXT CHECK (edit_action IS NULL OR edit_action IN ('create','modify','delete')),
+  diff_unified     TEXT CHECK (diff_unified IS NULL OR length(CAST(diff_unified AS BLOB)) <= 65536),
+  before_blob_id   TEXT REFERENCES blobs(sha256) ON DELETE SET NULL,
+  after_blob_id    TEXT REFERENCES blobs(sha256) ON DELETE SET NULL,
+  undone_at        INTEGER,
+  created_at       INTEGER NOT NULL,
+  started_at       INTEGER,
+  finished_at      INTEGER
+);
+
+CREATE TABLE approvals (
+  id           TEXT PRIMARY KEY,
+  session_id   TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  tool_run_id  TEXT NOT NULL UNIQUE REFERENCES tool_runs(id) ON DELETE CASCADE,
+  decision     TEXT NOT NULL CHECK (decision IN ('pending','approved_once','approved_session','denied','expired')),
+  risk_summary TEXT NOT NULL,
+  created_at   INTEGER NOT NULL,
+  decided_at   INTEGER,
+  expires_at   INTEGER NOT NULL
+);
+
+CREATE TABLE session_allow_rules (
+  id         TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  tool_name  TEXT NOT NULL,
+  pattern    TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE(session_id, tool_name, pattern)
+);
+
+CREATE TABLE compactions (
+  id                 TEXT PRIMARY KEY,
+  session_id         TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  covers_through_seq INTEGER NOT NULL CHECK (covers_through_seq >= 1),
+  summary_text       TEXT NOT NULL,
+  fallback_used      INTEGER NOT NULL DEFAULT 0 CHECK (fallback_used IN (0, 1)),
+  archived_count     INTEGER NOT NULL DEFAULT 0 CHECK (archived_count >= 0),
+  tokens_before      INTEGER NOT NULL DEFAULT 0 CHECK (tokens_before >= 0),
+  tokens_after       INTEGER NOT NULL DEFAULT 0 CHECK (tokens_after >= 0),
+  created_at         INTEGER NOT NULL
+);
+
+CREATE INDEX idx_sessions_updated        ON sessions(updated_at DESC, id DESC);
+CREATE UNIQUE INDEX idx_sessions_import  ON sessions(import_source_id) WHERE import_source_id IS NOT NULL;
+CREATE INDEX idx_messages_active         ON messages(session_id, compaction_state, seq);
+CREATE INDEX idx_parts_message_seq       ON message_parts(message_id, seq);
+CREATE INDEX idx_parts_blob              ON message_parts(blob_id) WHERE blob_id IS NOT NULL;
+CREATE INDEX idx_tool_runs_session       ON tool_runs(session_id, created_at);
+CREATE INDEX idx_tool_runs_call_id       ON tool_runs(session_id, tool_call_id);
+CREATE INDEX idx_tool_runs_output_blob   ON tool_runs(output_blob_id) WHERE output_blob_id IS NOT NULL;
+CREATE INDEX idx_tool_runs_before_blob   ON tool_runs(before_blob_id) WHERE before_blob_id IS NOT NULL;
+CREATE INDEX idx_tool_runs_after_blob    ON tool_runs(after_blob_id) WHERE after_blob_id IS NOT NULL;
+CREATE INDEX idx_approvals_pending       ON approvals(session_id, decision) WHERE decision = 'pending';
+CREATE INDEX idx_compactions_session_seq ON compactions(session_id, covers_through_seq DESC);
+`
+
+func (s *Store) migrate(ctx context.Context) error {
+	var version int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("store: read user_version: %w", err)
+	}
+	if version > CurrentSchemaVersion {
+		return fmt.Errorf("%w: state.db schema version %d exceeds supported version %d", ErrSchemaNewerThanBinary, version, CurrentSchemaVersion)
+	}
+	if version == CurrentSchemaVersion {
+		return nil
+	}
+
+	if version > 0 {
+		if err := s.backupBeforeUpgrade(ctx, version); err != nil {
+			return err
+		}
+	}
+
+	return s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		if version == 0 {
+			if _, err := tx.ExecContext(ctx, schemaV1DDL); err != nil {
+				return fmt.Errorf("store: apply v1 schema: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 1"); err != nil {
+				return fmt.Errorf("store: set user_version: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) backupBeforeUpgrade(ctx context.Context, fromVersion int) error {
+	if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		return fmt.Errorf("store: wal checkpoint before backup: %w", err)
+	}
+	dst := filepath.Join(s.dataDir, fmt.Sprintf("state.db.v%d.bak", fromVersion))
+	if err := copyFileAtomic(s.dbPath, dst, 0o600); err != nil {
+		return fmt.Errorf("store: backup state.db before upgrade: %w", err)
+	}
+	return nil
+}
+
+func copyFileAtomic(srcPath, dstPath string, mode os.FileMode) error {
+	src, err := os.Open(srcPath) //nolint:gosec // paths are internal dataDir files constructed by Store
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+
+	dir := filepath.Dir(dstPath)
+	tmp, err := os.CreateTemp(dir, ".state.bak.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := io.Copy(tmp, src); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return syncDir(dir)
+}
+
+func syncDir(dir string) error {
+	f, err := os.Open(dir) //nolint:gosec // syncing internal data directory
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}

@@ -1,0 +1,262 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+
+	"github.com/qwegnai/qwegn-agent/internal/engine"
+	"github.com/qwegnai/qwegn-agent/internal/sandbox"
+	"github.com/qwegnai/qwegn-agent/internal/store"
+)
+
+// Tool is implemented by each built-in Go tool and each curated Qwegn MCP adapter.
+type Tool interface {
+	Name() string
+	Source() store.ToolSource
+	ServerName() string
+	Definition() engine.ToolDef
+	Mutating() bool
+	Execute(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error)
+}
+
+// RegistryDeps holds concrete/mock dependencies for constructing a frozen 8-tool Registry.
+type RegistryDeps struct {
+	Runner   sandbox.Runner
+	Blobs    BlobStore
+	MCP      MCPCaller
+	Screener ScreenClient
+}
+
+// Registry owns the 4 built-in Go tools plus the 4 curated Qwegn MCP tools in deterministic order.
+type Registry struct {
+	order    []string
+	byName   map[string]Tool
+	frozen   []engine.ToolDef
+	blobs    BlobStore
+	screener ScreenClient
+}
+
+type builtinTool struct {
+	name     string
+	mutating bool
+	def      engine.ToolDef
+	fn       func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error)
+}
+
+func (b *builtinTool) Name() string               { return b.name }
+func (b *builtinTool) Source() store.ToolSource   { return store.ToolSourceBuiltin }
+func (b *builtinTool) ServerName() string         { return "builtin" }
+func (b *builtinTool) Definition() engine.ToolDef { return b.def }
+func (b *builtinTool) Mutating() bool             { return b.mutating }
+func (b *builtinTool) Execute(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
+	return b.fn(ctx, env, args)
+}
+
+// NewRegistry builds the deterministic v1.0 8-tool Registry (0% Radix KV drift).
+func NewRegistry(deps RegistryDeps) (*Registry, error) {
+	list := []Tool{
+		&builtinTool{
+			name:     "read_file",
+			mutating: false,
+			def:      readFileToolDef(),
+			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
+				return executeReadFile(ctx, env, deps.Blobs, args)
+			},
+		},
+		&builtinTool{
+			name:     "search_files",
+			mutating: false,
+			def:      searchFilesToolDef(),
+			fn:       executeSearchFiles,
+		},
+		&builtinTool{
+			name:     "edit_file",
+			mutating: true,
+			def:      editFileToolDef(),
+			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
+				return executeEditFile(ctx, env, deps.Blobs, args)
+			},
+		},
+		&builtinTool{
+			name:     "run_shell",
+			mutating: true,
+			def:      runShellToolDef(),
+			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
+				return executeRunShell(ctx, deps.Runner, env, args)
+			},
+		},
+		&curatedMCPTool{
+			name:     "qwg_vault_query",
+			mutating: false,
+			def:      vaultQueryToolDef(),
+			caller:   deps.MCP,
+		},
+		&curatedMCPTool{
+			name:     "qwg_vault_status",
+			mutating: false,
+			def:      vaultStatusToolDef(),
+			caller:   deps.MCP,
+		},
+		&curatedMCPTool{
+			name:     "qwg_vault_mount",
+			mutating: true,
+			def:      vaultMountToolDef(),
+			caller:   deps.MCP,
+		},
+		&curatedMCPTool{
+			name:     "qwg_episodic_recover",
+			mutating: false,
+			def:      episodicRecoverToolDef(),
+			caller:   deps.MCP,
+		},
+	}
+
+	r := &Registry{
+		order:    make([]string, 0, len(list)),
+		byName:   make(map[string]Tool, len(list)),
+		frozen:   make([]engine.ToolDef, 0, len(list)),
+		blobs:    deps.Blobs,
+		screener: deps.Screener,
+	}
+	for _, t := range list {
+		r.order = append(r.order, t.Name())
+		r.byName[t.Name()] = t
+		r.frozen = append(r.frozen, t.Definition())
+	}
+	return r, nil
+}
+
+// FrozenDefinitions returns a fresh copy of the 8 fixed tool schemas in canonical order.
+func (r *Registry) FrozenDefinitions() []engine.ToolDef {
+	return slices.Clone(r.frozen)
+}
+
+// Get returns the named Tool if registered.
+func (r *Registry) Get(name string) (Tool, bool) {
+	t, ok := r.byName[name]
+	return t, ok
+}
+
+// Execute runs the named tool, screens untrusted external outputs, and applies the two-tier output budget.
+func (r *Registry) Execute(ctx context.Context, env ExecEnv, name string, args json.RawMessage) (BudgetedOutput, error) {
+	tool, ok := r.byName[name]
+	if !ok {
+		return BudgetedOutput{}, fmt.Errorf("%w: %s", ErrUnknownTool, name)
+	}
+
+	out, execErr := tool.Execute(ctx, env, args)
+	raw := out.Raw
+	screened := false
+	if out.FromExternal && r.screener != nil && len(raw) > 0 {
+		raw, screened = screenExternalOutput(ctx, r.screener, name, env.UserGoal, raw)
+	}
+
+	inline, excerpt, blobID, truncated, budgetErr := BudgetOutput(ctx, raw, r.blobs)
+	if budgetErr != nil {
+		return BudgetedOutput{}, budgetErr
+	}
+
+	result := BudgetedOutput{
+		OutputInline:      inline,
+		OutputBlobID:      blobID,
+		OutputBytes:       int64(len(raw)),
+		LLMExcerpt:        excerpt,
+		Truncated:         truncated,
+		ExitCode:          out.ExitCode,
+		ErrorCode:         out.ErrorCode,
+		Edit:              out.Edit,
+		InjectionScreened: screened,
+		VaultDenied:       out.VaultDenied,
+	}
+	return result, execErr
+}
+
+func readFileToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "read_file",
+			Description: "Read UTF-8 text lines from a workspace file (capped at 400 lines / 32 KiB) or from a session-owned output blob_id.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"Relative path inside workspace"},"blob_id":{"type":"string","description":"64-hex SHA-256 of a session-owned tool output blob"},"offset_line":{"type":"integer","minimum":1},"limit_lines":{"type":"integer","minimum":1,"maximum":400}},"additionalProperties":false}`),
+		},
+	}
+}
+
+func searchFilesToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "search_files",
+			Description: "Search workspace files using regex or literal matching while honoring .gitignore and skipping binary files (max 100 matches / 32 KiB).",
+			Parameters:  json.RawMessage(`{"type":"object","required":["pattern"],"properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"literal":{"type":"boolean"},"case_insensitive":{"type":"boolean"},"max_results":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}`),
+		},
+	}
+}
+
+func editFileToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "edit_file",
+			Description: "Create, modify (exact target replacement), or delete a workspace file with atomic write and hash-checked Undo support.",
+			Parameters:  json.RawMessage(`{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"action":{"type":"string","enum":["modify","create","delete"],"description":"Operation: 'modify' (default), 'create' (new file; put full file contents in 'replacement'), or 'delete'"},"target":{"type":"string","description":"Exact text to replace when action is 'modify' (unused for 'create')"},"replacement":{"type":"string","description":"Replacement text for 'modify', or full file content when action is 'create'"},"replace_all":{"type":"boolean"}},"additionalProperties":false}`),
+		},
+	}
+}
+
+func runShellToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "run_shell",
+			Description: "Run a POSIX shell command inside a network-isolated macOS Seatbelt sandbox rooted at the workspace.",
+			Parameters:  json.RawMessage(`{"type":"object","required":["command"],"properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"additionalProperties":false}`),
+		},
+	}
+}
+
+func vaultQueryToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "qwg_vault_query",
+			Description: "Query Qwegn Cognitive Vault v2 for indexed codebase declarations, symbols, and specs.",
+			Parameters:  json.RawMessage(`{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"workspace_path":{"type":"string"},"max_tokens":{"type":"integer"},"screen":{"type":"boolean"},"format":{"type":"string"}},"additionalProperties":true}`),
+		},
+	}
+}
+
+func vaultStatusToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "qwg_vault_status",
+			Description: "Inspect Qwegn Cognitive Vault v2 index status for the active workspace.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"workspace_path":{"type":"string"}},"additionalProperties":true}`),
+		},
+	}
+}
+
+func vaultMountToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "qwg_vault_mount",
+			Description: "Index or mount a workspace into Qwegn Cognitive Vault v2.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"workspace_path":{"type":"string"}},"additionalProperties":true}`),
+		},
+	}
+}
+
+func episodicRecoverToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "qwg_episodic_recover",
+			Description: "Recover verbatim archived turns, SHAs, paths, or error logs from this session's episodic store.",
+			Parameters:  json.RawMessage(`{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":true}`),
+		},
+	}
+}

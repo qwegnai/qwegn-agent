@@ -1,0 +1,468 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
+)
+
+const (
+	defaultSandboxExecPath = "/usr/bin/sandbox-exec"
+	defaultShellTimeout    = 60 * time.Second
+	defaultMaxOutputBytes  = 16 * 1024 * 1024
+	killGracePeriod        = 3 * time.Second
+	streamDrainGrace       = 250 * time.Millisecond
+	sandboxPATH            = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+)
+
+// ShellRequest configures one sandboxed /bin/sh -c -- command execution.
+type ShellRequest struct {
+	Command               string
+	WorkspaceRoot         string
+	ScratchEnvDir         string
+	AgentDataDir          string
+	RealHomeDir           string
+	EnvAllowlist          []string
+	SandboxExtraReadPaths []string
+	Timeout               time.Duration
+	MaxOutputBytes        int64
+	OnOutput              func(stream string, chunk []byte)
+}
+
+// ShellResult captures exit status, bounded output streams, and structured sandbox error tags.
+type ShellResult struct {
+	Stdout    []byte
+	Stderr    []byte
+	ExitCode  int
+	Truncated bool
+	Duration  time.Duration
+	ErrorCode string // "", "SEATBELT_DENIED", "TIMEOUT"
+}
+
+// Runner executes commands inside an OS sandbox and renders/probes Seatbelt profiles.
+type Runner interface {
+	RenderProfile(opts ProfileOptions) (string, error)
+	RunShell(ctx context.Context, req ShellRequest) (ShellResult, error)
+	SmokeTest(ctx context.Context, scratchDir string) error
+}
+
+// Option configures a SeatbeltRunner.
+type Option func(*SeatbeltRunner) error
+
+// WithSandboxExecPath overrides /usr/bin/sandbox-exec (for unit tests).
+func WithSandboxExecPath(path string) Option {
+	return func(r *SeatbeltRunner) error {
+		if path == "" {
+			return errors.New("sandbox: sandbox-exec path must not be empty")
+		}
+		r.sandboxExecPath = path
+		return nil
+	}
+}
+
+// WithKillGrace overrides the SIGTERM -> SIGKILL escalation delay (for fast tests).
+func WithKillGrace(d time.Duration) Option {
+	return func(r *SeatbeltRunner) error {
+		if d <= 0 {
+			return errors.New("sandbox: kill grace duration must be positive")
+		}
+		r.killGrace = d
+		return nil
+	}
+}
+
+// SeatbeltRunner runs POSIX shell commands inside macOS inline -p Seatbelt jails.
+type SeatbeltRunner struct {
+	sandboxExecPath string
+	killGrace       time.Duration
+}
+
+var _ Runner = (*SeatbeltRunner)(nil)
+
+// NewSeatbeltRunner constructs a validated SeatbeltRunner.
+func NewSeatbeltRunner(opts ...Option) (*SeatbeltRunner, error) {
+	r := &SeatbeltRunner{
+		sandboxExecPath: defaultSandboxExecPath,
+		killGrace:       killGracePeriod,
+	}
+	for _, opt := range opts {
+		if err := opt(r); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+// RenderProfile validates opts and returns the inline SBPL profile string.
+func (r *SeatbeltRunner) RenderProfile(opts ProfileOptions) (string, error) {
+	vp, err := validateProfileOptions(opts)
+	if err != nil {
+		return "", err
+	}
+	return vp.profileText, nil
+}
+
+// RunShell executes req.Command via /usr/bin/sandbox-exec -p <sbpl> ... /bin/sh -c -- <cmd>.
+func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellResult, error) {
+	if req.Command == "" {
+		return ShellResult{}, errors.New("sandbox: command must not be empty")
+	}
+	vp, err := validateProfileOptions(ProfileOptions{
+		WorkspaceRoot:         req.WorkspaceRoot,
+		ScratchEnvDir:         req.ScratchEnvDir,
+		AgentDataDir:          req.AgentDataDir,
+		RealHomeDir:           req.RealHomeDir,
+		SandboxExtraReadPaths: req.SandboxExtraReadPaths,
+	})
+	if err != nil {
+		return ShellResult{}, err
+	}
+
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = defaultShellTimeout
+	}
+	maxOut := req.MaxOutputBytes
+	if maxOut <= 0 {
+		maxOut = defaultMaxOutputBytes
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	//nolint:gosec // G204: sandboxExecPath is fixed to /usr/bin/sandbox-exec and command runs inside Seatbelt.
+	cmd := exec.CommandContext(runCtx, r.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
+	cmd.Dir = vp.workspace
+	cmd.Env = buildScrubbedEnv(vp.scratchEnv, vp.extraReads, req.EnvAllowlist)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Delegate process-group termination to terminateProcessGroup (SIGTERM -> killGrace -> SIGKILL on -pgid).
+	cmd.Cancel = func() error { return nil }
+
+	pipes, err := openCommandPipes()
+	if err != nil {
+		return ShellResult{}, err
+	}
+	cmd.Stdout = pipes.outW
+	cmd.Stderr = pipes.errW
+
+	started := time.Now()
+	if err := cmd.Start(); err != nil {
+		pipes.closeWrites()
+		pipes.closeReads()
+		return ShellResult{}, fmt.Errorf("sandbox: start sandbox-exec: %w", err)
+	}
+	// Close write ends in the parent immediately so EOF arrives as soon as child processes close theirs.
+	pipes.closeWrites()
+	defer pipes.closeReads()
+
+	outBuf, errBuf, timedOut, canceled, waitErr := waitSandboxedProcess(runCtx, cmd, pipes, maxOut, r.killGrace, req.OnOutput)
+	return buildShellResult(outBuf, errBuf, time.Since(started), timeout, waitErr, timedOut, canceled, runCtx.Err())
+}
+
+type pipeSet struct {
+	outR *os.File
+	outW *os.File
+	errR *os.File
+	errW *os.File
+}
+
+func openCommandPipes() (pipeSet, error) {
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return pipeSet{}, fmt.Errorf("sandbox: stdout pipe: %w", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		return pipeSet{}, fmt.Errorf("sandbox: stderr pipe: %w", err)
+	}
+	return pipeSet{outR: outR, outW: outW, errR: errR, errW: errW}, nil
+}
+
+func (p pipeSet) closeWrites() {
+	_ = p.outW.Close()
+	_ = p.errW.Close()
+}
+
+func (p pipeSet) closeReads() {
+	_ = p.outR.Close()
+	_ = p.errR.Close()
+}
+
+func waitSandboxedProcess(
+	runCtx context.Context,
+	cmd *exec.Cmd,
+	pipes pipeSet,
+	maxOut int64,
+	killGrace time.Duration,
+	onOutput func(string, []byte),
+) (*cappedBuffer, *cappedBuffer, bool, bool, error) {
+	pgid := cmd.Process.Pid
+	outBuf := &cappedBuffer{limit: maxOut}
+	errBuf := &cappedBuffer{limit: maxOut}
+
+	streamsDone := startStreamDrainers(pipes, outBuf, errBuf, onOutput)
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	var (
+		waitErr  error
+		timedOut bool
+		canceled bool
+	)
+	select {
+	case waitErr = <-waitDone:
+	case <-runCtx.Done():
+		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
+		canceled = !timedOut
+		terminateProcessGroup(pgid, killGrace, waitDone, &waitErr)
+	}
+	awaitStreamsDrain(pipes, streamsDone, streamDrainGrace)
+	return outBuf, errBuf, timedOut, canceled, waitErr
+}
+
+func startStreamDrainers(pipes pipeSet, outBuf, errBuf *cappedBuffer, onOutput func(string, []byte)) <-chan struct{} {
+	var streamsWG sync.WaitGroup
+	streamsWG.Go(func() {
+		drainPipe(pipes.outR, outBuf, "stdout", onOutput)
+	})
+	streamsWG.Go(func() {
+		drainPipe(pipes.errR, errBuf, "stderr", onOutput)
+	})
+	done := make(chan struct{})
+	go func() {
+		streamsWG.Wait()
+		close(done)
+	}()
+	return done
+}
+
+func awaitStreamsDrain(pipes pipeSet, streamsDone <-chan struct{}, grace time.Duration) {
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-streamsDone:
+		return
+	case <-timer.C:
+		// Detached grandchildren (e.g. setsid) may hold pipe write ends open; close read ends to unblock drainers.
+		pipes.closeReads()
+		<-streamsDone
+	}
+}
+
+func buildShellResult(
+	outBuf, errBuf *cappedBuffer,
+	duration, timeout time.Duration,
+	waitErr error,
+	timedOut, canceled bool,
+	ctxErr error,
+) (ShellResult, error) {
+	res := ShellResult{
+		Stdout:    outBuf.Bytes(),
+		Stderr:    errBuf.Bytes(),
+		Truncated: outBuf.Truncated() || errBuf.Truncated(),
+		Duration:  duration,
+	}
+	if timedOut {
+		res.ExitCode = -1
+		res.ErrorCode = "TIMEOUT"
+		return res, fmt.Errorf("%w: command exceeded %s", ErrTimeout, timeout)
+	}
+	if canceled {
+		res.ExitCode = -1
+		return res, ctxErr
+	}
+	if waitErr == nil {
+		return res, nil
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok {
+		res.ExitCode = exitErr.ExitCode()
+		if detectSeatbeltDenial(res.Stderr) {
+			res.ErrorCode = "SEATBELT_DENIED"
+			return res, fmt.Errorf("%w: exit code %d", ErrSeatbeltDenied, res.ExitCode)
+		}
+		return res, nil
+	}
+	res.ExitCode = -1
+	return res, fmt.Errorf("sandbox: wait process: %w", waitErr)
+}
+
+func terminateProcessGroup(pgid int, grace time.Duration, waitDone <-chan error, waitErr *error) {
+	_ = unix.Kill(-pgid, unix.SIGTERM)
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+
+	select {
+	case *waitErr = <-waitDone:
+		return
+	case <-timer.C:
+		_ = unix.Kill(-pgid, unix.SIGKILL)
+		*waitErr = <-waitDone
+	}
+}
+
+func drainPipe(r io.Reader, dst *cappedBuffer, stream string, onOutput func(string, []byte)) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			_, _ = dst.Write(chunk)
+			if onOutput != nil {
+				cp := make([]byte, n)
+				copy(cp, chunk)
+				onOutput(stream, cp)
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+type cappedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int64
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rem := c.limit - int64(c.buf.Len())
+	if rem <= 0 {
+		c.truncated = true
+		return len(p), nil
+	}
+	if int64(len(p)) > rem {
+		c.buf.Write(p[:rem])
+		c.truncated = true
+		return len(p), nil
+	}
+	c.buf.Write(p)
+	return len(p), nil
+}
+
+func (c *cappedBuffer) Bytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]byte, c.buf.Len())
+	copy(out, c.buf.Bytes())
+	return out
+}
+
+func (c *cappedBuffer) Truncated() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.truncated
+}
+
+func buildScrubbedEnv(scratchEnv string, extraReads, allowlist []string) []string {
+	env := []string{
+		"PATH=" + sandboxPATH,
+		"HOME=" + scratchEnv,
+		"TMPDIR=" + filepath.Join(scratchEnv, "tmp"),
+		"GOCACHE=" + filepath.Join(scratchEnv, "gocache"),
+		"GOPATH=" + filepath.Join(scratchEnv, "gopath"),
+		"XDG_CACHE_HOME=" + filepath.Join(scratchEnv, "cache"),
+		"XDG_CONFIG_HOME=" + filepath.Join(scratchEnv, "config"),
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+		"PYTHONDONTWRITEBYTECODE=1",
+		"NO_COLOR=1",
+		"TERM=dumb",
+		"LC_ALL=en_US.UTF-8",
+		"LANG=en_US.UTF-8",
+	}
+
+	if devDir := detectDeveloperDir(); devDir != "" {
+		env = append(env, "DEVELOPER_DIR="+devDir)
+	}
+	if sdkRoot := detectSDKRoot(); sdkRoot != "" {
+		env = append(env, "SDKROOT="+sdkRoot)
+	}
+
+	if modCache := findConfiguredGoModCache(extraReads); modCache != "" {
+		env = append(env, "GOMODCACHE="+modCache, "GOFLAGS=-mod=readonly")
+	} else {
+		env = append(env, "GOMODCACHE="+filepath.Join(scratchEnv, "gomodcache"))
+	}
+
+	fixedKeys := make(map[string]struct{}, len(env))
+	for _, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			fixedKeys[k] = struct{}{}
+		}
+	}
+
+	for _, key := range allowlist {
+		if !config.IsAllowedEnvKey(key) {
+			continue
+		}
+		if _, reserved := fixedKeys[key]; reserved {
+			continue
+		}
+		if val, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+val)
+			fixedKeys[key] = struct{}{}
+		}
+	}
+	return env
+}
+
+func detectDeveloperDir() string {
+	for _, dir := range []string{
+		"/Library/Developer/CommandLineTools",
+		"/Applications/Xcode.app/Contents/Developer",
+	} {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return dir
+		}
+	}
+	return ""
+}
+
+func detectSDKRoot() string {
+	for _, dir := range []string{
+		"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+		"/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+	} {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return dir
+		}
+	}
+	return ""
+}
+
+func findConfiguredGoModCache(extraReads []string) string {
+	for _, p := range extraReads {
+		if strings.HasSuffix(filepath.ToSlash(p), "/go/pkg/mod") {
+			return p
+		}
+	}
+	return ""
+}
+
+func detectSeatbeltDenial(stderr []byte) bool {
+	s := strings.ToLower(string(stderr))
+	return strings.Contains(s, "operation not permitted") || strings.Contains(s, "sandbox-exec:")
+}

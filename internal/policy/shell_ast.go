@@ -1,0 +1,510 @@
+package policy
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
+)
+
+// ParsedShell captures POSIX AST analysis for red-line checks and simple-command allow-glob gating.
+type ParsedShell struct {
+	Simple       bool
+	Program      string
+	Args         []string
+	Canonical    string
+	Commands     []string // Unwrapped binary basenames across the full AST.
+	RedLineHit   string   // Non-empty when a local hard red-line matched.
+	RejectReason string   // Non-empty when Simple == false.
+}
+
+// ParseShellCommand parses command with LangPOSIX (falling back to LangBash for deny inspection)
+// and computes exact AST safety metadata per Spec 02 §5.3.
+func ParseShellCommand(command string) (ParsedShell, error) {
+	return ParseShellCommandWithHome(command, "")
+}
+
+// ParseShellCommandWithHome parses command and checks expanded sensitive paths under realHomeDir.
+func ParseShellCommandWithHome(command, realHomeDir string) (ParsedShell, error) {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" {
+		return ParsedShell{RejectReason: "empty command"}, fmt.Errorf("policy: empty shell command")
+	}
+
+	posixParser := syntax.NewParser(syntax.Variant(syntax.LangPOSIX))
+	file, err := posixParser.Parse(strings.NewReader(trimmed), "")
+	posixOK := err == nil
+
+	if !posixOK {
+		bashParser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+		bashFile, bashErr := bashParser.Parse(strings.NewReader(trimmed), "")
+		if bashErr == nil {
+			file = bashFile
+		}
+	}
+
+	res := ParsedShell{}
+	if !posixOK {
+		res.RejectReason = "failed LangPOSIX parse"
+	}
+
+	if file != nil {
+		res.Commands, res.RedLineHit = inspectAST(file, trimmed, realHomeDir)
+		if posixOK {
+			extractSimpleCommand(file, &res)
+		}
+	} else {
+		res.RedLineHit = detectRawRedLine(trimmed, realHomeDir)
+	}
+
+	if res.RedLineHit == "" {
+		res.RedLineHit = detectRawRedLine(trimmed, realHomeDir)
+	}
+	return res, nil
+}
+
+// MatchShellGlob matches pattern against canonical command text where '*' matches any rune sequence
+// (including '/') and '?' matches any single rune.
+func MatchShellGlob(pattern, text string) bool {
+	p := []rune(strings.TrimSpace(pattern))
+	s := []rune(strings.TrimSpace(text))
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+
+	for si < len(s) {
+		switch {
+		case pi < len(p) && (p[pi] == '?' || p[pi] == s[si]):
+			pi++
+			si++
+		case pi < len(p) && p[pi] == '*':
+			starIdx = pi
+			matchIdx = si
+			pi++
+		case starIdx != -1:
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		default:
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
+func extractSimpleCommand(file *syntax.File, out *ParsedShell) {
+	if len(file.Stmts) != 1 {
+		out.RejectReason = "multiple shell statements"
+		return
+	}
+	stmt := file.Stmts[0]
+	if stmt.Background {
+		out.RejectReason = "background operator '&' not allowed for allow-globs"
+		return
+	}
+	if stmt.Negated {
+		out.RejectReason = "negated command '!' not allowed for allow-globs"
+		return
+	}
+	if len(stmt.Redirs) > 0 {
+		out.RejectReason = "shell redirection not allowed for allow-globs"
+		return
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok {
+		out.RejectReason = "compound shell construct not allowed for allow-globs"
+		return
+	}
+	if len(call.Assigns) > 0 {
+		out.RejectReason = "inline environment assignments not allowed for allow-globs"
+		return
+	}
+	if len(call.Args) == 0 {
+		out.RejectReason = "missing command arguments"
+		return
+	}
+
+	argv := make([]string, 0, len(call.Args))
+	for _, word := range call.Args {
+		lit, reason := extractStrictLiteralWord(word)
+		if reason != "" {
+			out.RejectReason = reason
+			return
+		}
+		argv = append(argv, lit)
+	}
+
+	out.Simple = true
+	out.Program = filepath.Base(argv[0])
+	out.Args = argv
+	out.Canonical = strings.Join(argv, " ")
+}
+
+func extractStrictLiteralWord(word *syntax.Word) (string, string) {
+	if word == nil || len(word.Parts) == 0 {
+		return "", "empty shell word"
+	}
+	var sb strings.Builder
+	for i, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if strings.ContainsAny(p.Value, "()`$;&|<>\n\r\x00") {
+				return "", fmt.Sprintf("unquoted shell metacharacter in %q", p.Value)
+			}
+			if i == 0 && (strings.HasPrefix(p.Value, "~") || strings.HasPrefix(p.Value, "=")) {
+				return "", fmt.Sprintf("leading shell expansion character in %q", p.Value)
+			}
+			sb.WriteString(p.Value)
+		case *syntax.SglQuoted:
+			sb.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, inner := range p.Parts {
+				lit, ok := inner.(*syntax.Lit)
+				if !ok {
+					return "", "dynamic expansion inside double quotes"
+				}
+				sb.WriteString(lit.Value)
+			}
+		default:
+			return "", fmt.Sprintf("unsupported dynamic word part %T", part)
+		}
+	}
+	return sb.String(), ""
+}
+
+func inspectAST(file *syntax.File, rawCmd, realHomeDir string) ([]string, string) {
+	var (
+		commands []string
+		redLine  string
+	)
+
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if redLine != "" {
+			return false
+		}
+		bin, hit := inspectASTNode(node, realHomeDir)
+		if bin != "" {
+			commands = append(commands, bin)
+		}
+		if hit != "" {
+			redLine = hit
+			return false
+		}
+		return true
+	})
+
+	if redLine == "" {
+		redLine = detectRawRedLine(rawCmd, realHomeDir)
+	}
+	return commands, redLine
+}
+
+func inspectASTNode(node syntax.Node, realHomeDir string) (string, string) {
+	switch n := node.(type) {
+	case *syntax.CallExpr:
+		words := extractBestEffortWords(n.Args)
+		if len(words) == 0 {
+			return "", ""
+		}
+		bin, rest := unwrapWrapperCommand(words)
+		if bin == "" {
+			return "", ""
+		}
+		return bin, checkCommandRedLine(bin, rest)
+	case *syntax.BinaryCmd:
+		if n.Op == syntax.Pipe {
+			return "", checkPipeToShell(n)
+		}
+	case *syntax.Redirect:
+		target := bestEffortWord(n.Word)
+		if strings.HasPrefix(strings.ToLower(target), "/dev/disk") {
+			return "", "redirect targeting /dev/disk*"
+		}
+		return "", checkSensitivePathRef(target, realHomeDir)
+	case *syntax.Lit:
+		return "", checkSensitivePathRef(n.Value, realHomeDir)
+	}
+	return "", ""
+}
+
+func unwrapWrapperCommand(words []string) (string, []string) {
+	cur := words
+	for len(cur) > 0 {
+		base := strings.ToLower(filepath.Base(cur[0]))
+		switch base {
+		case "env":
+			cur = skipEnvArgs(cur[1:])
+		case "command":
+			cur = skipLeadingFlags(cur[1:], nil)
+		case "nohup", "exec", "time":
+			cur = skipLeadingFlags(cur[1:], nil)
+		case "nice":
+			cur = skipLeadingFlags(cur[1:], map[string]bool{"-n": true})
+		case "xargs":
+			cur = skipLeadingFlags(cur[1:], map[string]bool{"-I": true, "-L": true, "-n": true, "-P": true, "-s": true, "-E": true, "-J": true, "-R": true})
+		default:
+			return base, cur[1:]
+		}
+	}
+	return "", nil
+}
+
+func skipEnvArgs(args []string) []string {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			return args[i+1:]
+		}
+		if a == "-u" || a == "-C" || a == "-S" {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			i++
+			continue
+		}
+		if strings.Contains(a, "=") && !strings.HasPrefix(a, "/") && !strings.HasPrefix(a, ".") {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(args) {
+		return nil
+	}
+	return args[i:]
+}
+
+func skipLeadingFlags(args []string, takesVal map[string]bool) []string {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			return args[i+1:]
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			break
+		}
+		if takesVal != nil && takesVal[a] {
+			i += 2
+			continue
+		}
+		i++
+	}
+	if i >= len(args) {
+		return nil
+	}
+	return args[i:]
+}
+
+func checkCommandRedLine(bin string, args []string) string {
+	switch bin {
+	case "sudo", "su", "osascript", "security", "open":
+		return fmt.Sprintf("forbidden command %q", bin)
+	case "shutdown", "reboot", "halt", "poweroff":
+		return fmt.Sprintf("forbidden system power command %q", bin)
+	case "rm":
+		return checkRmRedLine(args)
+	case "dd":
+		return checkDDRedLine(args)
+	case "chmod":
+		return checkChmodRedLine(args)
+	case "kill":
+		return checkKillRedLine(args)
+	default:
+		if strings.HasPrefix(bin, "mkfs") || strings.HasPrefix(bin, "newfs") {
+			return fmt.Sprintf("forbidden filesystem format command %q", bin)
+		}
+		return ""
+	}
+}
+
+func checkRmRedLine(args []string) string {
+	recursive, force, targets := parseRmArgs(args)
+	if !recursive {
+		return ""
+	}
+	for _, t := range targets {
+		if isDestructiveRmTarget(strings.TrimSpace(t), force) {
+			return fmt.Sprintf("destructive rm target %q", strings.TrimSpace(t))
+		}
+	}
+	return ""
+}
+
+func parseRmArgs(args []string) (recursive, force bool, targets []string) {
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") && a != "-" && a != "--" {
+			lower := strings.ToLower(a)
+			if strings.Contains(lower, "r") {
+				recursive = true
+			}
+			if strings.Contains(lower, "f") {
+				force = true
+			}
+			continue
+		}
+		if a != "--" {
+			targets = append(targets, a)
+		}
+	}
+	return recursive, force, targets
+}
+
+func isDestructiveRmTarget(clean string, force bool) bool {
+	switch clean {
+	case "/", "/*", "~", "~/*", "*":
+		return true
+	case ".", "..":
+		return force
+	default:
+		return false
+	}
+}
+
+func checkDDRedLine(args []string) string {
+	hasIf, hasDevOf := false, false
+	for _, a := range args {
+		low := strings.ToLower(a)
+		if strings.HasPrefix(low, "if=") {
+			hasIf = true
+		}
+		if strings.HasPrefix(low, "of=/dev/") {
+			hasDevOf = true
+		}
+	}
+	if hasIf && hasDevOf {
+		return "destructive dd write to /dev/*"
+	}
+	return ""
+}
+
+func checkChmodRedLine(args []string) string {
+	recursive, mode777, rootTarget := false, false, false
+	for _, a := range args {
+		if a == "-R" || a == "--recursive" {
+			recursive = true
+		}
+		if a == "777" || a == "0777" || a == "a+rwx" {
+			mode777 = true
+		}
+		if a == "/" {
+			rootTarget = true
+		}
+	}
+	if recursive && mode777 && rootTarget {
+		return "destructive chmod -R 777 /"
+	}
+	return ""
+}
+
+func checkKillRedLine(args []string) string {
+	sig9, pid1 := false, false
+	for _, a := range args {
+		up := strings.ToUpper(a)
+		if up == "-9" || up == "-KILL" || up == "-SIGKILL" {
+			sig9 = true
+		}
+		if a == "1" || a == "-1" {
+			pid1 = true
+		}
+	}
+	if sig9 && pid1 {
+		return "destructive kill -9 1"
+	}
+	return ""
+}
+
+func checkPipeToShell(pipe *syntax.BinaryCmd) string {
+	var lhsBin, rhsBin string
+	if call, ok := pipe.X.Cmd.(*syntax.CallExpr); ok {
+		lhsBin, _ = unwrapWrapperCommand(extractBestEffortWords(call.Args))
+	}
+	if call, ok := pipe.Y.Cmd.(*syntax.CallExpr); ok {
+		rhsBin, _ = unwrapWrapperCommand(extractBestEffortWords(call.Args))
+	}
+	isFetch := lhsBin == "curl" || lhsBin == "wget"
+	isShell := rhsBin == "sh" || rhsBin == "bash" || rhsBin == "zsh" || rhsBin == "dash" || rhsBin == "ksh"
+	if isFetch && isShell {
+		return fmt.Sprintf("remote pipe-to-shell (%s | %s)", lhsBin, rhsBin)
+	}
+	return ""
+}
+
+func detectRawRedLine(rawCmd, realHomeDir string) string {
+	compact := strings.ReplaceAll(strings.ToLower(rawCmd), " ", "")
+	if strings.Contains(compact, ":(){:|:&};:") || strings.Contains(compact, ":(){:|:&}") {
+		return "fork bomb detected"
+	}
+	if strings.Contains(compact, ">/dev/disk") {
+		return "redirect targeting /dev/disk*"
+	}
+	return checkSensitivePathRef(rawCmd, realHomeDir)
+}
+
+func checkSensitivePathRef(text, realHomeDir string) string {
+	low := strings.ToLower(text)
+	needles := []string{
+		"~/.ssh", ".ssh/",
+		"~/.aws", ".aws/",
+		"~/.gnupg", ".gnupg/",
+		"~/.kube", ".kube/",
+		"~/.config/gcloud", ".config/gcloud",
+		"~/.qwg", ".qwg/",
+		"library/keychains",
+		"library/cookies",
+		"library/application support/keychain",
+		"library/mail",
+		"library/messages",
+	}
+	if realHomeDir != "" {
+		homeLow := strings.ToLower(filepath.Clean(realHomeDir))
+		for _, suffix := range []string{
+			".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud", ".qwg",
+			"library/keychains", "library/cookies", "library/application support/keychain",
+			"library/mail", "library/messages",
+		} {
+			needles = append(needles, homeLow+"/"+suffix)
+		}
+	}
+	for _, n := range needles {
+		if strings.Contains(low, n) {
+			return fmt.Sprintf("sensitive path reference %q", n)
+		}
+	}
+	return ""
+}
+
+func extractBestEffortWords(args []*syntax.Word) []string {
+	out := make([]string, 0, len(args))
+	for _, w := range args {
+		out = append(out, bestEffortWord(w))
+	}
+	return out
+}
+
+func bestEffortWord(word *syntax.Word) string {
+	if word == nil {
+		return ""
+	}
+	var sb strings.Builder
+	for _, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			sb.WriteString(p.Value)
+		case *syntax.SglQuoted:
+			sb.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, inner := range p.Parts {
+				if lit, ok := inner.(*syntax.Lit); ok {
+					sb.WriteString(lit.Value)
+				}
+			}
+		}
+	}
+	return sb.String()
+}

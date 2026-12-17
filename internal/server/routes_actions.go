@@ -1,0 +1,463 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
+	"github.com/qwegnai/qwegn-agent/internal/loop"
+	"github.com/qwegnai/qwegn-agent/internal/store"
+)
+
+func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Content        string                 `json:"content"`
+		Attachments    []loop.AttachmentInput `json:"attachments"`
+		IdempotencyKey string                 `json:"idempotency_key"`
+	}
+	if !decodeStrictJSON(w, r, largeMaxBodyBytes, false, &req) {
+		return
+	}
+
+	info, err := s.loop.StartTurn(r.Context(), id, loop.TurnRequest{
+		Content:        req.Content,
+		Attachments:    req.Attachments,
+		IdempotencyKey: req.IdempotencyKey,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+		case errors.Is(err, loop.ErrInvalidTurnInput):
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		case errors.Is(err, loop.ErrSessionBusy):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Session already has an active turn.", nil)
+		case errors.Is(err, loop.ErrIdempotencyConflict):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "IDEMPOTENCY_CONFLICT", "idempotency_key reused with different payload.", nil)
+		default:
+			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "TURN_START_ERROR", "Failed to start turn.", nil)
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"session_id":   info.SessionID,
+		"turn_id":      info.TurnID,
+		"user_message": loop.ToMessageDTO(info.UserMessage, info.UserParts),
+		"status":       "running",
+		"snapshot_seq": info.SnapshotSeq,
+	})
+}
+
+func (s *Server) handleContinueSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		ExtraSteps int `json:"extra_steps"`
+	}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
+		return
+	}
+
+	info, err := s.loop.ContinuePaused(r.Context(), id, req.ExtraSteps)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+		case errors.Is(err, loop.ErrSessionNotPaused):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_NOT_PAUSED", "Session is not in paused state.", nil)
+		case errors.Is(err, loop.ErrSessionBusy):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Session already has an active turn.", nil)
+		default:
+			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "TURN_START_ERROR", "Failed to continue session.", nil)
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"session_id":   info.SessionID,
+		"turn_id":      info.TurnID,
+		"status":       "running",
+		"snapshot_seq": info.SnapshotSeq,
+	})
+}
+
+func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct{}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
+		return
+	}
+	stopped, err := s.loop.StopSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STOP_ERROR", "Failed to stop session.", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id": id,
+		"stopped":    stopped,
+		"status":     "idle",
+	})
+}
+
+func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		KeepTailCount int `json:"keep_tail_count"`
+	}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
+		return
+	}
+	comp, err := s.loop.CompactNow(r.Context(), id, req.KeepTailCount)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+		case errors.Is(err, loop.ErrSessionBusy):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Cannot compact while session is running.", nil)
+		default:
+			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "COMPACT_ERROR", "Failed to compact session.", nil)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"compaction":           loop.ToCompactionDTO(comp),
+		"prompt_tokens_before": comp.TokensBefore,
+		"prompt_tokens_after":  comp.TokensAfter,
+		"fallback_used":        comp.FallbackUsed,
+		"archived_count":       comp.ArchivedCount,
+	})
+}
+
+func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Decision string `json:"decision"`
+	}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &req) {
+		return
+	}
+
+	var status store.ApprovalStatus
+	switch req.Decision {
+	case "approve_once":
+		status = store.ApprovalApprovedOnce
+	case "approve_session":
+		status = store.ApprovalApprovedSession
+	case "deny":
+		status = store.ApprovalDenied
+	default:
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "decision must be approve_once, approve_session, or deny.", nil)
+		return
+	}
+
+	resolved, err := s.loop.ResolveApproval(r.Context(), id, status)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "APPROVAL_NOT_FOUND", "Approval not found.", nil)
+		case errors.Is(err, loop.ErrApproveSessionNotAllowed):
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "approve_session is not permitted for this tool call.", nil)
+		case errors.Is(err, loop.ErrApprovalExpired), errors.Is(err, store.ErrApprovalExpired):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "APPROVAL_EXPIRED", "Approval has expired.", nil)
+		case errors.Is(err, store.ErrApprovalAlreadyResolved):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "APPROVAL_ALREADY_RESOLVED", "Approval was already resolved.", nil)
+		default:
+			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "APPROVAL_ERROR", "Failed to resolve approval.", nil)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"approval": loop.ToApprovalDTO(resolved),
+	})
+}
+
+func (s *Server) handleUndoToolRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Force bool `json:"force"`
+	}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
+		return
+	}
+
+	res, err := s.loop.UndoToolRun(r.Context(), id, req.Force)
+	if err != nil {
+		if drift, ok := errors.AsType[*loop.UndoDriftError](err); ok {
+			var actual any
+			if drift.ActualSHA256 != "" {
+				actual = drift.ActualSHA256
+			}
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "UNDO_DRIFT_CONFLICT",
+				"Workspace file changed since edit; retry with force=true to overwrite.",
+				map[string]any{
+					"rel_path":        drift.RelPath,
+					"expected_sha256": drift.ExpectedSHA256,
+					"actual_sha256":   actual,
+				},
+			)
+			return
+		}
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "TOOL_RUN_NOT_FOUND", "Tool run not found.", nil)
+		case errors.Is(err, loop.ErrSessionBusy):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Cannot undo while session has an active run.", nil)
+		case errors.Is(err, loop.ErrUndoUnsupported):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "UNDO_UNSUPPORTED", err.Error(), nil)
+		default:
+			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "UNDO_ERROR", "Failed to undo tool run.", nil)
+		}
+		return
+	}
+
+	var restoredBlob *string
+	if res.RestoredBlobID != "" {
+		b := res.RestoredBlobID
+		restoredBlob = &b
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tool_run_id":      res.ToolRunID,
+		"rel_path":         res.RelPath,
+		"edit_action":      string(res.EditAction),
+		"restored_blob_id": restoredBlob,
+		"undone_at":        loop.FormatTime(res.UndoneAt),
+		"forced":           res.Forced,
+	})
+}
+
+func (s *Server) handleGetBlob(w http.ResponseWriter, r *http.Request) {
+	sha := r.PathValue("sha256")
+	if !isLowerHex64(sha) {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "Invalid blob sha256 digest.", nil)
+		return
+	}
+
+	q := r.URL.Query()
+	download := q.Get("download") == "1" || strings.EqualFold(q.Get("download"), "true")
+	offset, limit, err := parseBlobRangeParams(q, download)
+	if err != nil {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		return
+	}
+
+	blob, data, err := s.store.GetBlobRange(r.Context(), sha, offset, limit)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "BLOB_NOT_FOUND", "Blob not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to read blob.", nil)
+		return
+	}
+
+	hasMore := !download && (offset+int64(len(data)) < blob.Bytes)
+	baseMIME, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(blob.MIME)), ";")
+	disp := "inline"
+	if download || !isSafeInlineBlobMIME(baseMIME) {
+		disp = fmt.Sprintf(`attachment; filename="%s"`, sanitizeDownloadFilename(blob.Name, sha))
+	}
+
+	w.Header().Set("Content-Type", blob.MIME)
+	w.Header().Set("Content-Disposition", disp)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("X-Blob-Total-Bytes", strconv.FormatInt(blob.Bytes, 10))
+	w.Header().Set("X-Blob-Has-More", strconv.FormatBool(hasMore))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	//nolint:gosec // G705: blob bytes served with CSP sandbox, nosniff, and forced attachment for non-allowlisted MIME types.
+	_, _ = w.Write(data)
+}
+
+func parseBlobRangeParams(q map[string][]string, download bool) (offset, limit int64, err error) {
+	if download {
+		return 0, maxBlobDownloadLimit, nil
+	}
+	offset = 0
+	limit = defaultBlobSliceLimit
+	if vals := q["offset"]; len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
+		v, pErr := strconv.ParseInt(strings.TrimSpace(vals[0]), 10, 64)
+		if pErr != nil || v < 0 {
+			return 0, 0, errors.New("invalid blob offset")
+		}
+		offset = v
+	}
+	if vals := q["limit"]; len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
+		v, pErr := strconv.ParseInt(strings.TrimSpace(vals[0]), 10, 64)
+		if pErr != nil || v < 1 || v > maxBlobSliceLimit {
+			return 0, 0, errors.New("invalid blob limit (1..1048576)")
+		}
+		limit = v
+	}
+	return offset, limit, nil
+}
+
+func (s *Server) fetchContextBudget(ctx context.Context) int {
+	if s.engine == nil {
+		return 32768
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+	defer cancel()
+	info, err := s.engine.Info(probeCtx)
+	if err != nil || info.ContextBudget <= 0 {
+		return 32768
+	}
+	return info.ContextBudget
+}
+
+func (s *Server) fetchVaultRoots(ctx context.Context) []string {
+	roots := make([]string, 0, 4)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		ws := filepath.Join(home, ".qwg", "workspaces")
+		if canon, err := filepath.EvalSymlinks(ws); err == nil {
+			roots = append(roots, filepath.Clean(canon))
+		} else {
+			roots = append(roots, filepath.Clean(ws))
+		}
+	}
+	if s.engine == nil {
+		return roots
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+	defer cancel()
+	cfg, err := s.engine.EngineSettings(probeCtx)
+	if err != nil {
+		return roots
+	}
+	for _, raw := range cfg.AllowedWorkspaceRoots {
+		if resolved := canonicalizeVaultRoot(raw); resolved != "" {
+			roots = append(roots, resolved)
+		}
+	}
+	return roots
+}
+
+func canonicalizeVaultRoot(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	expanded, expErr := config.ExpandTilde(trimmed)
+	if expErr != nil {
+		expanded = trimmed
+	}
+	if canon, err := filepath.EvalSymlinks(expanded); err == nil {
+		return filepath.Clean(canon)
+	}
+	return filepath.Clean(expanded)
+}
+
+func (s *Server) isVaultAuthorized(ctx context.Context, canonicalPath string) bool {
+	if canonicalPath == "" {
+		return false
+	}
+	return isPathInRoots(canonicalPath, s.fetchVaultRoots(ctx))
+}
+
+func isPathInRoots(candidate string, roots []string) bool {
+	if candidate == "" {
+		return false
+	}
+	for _, root := range roots {
+		if root != "" && config.IsPathContained(candidate, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeInlineBlobMIME(baseMIME string) bool {
+	switch baseMIME {
+	case "text/plain", "image/png", "image/jpeg", "image/webp", "image/gif", "video/mp4", "video/webm":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeDownloadFilename(name *string, fallbackSHA string) string {
+	raw := fallbackSHA
+	if name != nil && strings.TrimSpace(*name) != "" {
+		raw = filepath.Base(strings.TrimSpace(*name))
+	}
+	var sb strings.Builder
+	for _, r := range raw {
+		if isSafeFilenameRune(r) {
+			sb.WriteRune(r)
+		}
+	}
+	if sb.Len() == 0 {
+		return fallbackSHA
+	}
+	return sb.String()
+}
+
+func isSafeFilenameRune(r rune) bool {
+	if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+		return true
+	}
+	return r == '.' || r == '_' || r == '-'
+}
+
+func isSafeSessionIDSegment(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for i := range len(id) {
+		if !isSessionIDByte(id[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSessionIDByte(c byte) bool {
+	if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+		return true
+	}
+	return c == '-' || c == '_'
+}
+
+func (s *Server) removeSessionScratch(sessionID string) {
+	if s.dataDir == "" || !isSafeSessionIDSegment(sessionID) {
+		return
+	}
+	scratchRoot, err := os.OpenRoot(filepath.Join(s.dataDir, "scratch"))
+	if err != nil {
+		return
+	}
+	defer func() { _ = scratchRoot.Close() }()
+	_ = scratchRoot.RemoveAll(sessionID)
+}
+
+func (s *Server) triggerAsyncBlobGC() {
+	s.bgWG.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = s.store.SweepUnreferencedBlobs(ctx, s.nowFn().UTC().Add(-60*time.Second))
+	})
+}

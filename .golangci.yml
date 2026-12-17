@@ -1,0 +1,135 @@
+version: "2"
+
+run:
+  concurrency: 4
+  timeout: 5m
+  tests: true
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 50
+
+linters:
+  enable:
+    # Correctness & errors
+    - govet
+    - staticcheck
+    - unused
+    - errcheck
+    - errorlint
+    - nilerr
+    - forcetypeassert
+    - copyloopvar
+    - durationcheck
+    - reassign
+    - exhaustive
+    # Security & resources
+    - gosec
+    - bidichk
+    - asciicheck
+    - bodyclose
+    - noctx
+    - containedctx
+    - fatcontext
+    - sqlclosecheck
+    - rowserrcheck
+    # Architecture & complexity
+    - depguard
+    - gocyclo
+    - nestif
+    - funlen
+    - gochecknoinits
+    - gochecknoglobals
+    # Logging, testing & style
+    - sloglint
+    - loggercheck
+    - thelper
+    - usetesting
+    - paralleltest
+    - gocritic
+    - revive
+    - godot
+    - misspell
+    - dupword
+    - predeclared
+    - errname
+    - nolintlint
+    - modernize
+    - intrange
+    - usestdlibvars
+
+  settings:
+    depguard:
+      rules:
+        prod:
+          files:
+            - "$all"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/qwegnai/qwegn-agent
+            - modernc.org/sqlite
+            - mvdan.cc/sh/v3/syntax
+            - golang.org/x/sys/unix
+        tests:
+          files:
+            - "$test"
+          allow:
+            - $gostd
+            - github.com/qwegnai/qwegn-agent
+            - modernc.org/sqlite
+            - mvdan.cc/sh/v3/syntax
+            - golang.org/x/sys/unix
+            - go.uber.org/goleak
+    errcheck:
+      check-type-assertions: true
+    exhaustive:
+      default-signifies-exhaustive: true
+    funlen:
+      lines: 120
+      statements: 80
+    gocyclo:
+      min-complexity: 13
+    gosec:
+      excludes:
+        - G104 # Covered by errcheck with stricter rules.
+    nestif:
+      min-complexity: 6
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+
+  exclusions:
+    paths:
+      - vendor$
+      - third_party$
+    rules:
+      - path: _test\.go
+        linters:
+          - funlen
+          - gocyclo
+          - gosec
+          - gochecknoglobals
+          - errcheck
+      - linters:
+          - gochecknoglobals
+        text: "Err[A-Z]"
+      - path: internal/ui/embed\.go
+        linters:
+          - gochecknoglobals
+      - linters:
+          - paralleltest
+        path: cmd/qwg-agent/
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    gofumpt:
+      extra:
+        group-params: true

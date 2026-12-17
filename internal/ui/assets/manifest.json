@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "entry": "/ui/agent/agent.js",
+  "styles": [
+    "/ui/agent/agent.css",
+    "/ui/agent/css/agent-cards.css"
+  ]
+}

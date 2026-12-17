@@ -1,0 +1,98 @@
+package sandbox
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestRenderProfile_OrderingAndValidation(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	agentRoot := filepath.Join(tmp, "qwg-root")
+	scratchEnv := filepath.Join(agentRoot, "agent", "scratch", smokeUUIDv7, "env")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	if err := os.MkdirAll(scratchEnv, 0o700); err != nil {
+		t.Fatalf("mkdir scratchEnv: %v", err)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+
+	runner, err := NewSeatbeltRunner()
+	if err != nil {
+		t.Fatalf("NewSeatbeltRunner: %v", err)
+	}
+
+	profile, err := runner.RenderProfile(ProfileOptions{
+		WorkspaceRoot: wsDir,
+		ScratchEnvDir: scratchEnv,
+		AgentDataDir:  agentRoot,
+		RealHomeDir:   home,
+	})
+	if err != nil {
+		t.Fatalf("RenderProfile: %v", err)
+	}
+
+	denyAgentIdx := strings.Index(profile, `(param "AGENT_DATA_DIR")`)
+	allowScratchIdx := strings.Index(profile, `(param "SCRATCH_ENV")`)
+	denyNetIdx := strings.Index(profile, `(deny network*)`)
+	denyOpenIdx := strings.Index(profile, `(literal "/usr/bin/open")`)
+	denySSHIdx := strings.Index(profile, `(param "REAL_HOME_SSH")`)
+
+	if denyAgentIdx < 0 || allowScratchIdx < 0 || denyAgentIdx >= allowScratchIdx {
+		t.Fatalf("AGENT_DATA_DIR deny (%d) must precede SCRATCH_ENV allow (%d)", denyAgentIdx, allowScratchIdx)
+	}
+	if denyNetIdx <= allowScratchIdx || denyOpenIdx <= allowScratchIdx || denySSHIdx <= allowScratchIdx {
+		t.Fatalf("terminal denies must follow SCRATCH_ENV allow")
+	}
+	if strings.Contains(profile, "ipc-posix-shm") || strings.Contains(profile, "coreservicesd") {
+		t.Fatalf("profile must not allow global ipc-posix-shm or coreservicesd")
+	}
+
+	// Non-UUIDv7 scratch dir must be rejected.
+	badScratch := filepath.Join(agentRoot, "agent", "scratch", "not-a-uuid", "env")
+	if err := os.MkdirAll(badScratch, 0o700); err != nil {
+		t.Fatalf("mkdir badScratch: %v", err)
+	}
+	if _, err := runner.RenderProfile(ProfileOptions{
+		WorkspaceRoot: wsDir,
+		ScratchEnvDir: badScratch,
+		AgentDataDir:  agentRoot,
+		RealHomeDir:   home,
+	}); !errors.Is(err, ErrPathEscaped) {
+		t.Fatalf("non-UUIDv7 scratch err = %v, want ErrPathEscaped", err)
+	}
+
+	// Extra read path inside AGENT_DATA_DIR must be rejected.
+	if _, err := runner.RenderProfile(ProfileOptions{
+		WorkspaceRoot:         wsDir,
+		ScratchEnvDir:         scratchEnv,
+		AgentDataDir:          agentRoot,
+		RealHomeDir:           home,
+		SandboxExtraReadPaths: []string{agentRoot},
+	}); err == nil {
+		t.Fatalf("expected extra read path inside AGENT_DATA_DIR to fail")
+	}
+
+	// Workspace inside AGENT_DATA_DIR must be rejected (defense-in-depth because WORKSPACE allow follows AGENT_DATA_DIR deny).
+	wsInsideAgent := filepath.Join(agentRoot, "nested-ws")
+	if err := os.MkdirAll(wsInsideAgent, 0o700); err != nil {
+		t.Fatalf("mkdir wsInsideAgent: %v", err)
+	}
+	if _, err := runner.RenderProfile(ProfileOptions{
+		WorkspaceRoot: wsInsideAgent,
+		ScratchEnvDir: scratchEnv,
+		AgentDataDir:  agentRoot,
+		RealHomeDir:   home,
+	}); !errors.Is(err, ErrPathEscaped) {
+		t.Fatalf("workspace inside AGENT_DATA_DIR err = %v, want ErrPathEscaped", err)
+	}
+}

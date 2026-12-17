@@ -1,0 +1,206 @@
+/**
+ * Lightweight Light-DOM helpers and deterministic formatters for Qwegn Agent UI.
+ * All dynamic text renders via textContent or value; zero raw HTML string interpolation.
+ */
+
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Creates a DOM element with safe attributes, properties, event listeners, and children.
+ * @param {string} tag
+ * @param {Record<string, unknown> | null} [attrs]
+ * @param {...(Node | string | number | boolean | null | undefined)} children
+ * @returns {HTMLElement}
+ */
+export function h(tag, attrs = null, ...children) {
+  const el = document.createElement(tag);
+  if (attrs) {
+    for (const [key, val] of Object.entries(attrs)) {
+      if (val === undefined || val === null || val === false) continue;
+      if (key === "className") {
+        el.className = String(val);
+      } else if (key === "text") {
+        el.textContent = String(val);
+      } else if (key === "value") {
+        el.value = String(val);
+      } else if (key === "dataset" && typeof val === "object") {
+        for (const [dKey, dVal] of Object.entries(val)) {
+          if (dVal !== undefined && dVal !== null) {
+            el.dataset[dKey] = String(dVal);
+          }
+        }
+      } else if (key === "on" && typeof val === "object") {
+        for (const [evt, handler] of Object.entries(val)) {
+          if (typeof handler === "function") {
+            el.addEventListener(evt, handler);
+          }
+        }
+      } else if (val === true) {
+        el.setAttribute(key, "");
+      } else {
+        el.setAttribute(key, String(val));
+      }
+    }
+  }
+  appendChildren(el, children);
+  return el;
+}
+
+/**
+ * Appends nested children safely, converting strings/numbers into Text nodes.
+ * @param {Node} parent
+ * @param {Array<unknown>} items
+ */
+function appendChildren(parent, items) {
+  for (const item of items) {
+    if (item === null || item === undefined || item === false) continue;
+    if (Array.isArray(item)) {
+      appendChildren(parent, item);
+    } else if (item instanceof Node) {
+      parent.appendChild(item);
+    } else {
+      parent.appendChild(document.createTextNode(String(item)));
+    }
+  }
+}
+
+/**
+ * Replaces all children of a container safely.
+ * @param {Element} parent
+ * @param {...(Node | string | number | boolean | null | undefined)} children
+ */
+export function replaceContent(parent, ...children) {
+  const frag = document.createDocumentFragment();
+  appendChildren(frag, children);
+  parent.replaceChildren(frag);
+}
+
+/**
+ * Validates a 64-character lowercase SHA-256 hex digest.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isValidSha256(value) {
+  return typeof value === "string" && SHA256_RE.test(value);
+}
+
+/**
+ * Truncates a SHA-256 hash to 12 hex characters for compact display.
+ * @param {string | null | undefined} sha
+ * @returns {string}
+ */
+export function shortSha(sha) {
+  if (!sha || typeof sha !== "string") return "<deleted>";
+  return sha.length > 12 ? `${sha.slice(0, 12)}…` : sha;
+}
+
+/**
+ * Formats byte counts cleanly for tool outputs, attachments, and diffs.
+ * @param {number} bytes
+ * @returns {string}
+ */
+export function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return "0 B";
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n >= 10 * 1024 ? 0 : 1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+/**
+ * Formats token counts, delegating to host bridge formatter when provided.
+ * @param {number} count
+ * @param {{ formatTokenCount?: (n: number) => string } | null} [bridge]
+ * @returns {string}
+ */
+export function formatTokens(count, bridge = null) {
+  const n = Number(count);
+  if (!Number.isFinite(n) || n < 0) return "0";
+  if (bridge && typeof bridge.formatTokenCount === "function") {
+    return bridge.formatTokenCount(n);
+  }
+  return Math.round(n).toLocaleString();
+}
+
+/**
+ * Formats elapsed duration between two ISO timestamps.
+ * @param {string | null | undefined} startIso
+ * @param {string | null | undefined} endIso
+ * @returns {string}
+ */
+export function formatDuration(startIso, endIso) {
+  if (!startIso || !endIso) return "";
+  const ms = Date.parse(endIso) - Date.parse(startIso);
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
+  const mins = Math.floor(ms / 60_000);
+  const secs = Math.round((ms % 60_000) / 1000);
+  return `${mins}m ${secs}s`;
+}
+
+/**
+ * Formats a compact relative or clock time string from RFC 3339 timestamps.
+ * @param {string | null | undefined} iso
+ * @returns {string}
+ */
+export function formatRelativeTime(iso) {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "just now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+/**
+ * Formats remaining countdown seconds as MM:SS.
+ * @param {number} totalSeconds
+ * @returns {string}
+ */
+export function formatCountdown(totalSeconds) {
+  const sec = Math.max(0, Math.ceil(totalSeconds));
+  const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+  const ss = String(sec % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+/**
+ * Caps inline tool preview text to <= 8,192 UTF-8 bytes (4 KiB head + marker + 3.5 KiB tail).
+ * @param {string} text
+ * @returns {{ text: string, truncated: boolean }}
+ */
+export function capPreviewText(text) {
+  if (typeof text !== "string" || text.length === 0) {
+    return { text: "", truncated: false };
+  }
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(text);
+  if (bytes.byteLength <= 8192) {
+    return { text, truncated: false };
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const head = decoder.decode(bytes.subarray(0, 4096));
+  const tail = decoder.decode(bytes.subarray(bytes.byteLength - 3584));
+  const omitted = bytes.byteLength - 7680;
+  return {
+    text: `${head}\n… [${formatBytes(omitted)} omitted — open View Full Output] …\n${tail}`,
+    truncated: true,
+  };
+}
+
+/**
+ * Generates an ASCII request or idempotency identifier matching ^[A-Za-z0-9._:-]{1,48}$.
+ * @param {string} prefix
+ * @returns {string}
+ */
+export function makeClientId(prefix) {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}_${crypto.randomUUID()}`.slice(0, 48);
+  }
+  const rand = Math.random().toString(36).slice(2, 12);
+  return `${prefix}_${Date.now().toString(36)}_${rand}`.slice(0, 48);
+}

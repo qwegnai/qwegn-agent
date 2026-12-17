@@ -1,0 +1,293 @@
+package ui_test
+
+import (
+	"context"
+	"encoding/json"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"go.uber.org/goleak"
+
+	"github.com/qwegnai/qwegn-agent/internal/ui"
+)
+
+type uiManifest struct {
+	Version int      `json:"version"`
+	Entry   string   `json:"entry"`
+	Styles  []string `json:"styles"`
+}
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
+
+func TestAssetsManifestAndOfflineInvariants(t *testing.T) {
+	t.Parallel()
+
+	fsys := ui.Assets()
+	rawManifest, err := fs.ReadFile(fsys, "manifest.json")
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+
+	var manifest uiManifest
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		t.Fatalf("unmarshal manifest.json: %v", err)
+	}
+	if manifest.Version != 1 {
+		t.Fatalf("manifest.version = %d, want 1", manifest.Version)
+	}
+	if !strings.HasPrefix(manifest.Entry, "/ui/agent/") || !strings.HasSuffix(manifest.Entry, ".js") {
+		t.Fatalf("invalid manifest.entry: %q", manifest.Entry)
+	}
+	if len(manifest.Styles) == 0 {
+		t.Fatal("manifest.styles must be non-empty")
+	}
+
+	expectedAssets := []string{
+		"manifest.json",
+		"agent.js",
+		"agent.css",
+		"css/agent-cards.css",
+		"js/dom.js",
+		"js/platform.js",
+		"js/store.js",
+		"js/api.js",
+		"js/components/status-bar.js",
+		"js/components/sidebar.js",
+		"js/components/workspace-bar.js",
+		"js/components/tool-card.js",
+		"js/components/approval-card.js",
+		"js/components/context-meter.js",
+		"js/components/settings-drawer.js",
+		"js/components/transcript.js",
+	}
+	for _, rel := range expectedAssets {
+		if _, statErr := fs.Stat(fsys, rel); statErr != nil {
+			t.Errorf("expected embedded asset %q missing: %v", rel, statErr)
+		}
+	}
+
+	for _, styleURL := range manifest.Styles {
+		if !strings.HasPrefix(styleURL, "/ui/agent/") || !strings.HasSuffix(styleURL, ".css") {
+			t.Fatalf("invalid manifest style path: %q", styleURL)
+		}
+		rel := strings.TrimPrefix(styleURL, "/ui/agent/")
+		if _, statErr := fs.Stat(fsys, rel); statErr != nil {
+			t.Errorf("manifest style %q missing from embed.FS: %v", styleURL, statErr)
+		}
+	}
+
+	urlRe := regexp.MustCompile(`(?i)https?://[^\s'"<>)]+`)
+	inlineHandlerRe := regexp.MustCompile(`(?i)<[a-z][^>]*\bon[a-z]+\s*=`)
+	cardPanelContainerRe := regexp.MustCompile(`(?s)\.card-panel\s*\{[^}]*container-type\s*:`)
+	allowedNS := map[string]bool{
+		"http://www.w3.org/2000/svg":   true,
+		"http://www.w3.org/1999/xhtml": true,
+	}
+
+	err = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, readErr := fs.ReadFile(fsys, p)
+		if readErr != nil {
+			return readErr
+		}
+		text := string(data)
+		lines := strings.Count(text, "\n") + 1
+		if lines > 500 {
+			t.Errorf("asset %s has %d lines, exceeds 500-line target cap", p, lines)
+		}
+		for _, match := range urlRe.FindAllString(text, -1) {
+			trimmed := strings.TrimRight(match, ".,;:")
+			if !allowedNS[trimmed] {
+				t.Errorf("asset %s contains forbidden external URL %q", p, trimmed)
+			}
+		}
+		if inlineHandlerRe.MatchString(text) {
+			t.Errorf("asset %s contains forbidden inline event handler attribute", p)
+		}
+		if strings.Contains(text, "innerHTML") || strings.Contains(text, "outerHTML") {
+			t.Errorf("asset %s contains forbidden innerHTML/outerHTML reference", p)
+		}
+		if path.Ext(p) == ".css" && cardPanelContainerRe.MatchString(text) {
+			t.Errorf("asset %s must not set container-type on .card-panel", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk embedded assets: %v", err)
+	}
+}
+
+func TestHandlerServesHardenedAssets(t *testing.T) {
+	t.Parallel()
+
+	handler := ui.Handler()
+	cases := []struct {
+		name     string
+		method   string
+		path     string
+		wantCode int
+		wantType string
+	}{
+		{
+			name:     "manifest GET",
+			method:   http.MethodGet,
+			path:     "/ui/agent/manifest.json",
+			wantCode: http.StatusOK,
+			wantType: "application/json; charset=utf-8",
+		},
+		{
+			name:     "entry JS GET",
+			method:   http.MethodGet,
+			path:     "/ui/agent/agent.js",
+			wantCode: http.StatusOK,
+			wantType: "application/javascript; charset=utf-8",
+		},
+		{
+			name:     "nested component JS GET",
+			method:   http.MethodGet,
+			path:     "/ui/agent/js/components/tool-card.js",
+			wantCode: http.StatusOK,
+			wantType: "application/javascript; charset=utf-8",
+		},
+		{
+			name:     "stylesheet CSS GET",
+			method:   http.MethodGet,
+			path:     "/ui/agent/css/agent-cards.css",
+			wantCode: http.StatusOK,
+			wantType: "text/css; charset=utf-8",
+		},
+		{
+			name:     "HEAD returns empty body with Content-Length",
+			method:   http.MethodHead,
+			path:     "/ui/agent/agent.css",
+			wantCode: http.StatusOK,
+			wantType: "text/css; charset=utf-8",
+		},
+		{
+			name:     "POST rejected 405",
+			method:   http.MethodPost,
+			path:     "/ui/agent/manifest.json",
+			wantCode: http.StatusMethodNotAllowed,
+		},
+		{
+			name:     "DELETE rejected 405",
+			method:   http.MethodDelete,
+			path:     "/ui/agent/agent.js",
+			wantCode: http.StatusMethodNotAllowed,
+		},
+		{
+			name:     "root directory rejected 404",
+			method:   http.MethodGet,
+			path:     "/ui/agent/",
+			wantCode: http.StatusNotFound,
+		},
+		{
+			name:     "subdirectory listing rejected 404",
+			method:   http.MethodGet,
+			path:     "/ui/agent/js",
+			wantCode: http.StatusNotFound,
+		},
+		{
+			name:     "subdirectory trailing slash rejected 404",
+			method:   http.MethodGet,
+			path:     "/ui/agent/js/",
+			wantCode: http.StatusNotFound,
+		},
+		{
+			name:     "dotdot traversal rejected 404",
+			method:   http.MethodGet,
+			path:     "/ui/agent/../embed.go",
+			wantCode: http.StatusNotFound,
+		},
+		{
+			name:     "backslash traversal rejected 404",
+			method:   http.MethodGet,
+			path:     `/ui/agent/js\api.js`,
+			wantCode: http.StatusNotFound,
+		},
+		{
+			name:     "missing asset rejected 404",
+			method:   http.MethodGet,
+			path:     "/ui/agent/does-not-exist.js",
+			wantCode: http.StatusNotFound,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			req := httptest.NewRequestWithContext(context.Background(), tc.method, tc.path, http.NoBody)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			res := rec.Result()
+			defer res.Body.Close()
+
+			if res.StatusCode != tc.wantCode {
+				t.Fatalf("status = %d, want %d", res.StatusCode, tc.wantCode)
+			}
+
+			// Hardened security headers required on every response.
+			if got := res.Header.Get("Cache-Control"); got != "no-cache" {
+				t.Errorf("Cache-Control = %q, want no-cache", got)
+			}
+			if got := res.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+			}
+			if got := res.Header.Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+				t.Errorf("Cross-Origin-Resource-Policy = %q, want same-origin", got)
+			}
+			if got := res.Header.Get("Referrer-Policy"); got != "no-referrer" {
+				t.Errorf("Referrer-Policy = %q, want no-referrer", got)
+			}
+			if got := res.Header.Get("Vary"); got != "Origin, Sec-Fetch-Site" {
+				t.Errorf("Vary = %q, want Origin, Sec-Fetch-Site", got)
+			}
+			for key := range res.Header {
+				if strings.HasPrefix(strings.ToLower(key), "access-control-allow-") {
+					t.Errorf("forbidden CORS header leaked: %s", key)
+				}
+			}
+
+			// Explicit Content-Length required on every response.
+			clHeader := res.Header.Get("Content-Length")
+			clVal, err := strconv.Atoi(clHeader)
+			if err != nil || clVal <= 0 {
+				t.Fatalf("invalid explicit Content-Length %q", clHeader)
+			}
+
+			if tc.method == http.MethodHead {
+				if rec.Body.Len() != 0 {
+					t.Errorf("HEAD response body len = %d, want 0", rec.Body.Len())
+				}
+			} else if rec.Body.Len() != clVal {
+				t.Errorf("body len = %d, Content-Length = %d", rec.Body.Len(), clVal)
+			}
+
+			if tc.wantType != "" {
+				if got := res.Header.Get("Content-Type"); got != tc.wantType {
+					t.Errorf("Content-Type = %q, want %q", got, tc.wantType)
+				}
+			}
+			if tc.wantCode == http.StatusMethodNotAllowed {
+				if got := res.Header.Get("Allow"); got != "GET, HEAD" {
+					t.Errorf("Allow = %q, want GET, HEAD", got)
+				}
+			}
+		})
+	}
+}

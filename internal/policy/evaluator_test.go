@@ -1,0 +1,298 @@
+package policy
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
+	"github.com/qwegnai/qwegn-agent/internal/engine"
+)
+
+type stubSettings struct {
+	s config.Settings
+}
+
+func (st stubSettings) Get() config.Settings { return st.s }
+
+type stubGuard struct {
+	resp    engine.GuardResponse
+	err     error
+	lastReq engine.GuardRequest
+	calls   int
+}
+
+func (g *stubGuard) Guard(_ context.Context, req engine.GuardRequest) (engine.GuardResponse, error) {
+	g.calls++
+	g.lastReq = req
+	if g.err != nil {
+		return engine.GuardResponse{}, g.err
+	}
+	return g.resp, nil
+}
+
+func TestEvaluator_ModesAndGuardDegradation(t *testing.T) {
+	t.Parallel()
+
+	baseSettings := config.DefaultSettings("/tmp/settings.json")
+	allowDecision := "allow"
+
+	t.Run("read-only denies mutating tools and allows read-only tools", func(t *testing.T) {
+		t.Parallel()
+		eval, err := NewEvaluator(stubSettings{s: baseSettings}, &stubGuard{})
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+
+		res, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:     config.ModeReadOnly,
+			ToolName: "read_file",
+			Mutating: false,
+		})
+		if err != nil || res.Decision != DecisionAllow {
+			t.Fatalf("read_file got (%+v, %v), want allow", res, err)
+		}
+
+		res, err = eval.Evaluate(t.Context(), EvalRequest{
+			Mode:       config.ModeReadOnly,
+			ToolName:   "edit_file",
+			Mutating:   true,
+			EditedPath: "main.go",
+		})
+		if err != nil || res.Decision != DecisionDeny || res.ErrorCode != "READ_ONLY_MODE" {
+			t.Fatalf("edit_file in read-only got (%+v, %v), want deny READ_ONLY_MODE", res, err)
+		}
+	})
+
+	t.Run("sandbox-auto allows AST-simple glob without calling guard, blocks compound injection", func(t *testing.T) {
+		t.Parallel()
+		g := &stubGuard{
+			resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.9, ModelDecision: &allowDecision},
+		}
+		eval, err := NewEvaluator(stubSettings{s: baseSettings}, g)
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+
+		// Simple allowlisted command bypasses guard.
+		res, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:     config.ModeSandboxAuto,
+			ToolName: "run_shell",
+			Mutating: true,
+			Command:  "go test ./...",
+		})
+		if err != nil || res.Decision != DecisionAllow || g.calls != 0 {
+			t.Fatalf("simple allow got (%+v, %v, guardCalls=%d), want allow with 0 calls", res, err, g.calls)
+		}
+
+		// Compound command cannot match allowlist and falls through to guard -> ask (CanApproveSession=false).
+		res, err = eval.Evaluate(t.Context(), EvalRequest{
+			Mode:     config.ModeSandboxAuto,
+			ToolName: "run_shell",
+			Mutating: true,
+			Command:  "go test ./... && echo done",
+		})
+		if err != nil || res.Decision != DecisionAsk || g.calls != 1 || res.CanApproveSession {
+			t.Fatalf("compound command got (%+v, %v, guardCalls=%d), want ask with CanApproveSession=false", res, err, g.calls)
+		}
+	})
+
+	t.Run("degraded sidecar drops sandbox-auto to ask and omits bare sudo in extra_red_lines", func(t *testing.T) {
+		t.Parallel()
+		g := &stubGuard{
+			resp: engine.GuardResponse{
+				Decision:         "confirm",
+				Confidence:       0.0,
+				Reason:           "decision sidecar unavailable",
+				RedLineTriggered: false,
+				ModelDecision:    nil,
+			},
+		}
+		eval, err := NewEvaluator(stubSettings{s: baseSettings}, g)
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+
+		res, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:        config.ModeSandboxAuto,
+			ToolName:    "run_shell",
+			Mutating:    true,
+			Command:     "echo pseudo code",
+			RealHomeDir: "/Users/alice",
+		})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if res.Decision != DecisionAsk || !res.GuardDegraded || !res.CanApproveSession {
+			t.Fatalf("degraded result = %+v, want DecisionAsk + GuardDegraded + CanApproveSession", res)
+		}
+		for _, rl := range g.lastReq.ExtraRedLines {
+			if strings.TrimSpace(rl) == "sudo" {
+				t.Fatalf("extra_red_lines must not include bare 'sudo': %v", g.lastReq.ExtraRedLines)
+			}
+		}
+	})
+
+	t.Run("guard error fails closed to ask; sensitive edit asks in sandbox-auto", func(t *testing.T) {
+		t.Parallel()
+		g := &stubGuard{err: errors.New("connection refused")}
+		eval, err := NewEvaluator(stubSettings{s: baseSettings}, g)
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+
+		res, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:     config.ModeSandboxAuto,
+			ToolName: "run_shell",
+			Mutating: true,
+			Command:  "make build",
+		})
+		if err != nil || res.Decision != DecisionAsk || !res.GuardDegraded {
+			t.Fatalf("guard error result = (%+v, %v), want fail-closed ask + GuardDegraded", res, err)
+		}
+
+		editRes, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:       config.ModeSandboxAuto,
+			ToolName:   "edit_file",
+			Mutating:   true,
+			EditedPath: ".git/hooks/pre-commit",
+		})
+		if err != nil || editRes.Decision != DecisionAsk || !editRes.CanApproveSession {
+			t.Fatalf("sensitive edit result = (%+v, %v), want ask + CanApproveSession", editRes, err)
+		}
+	})
+}
+
+func TestEvaluator_ToolRulesOnEditFileAndVaultMountPathsDocs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("edit_file honors tool_rules deny and ask even in auto and sandbox-auto", func(t *testing.T) {
+		t.Parallel()
+		s := config.DefaultSettings("/tmp/settings.json")
+		s.Locked.AllowAutoMode = true
+		s.Locked.ToolRules.Deny = append(s.Locked.ToolRules.Deny, "edit_file:secrets/*")
+		s.Locked.ToolRules.Ask = append(s.Locked.ToolRules.Ask, "edit_file:migrations/*.sql")
+
+		eval, err := NewEvaluator(stubSettings{s: s}, &stubGuard{})
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+
+		for _, mode := range []config.ApprovalMode{config.ModeSandboxAuto, config.ModeAuto} {
+			denied, err := eval.Evaluate(t.Context(), EvalRequest{
+				Mode:       mode,
+				ToolName:   "edit_file",
+				Mutating:   true,
+				EditedPath: "secrets/prod.yaml",
+			})
+			if err != nil || denied.Decision != DecisionDeny || denied.ErrorCode != "POLICY_DENIED" {
+				t.Errorf("mode=%s edit_file deny got (%+v, %v), want DecisionDeny POLICY_DENIED", mode, denied, err)
+			}
+
+			asked, err := eval.Evaluate(t.Context(), EvalRequest{
+				Mode:       mode,
+				ToolName:   "edit_file",
+				Mutating:   true,
+				EditedPath: "migrations/001.sql",
+			})
+			if err != nil || asked.Decision != DecisionAsk {
+				t.Errorf("mode=%s edit_file ask got (%+v, %v), want DecisionAsk", mode, asked, err)
+			}
+		}
+	})
+
+	t.Run("qwg_vault_mount checks paths/docs for external targets and honors tool_rules", func(t *testing.T) {
+		t.Parallel()
+		s := config.DefaultSettings("/tmp/settings.json")
+		s.Locked.AllowAutoMode = true
+		s.Locked.ToolRules.Deny = append(s.Locked.ToolRules.Deny, "qwg_vault_mount:/etc/*")
+		s.Locked.ToolRules.Ask = append(s.Locked.ToolRules.Ask, "qwg_vault_mount:/Users/alice/audit*")
+
+		eval, err := NewEvaluator(stubSettings{s: s}, &stubGuard{})
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+
+		wsRoot := "/Users/alice/project"
+
+		// External path via paths[] with omitted workspace_path must NOT auto-allow in sandbox-auto or auto,
+		// and must NOT be bypassed by a bare "qwg_vault_mount" session rule.
+		for _, mode := range []config.ApprovalMode{config.ModeSandboxAuto, config.ModeAuto, config.ModeAsk} {
+			res, err := eval.Evaluate(t.Context(), EvalRequest{
+				Mode:              mode,
+				WorkspaceRoot:     wsRoot,
+				ToolName:          "qwg_vault_mount",
+				Mutating:          true,
+				ArgsJSON:          `{"paths":["/Users/alice/other"]}`,
+				SessionAllowRules: []string{"qwg_vault_mount"},
+			})
+			if err != nil || res.Decision != DecisionAsk {
+				t.Errorf("mode=%s external paths[] got (%+v, %v), want DecisionAsk", mode, res, err)
+			}
+			if res.AllowPattern != "qwg_vault_mount:/Users/alice/other" {
+				t.Errorf("mode=%s AllowPattern = %q, want scoped external pattern", mode, res.AllowPattern)
+			}
+		}
+
+		// External doc via docs[] must ask in sandbox-auto.
+		docRes, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:          config.ModeSandboxAuto,
+			WorkspaceRoot: wsRoot,
+			ToolName:      "qwg_vault_mount",
+			Mutating:      true,
+			ArgsJSON:      `{"docs":["/Users/alice/other/spec.pdf"]}`,
+		})
+		if err != nil || docRes.Decision != DecisionAsk {
+			t.Errorf("external docs[] got (%+v, %v), want DecisionAsk", docRes, err)
+		}
+
+		// Multiple external targets must ask with CanApproveSession=false.
+		multiRes, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:          config.ModeSandboxAuto,
+			WorkspaceRoot: wsRoot,
+			ToolName:      "qwg_vault_mount",
+			Mutating:      true,
+			ArgsJSON:      `{"paths":["/Users/alice/a","/Users/alice/b"]}`,
+		})
+		if err != nil || multiRes.Decision != DecisionAsk || multiRes.CanApproveSession {
+			t.Errorf("multi external targets got (%+v, %v), want DecisionAsk with CanApproveSession=false", multiRes, err)
+		}
+
+		// Paths/docs contained inside active WorkspaceRoot allow in sandbox-auto.
+		inWSRes, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:          config.ModeSandboxAuto,
+			WorkspaceRoot: wsRoot,
+			ToolName:      "qwg_vault_mount",
+			Mutating:      true,
+			ArgsJSON:      `{"paths":["/Users/alice/project/sub"],"docs":["/Users/alice/project/README.md"]}`,
+		})
+		if err != nil || inWSRes.Decision != DecisionAllow {
+			t.Errorf("in-workspace paths/docs got (%+v, %v), want DecisionAllow", inWSRes, err)
+		}
+
+		// ToolRules.Deny applies to qwg_vault_mount even in auto mode.
+		denyRes, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:          config.ModeAuto,
+			WorkspaceRoot: wsRoot,
+			ToolName:      "qwg_vault_mount",
+			Mutating:      true,
+			ArgsJSON:      `{"paths":["/etc/passwd"]}`,
+		})
+		if err != nil || denyRes.Decision != DecisionDeny || denyRes.ErrorCode != "POLICY_DENIED" {
+			t.Errorf("vault_mount deny rule got (%+v, %v), want DecisionDeny POLICY_DENIED", denyRes, err)
+		}
+
+		// ToolRules.Ask applies even when target matches workspace or auto mode.
+		askRes, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:          config.ModeAuto,
+			WorkspaceRoot: "/Users/alice/audit",
+			ToolName:      "qwg_vault_mount",
+			Mutating:      true,
+			ArgsJSON:      `{"workspace_path":"/Users/alice/audit"}`,
+		})
+		if err != nil || askRes.Decision != DecisionAsk {
+			t.Errorf("vault_mount ask rule got (%+v, %v), want DecisionAsk", askRes, err)
+		}
+	})
+}

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# check_dag.sh — Enforce acyclic L0-L5 package DAG and direct dependency allowlist (Spec 01 §§3-4).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+python3 - <<'PY'
+import json
+import subprocess
+import sys
+
+MODULE = "github.com/qwegnai/qwegn-agent"
+
+ALLOWED_INTERNAL = {
+    "internal/config": set(),
+    "internal/ui": set(),
+    "internal/sandbox": {"internal/config"},
+    "internal/store": {"internal/config"},
+    "internal/engine": {"internal/config"},
+    "internal/mcp": {"internal/config"},
+    "internal/policy": {"internal/config", "internal/engine"},
+    "internal/tools": {"internal/config", "internal/sandbox", "internal/store", "internal/mcp", "internal/engine"},
+    "internal/loop": {"internal/config", "internal/store", "internal/sandbox", "internal/policy", "internal/tools", "internal/engine"},
+    "internal/server": {"internal/config", "internal/store", "internal/engine", "internal/loop", "internal/ui"},
+    "cmd/qwg-agent": {
+        "internal/config", "internal/ui", "internal/sandbox", "internal/store",
+        "internal/engine", "internal/mcp", "internal/policy", "internal/tools",
+        "internal/loop", "internal/server",
+    },
+}
+
+ALLOWED_EXTERNAL = {
+    "internal/config": set(),
+    "internal/ui": set(),
+    "internal/sandbox": {"golang.org/x/sys/unix"},
+    "internal/store": {"modernc.org/sqlite"},
+    "internal/engine": set(),
+    "internal/mcp": set(),
+    "internal/policy": {"mvdan.cc/sh/v3/syntax"},
+    "internal/tools": set(),
+    "internal/loop": set(),
+    "internal/server": {"golang.org/x/sys/unix"},
+    "cmd/qwg-agent": {"golang.org/x/sys/unix"},
+}
+
+ALLOWED_DIRECT_MODS = {
+    "modernc.org/sqlite",
+    "mvdan.cc/sh/v3",
+    "golang.org/x/sys",
+    "go.uber.org/goleak",
+}
+
+errors = []
+
+# 1. Verify go.mod direct dependency allowlist.
+mod_raw = subprocess.check_output(["go", "mod", "edit", "-json"], text=True)
+mod = json.loads(mod_raw)
+for req in mod.get("Require") or []:
+    if req.get("Indirect"):
+        continue
+    path = req["Path"]
+    if path not in ALLOWED_DIRECT_MODS:
+        errors.append(f"go.mod: unauthorized direct dependency '{path}' (allowed: {sorted(ALLOWED_DIRECT_MODS)})")
+
+# 2. Inspect all workspace packages via go list -json.
+raw = subprocess.check_output(["go", "list", "-json", "./..."], text=True)
+dec = json.JSONDecoder()
+idx = 0
+pkgs = []
+while idx < len(raw):
+    while idx < len(raw) and raw[idx].isspace():
+        idx += 1
+    if idx >= len(raw):
+        break
+    obj, idx = dec.raw_decode(raw, idx)
+    pkgs.append(obj)
+
+for pkg in pkgs:
+    imp_path = pkg["ImportPath"]
+    if not imp_path.startswith(MODULE + "/"):
+        errors.append(f"unexpected root package '{imp_path}'")
+        continue
+    rel = imp_path[len(MODULE) + 1:]
+    if rel not in ALLOWED_INTERNAL:
+        errors.append(f"unknown or disallowed package '{rel}' (no common/util/types catch-all packages allowed)")
+        continue
+    for dep in pkg.get("Imports") or []:
+        if dep.startswith(MODULE + "/"):
+            dep_rel = dep[len(MODULE) + 1:]
+            if dep_rel not in ALLOWED_INTERNAL[rel]:
+                errors.append(f"DAG violation: '{rel}' must not import '{dep_rel}'")
+        elif "." in dep.split("/")[0]:
+            if dep not in ALLOWED_EXTERNAL[rel]:
+                errors.append(f"External import violation: '{rel}' must not import '{dep}'")
+
+if errors:
+    for e in errors:
+        print(f"FAIL: {e}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"check_dag.sh: PASS ({len(pkgs)} packages verified against L0-L5 DAG & go.mod allowlist)")
+PY

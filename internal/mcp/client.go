@@ -1,0 +1,192 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+)
+
+const mcpProtocolVersion = "2025-03-26"
+
+// ErrToolNotAllowed reports a call targeting a tool outside the curated allowlist.
+var ErrToolNotAllowed = errors.New("mcp: tool not in curated allowlist")
+
+// Client manages stateless MCP handshake, allowlist-filtered discovery, and tool calls.
+type Client struct {
+	transport Transport
+	allowlist []string
+
+	initMu      sync.Mutex
+	mu          sync.Mutex
+	initialized bool
+	cachedDefs  []ToolSchema
+}
+
+// NewClient constructs an allowlist-enforced MCP client over transport.
+func NewClient(transport Transport, allowlist []string) (*Client, error) {
+	if transport == nil {
+		return nil, errors.New("mcp: transport must not be nil")
+	}
+	if len(allowlist) == 0 {
+		allowlist = CuratedQwegnTools()
+	}
+	return &Client{
+		transport: transport,
+		allowlist: slices.Clone(allowlist),
+	}, nil
+}
+
+// CuratedDefinitions lazily initializes the stateless MCP session and returns the curated tools
+// in canonical allowlist order (guaranteeing 0% Radix KV tool-prefix drift).
+func (c *Client) CuratedDefinitions(ctx context.Context) ([]ToolSchema, error) {
+	c.mu.Lock()
+	if c.initialized && len(c.cachedDefs) > 0 {
+		out := slices.Clone(c.cachedDefs)
+		c.mu.Unlock()
+		return out, nil
+	}
+	c.mu.Unlock()
+
+	return c.fetchCuratedDefinitions(ctx)
+}
+
+func (c *Client) fetchCuratedDefinitions(ctx context.Context) ([]ToolSchema, error) {
+	if err := c.ensureInitialized(ctx); err != nil {
+		return nil, err
+	}
+
+	raw, err := c.transport.Call(ctx, "", "", "tools/list", map[string]any{})
+	if err != nil {
+		return nil, fmt.Errorf("mcp: tools/list: %w", err)
+	}
+
+	var listResp struct {
+		Tools []ToolSchema `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &listResp); err != nil {
+		return nil, fmt.Errorf("mcp: decode tools/list: %w", err)
+	}
+
+	byName := make(map[string]ToolSchema, len(listResp.Tools))
+	for _, tool := range listResp.Tools {
+		byName[tool.Name] = tool
+	}
+
+	ordered := make([]ToolSchema, 0, len(c.allowlist))
+	for _, allowed := range c.allowlist {
+		if def, ok := byName[allowed]; ok {
+			ordered = append(ordered, def)
+		}
+	}
+
+	c.mu.Lock()
+	c.cachedDefs = ordered
+	c.mu.Unlock()
+	return slices.Clone(ordered), nil
+}
+
+// CallTool invokes one allowlisted MCP tool via tools/call and unwraps its text payload.
+func (c *Client) CallTool(ctx context.Context, sessionID, requestID, name string, args json.RawMessage) (CallResult, error) {
+	if !slices.Contains(c.allowlist, name) {
+		return CallResult{}, fmt.Errorf("%w: %s", ErrToolNotAllowed, name)
+	}
+	if err := c.ensureInitialized(ctx); err != nil {
+		return CallResult{}, err
+	}
+
+	if len(args) == 0 {
+		args = json.RawMessage(`{}`)
+	}
+	params := map[string]any{
+		"name":      name,
+		"arguments": json.RawMessage(args),
+	}
+	raw, err := c.transport.Call(ctx, sessionID, requestID, "tools/call", params)
+	if err != nil {
+		return CallResult{}, fmt.Errorf("mcp: tools/call(%s): %w", name, err)
+	}
+
+	var wire struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		IsError bool `json:"isError"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return CallResult{}, fmt.Errorf("mcp: decode tools/call(%s): %w", name, err)
+	}
+
+	var parts []string
+	for _, item := range wire.Content {
+		if item.Text != "" {
+			parts = append(parts, item.Text)
+		}
+	}
+	return CallResult{
+		Content: []byte(strings.Join(parts, "\n")),
+		IsError: wire.IsError,
+	}, nil
+}
+
+// Health performs a live MCP probe and reports curated tool availability.
+func (c *Client) Health(ctx context.Context) (bool, []string) {
+	defs, err := c.fetchCuratedDefinitions(ctx)
+	if err != nil {
+		return false, nil
+	}
+	names := make([]string, 0, len(defs))
+	for _, d := range defs {
+		names = append(names, d.Name)
+	}
+	return len(names) == len(c.allowlist), names
+}
+
+// Close releases underlying transport resources.
+func (c *Client) Close() error {
+	return c.transport.Close()
+}
+
+func (c *Client) ensureInitialized(ctx context.Context) error {
+	c.mu.Lock()
+	already := c.initialized
+	c.mu.Unlock()
+	if already {
+		return nil
+	}
+
+	c.initMu.Lock()
+	defer c.initMu.Unlock()
+
+	c.mu.Lock()
+	already = c.initialized
+	c.mu.Unlock()
+	if already {
+		return nil
+	}
+
+	initParams := map[string]any{
+		"protocolVersion": mcpProtocolVersion,
+		"capabilities":    map[string]any{},
+		"clientInfo": map[string]string{
+			"name":    mcpClientIdentityValue,
+			"version": "0.1.0",
+		},
+	}
+	if _, err := c.transport.Call(ctx, "", "", "initialize", initParams); err != nil {
+		return fmt.Errorf("mcp: initialize: %w", err)
+	}
+	// Stateless server returns 202 Accepted with empty body for notifications/initialized.
+	if _, err := c.transport.Call(ctx, "", "", "notifications/initialized", nil); err != nil {
+		return fmt.Errorf("mcp: notifications/initialized: %w", err)
+	}
+
+	c.mu.Lock()
+	c.initialized = true
+	c.mu.Unlock()
+	return nil
+}

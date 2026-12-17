@@ -1,0 +1,266 @@
+/**
+ * Connection & Mode Status Bar component (Spec 03 §4.1).
+ * Single post-mount status toolbar with degraded-sidecar toggletip, disk "auto" sentinel,
+ * post-mount reconnect/429 quota recovery, and Plain Chat switch.
+ */
+
+import { h } from "../dom.js";
+import { announce, bindInterestTriggers } from "../platform.js";
+
+const CONNECTION_META = {
+  "agent-online": { label: "Agent Online", glyph: "●", dotClass: "dot dot-active" },
+  reconnecting: { label: "Reconnecting…", glyph: "◐", dotClass: "dot dot-prefill" },
+  disconnected: { label: "Agent Disconnected", glyph: "✕", dotClass: "dot dot-error" },
+  "403-remote": { label: "Localhost Only (403)", glyph: "🔒", dotClass: "dot dot-error" },
+  "plain-chat-offline": { label: "Agent Offline", glyph: "○", dotClass: "dot" },
+};
+
+/**
+ * Mounts the Agent Status Bar into container.
+ * @param {HTMLElement} container
+ * @param {ReturnType<import("../store.js").createAgentStore>} store
+ * @param {ReturnType<import("../api.js").createAgentApi>} api
+ * @param {Record<string, any>} bridge
+ * @param {{ rootEl: HTMLElement, onReconnect: () => void }} callbacks
+ */
+export function createStatusBar(container, store, api, bridge, callbacks) {
+  let prevConnectionState = "";
+
+  const dotEl = h("span", { className: "dot dot-active", "aria-hidden": "true" });
+  const glyphEl = h("span", { className: "agent-conn-glyph", "aria-hidden": "true", text: "●" });
+  const connLabelEl = h("span", { id: "agent-conn-label", text: "Agent Online" });
+  const connPillEl = h(
+    "span",
+    { id: "agent-conn-pill", className: "status-pill agent-conn-pill", dataset: { state: "agent-online" } },
+    dotEl,
+    glyphEl,
+    connLabelEl
+  );
+
+  const reconnectBtn = h("button", {
+    id: "agent-reconnect-btn",
+    type: "button",
+    className: "btn btn-sm",
+    hidden: true,
+    text: "Retry",
+    on: {
+      click: () => callbacks.onReconnect(),
+    },
+  });
+
+  const sidecarTipEl = h("div", {
+    id: "agent-sidecar-warn-tip",
+    popover: "hint",
+    role: "tooltip",
+    className: "agent-tooltip",
+    text: "Decision sidecar not loaded; sandbox-auto falls back to ask for shell commands.",
+  });
+
+  const sidecarWarnBtn = h(
+    "button",
+    {
+      id: "agent-sidecar-warn-btn",
+      type: "button",
+      className: "agent-warn-pill",
+      interestfor: "agent-sidecar-warn-tip",
+      popovertarget: "agent-sidecar-warn-tip",
+      popovertargetaction: "show",
+      "aria-expanded": "false",
+    },
+    h("span", { "aria-hidden": "true", text: "⚠" }),
+    " Sidecar Off · Ask Fallback"
+  );
+
+  const loadSidecarBtn = h("button", {
+    id: "agent-load-sidecar-btn",
+    type: "button",
+    className: "btn btn-sm",
+    text: "Load Decision…",
+    on: {
+      click: () => {
+        if (typeof bridge?.openSwitchModelModal === "function") {
+          bridge.openSwitchModelModal("decision");
+        }
+      },
+    },
+  });
+
+  const sidecarWarnWrap = h(
+    "span",
+    { id: "agent-sidecar-warn-wrap", className: "agent-toggletip-wrap", hidden: true },
+    sidecarWarnBtn,
+    sidecarTipEl,
+    loadSidecarBtn
+  );
+
+  const modeSelect = h(
+    "select",
+    {
+      id: "agent-mode-select",
+      name: "approval_mode",
+      className: "select select-sm",
+    },
+    h("option", { value: "auto", disabled: true, hidden: true, text: "Auto (Disk)" }),
+    h("option", { value: "read-only", text: "Read-Only" }),
+    h("option", { value: "ask", text: "Ask Every Action" }),
+    h("option", { value: "sandbox-auto", text: "Sandbox Auto" })
+  );
+
+  const autoDiskBadge = h(
+    "span",
+    { id: "agent-auto-disk-badge", className: "knob-pill mono", hidden: true },
+    h("span", { "aria-hidden": "true", text: "🔒" }),
+    " auto (disk)"
+  );
+
+  const settingsBtn = h("button", {
+    id: "agent-open-settings-btn",
+    type: "button",
+    className: "btn btn-sm",
+    command: "show-modal",
+    commandfor: "agent-settings-dialog",
+    text: "Agent Settings",
+  });
+
+  const switchPlainBtn = h("button", {
+    id: "agent-switch-plain-btn",
+    type: "button",
+    className: "btn btn-sm",
+    text: "Plain Chat",
+    on: {
+      click: () => {
+        if (typeof bridge?.switchToPlainChat === "function") {
+          bridge.switchToPlainChat("user");
+        }
+      },
+    },
+  });
+
+  const sseNoticeText = h("span", { className: "agent-sse-notice-text" });
+  const sseReconnectBtn = h("button", {
+    type: "button",
+    className: "btn btn-sm",
+    text: "Reconnect",
+    on: { click: () => callbacks.onReconnect() },
+  });
+  const sseNoticeBar = h(
+    "div",
+    { id: "agent-sse-notice", className: "agent-sse-notice", role: "status", hidden: true },
+    sseNoticeText,
+    sseReconnectBtn
+  );
+
+  const toolbarEl = h(
+    "div",
+    {
+      className: "agent-status-bar",
+      role: "toolbar",
+      "aria-label": "Agent connection and policy controls",
+    },
+    h("div", { className: "agent-status-group" }, connPillEl, reconnectBtn, sidecarWarnWrap),
+    h(
+      "div",
+      { className: "agent-status-controls" },
+      h("label", { for: "agent-mode-select", className: "agent-field-label", text: "Mode" }),
+      modeSelect,
+      autoDiskBadge,
+      settingsBtn,
+      switchPlainBtn
+    )
+  );
+
+  const wrapEl = h("div", { className: "agent-status-region" }, toolbarEl, sseNoticeBar);
+  container.replaceChildren(wrapEl);
+  bindInterestTriggers(wrapEl);
+
+  const onModeChange = async () => {
+    const state = store.getState();
+    const session = state.activeSession;
+    if (!session || state.modeUpdating) return;
+    const prevMode = session.approval_mode || "sandbox-auto";
+    const nextMode = modeSelect.value;
+    if (nextMode === "auto" || nextMode === prevMode) {
+      modeSelect.value = prevMode;
+      return;
+    }
+
+    store.setModeUpdating(true);
+    try {
+      const resp = await api.patchSession(session.id, { approval_mode: nextMode });
+      if (resp?.session) {
+        store.upsertSessionSummary(resp.session);
+      }
+      announce(callbacks.rootEl, `Tool mode set to ${nextMode}`);
+    } catch (err) {
+      modeSelect.value = prevMode;
+      const msg = err?.message || "Failed to update approval mode.";
+      bridge?.showToast?.(msg, true);
+      announce(callbacks.rootEl, msg, "assertive");
+    } finally {
+      store.setModeUpdating(false);
+    }
+  };
+  modeSelect.addEventListener("change", onModeChange);
+
+  function update(state) {
+    const meta = CONNECTION_META[state.connectionState] || CONNECTION_META["agent-online"];
+    connPillEl.dataset.state = state.connectionState;
+    dotEl.className = meta.dotClass;
+    glyphEl.textContent = meta.glyph;
+    const labelText =
+      state.connectionState === "agent-online"
+        ? meta.label
+        : state.connectionDetail || meta.label;
+    connLabelEl.textContent = labelText;
+
+    if (prevConnectionState && prevConnectionState !== state.connectionState) {
+      announce(
+        callbacks.rootEl,
+        labelText,
+        state.connectionState === "disconnected" || state.connectionState === "403-remote"
+          ? "assertive"
+          : "polite"
+      );
+    }
+    prevConnectionState = state.connectionState;
+
+    const showRetry =
+      state.connectionState === "disconnected" ||
+      state.connectionState === "reconnecting" ||
+      state.connectionState === "plain-chat-offline";
+    reconnectBtn.hidden = !showRetry;
+
+    const showSseNotice = state.ssePausedReason === "SSE_QUOTA_EXCEEDED";
+    sseNoticeBar.hidden = !showSseNotice;
+    if (showSseNotice) {
+      sseNoticeText.textContent =
+        state.connectionDetail || "Live stream paused (max 8 concurrent Agent tabs).";
+    }
+
+    const sidecar = state.health?.sidecar;
+    const sidecarDegraded =
+      state.connectionState === "agent-online" &&
+      (Boolean(state.sidecarWarning) || Boolean(sidecar?.degraded) || sidecar?.loaded === false);
+    sidecarWarnWrap.hidden = !sidecarDegraded;
+    if (sidecarDegraded) {
+      sidecarTipEl.textContent =
+        state.sidecarWarning?.message ||
+        sidecar?.reason ||
+        "Decision sidecar not loaded; sandbox-auto falls back to ask for shell commands.";
+    }
+
+    const session = state.activeSession;
+    const mode = session?.approval_mode || state.settings?.ergonomic?.default_approval_mode || "sandbox-auto";
+    modeSelect.value = mode;
+    const isBusy = state.modeUpdating || !session;
+    modeSelect.disabled = isBusy;
+    autoDiskBadge.hidden = mode !== "auto";
+  }
+
+  function destroy() {
+    modeSelect.removeEventListener("change", onModeChange);
+    container.replaceChildren();
+  }
+
+  return { update, destroy };
+}

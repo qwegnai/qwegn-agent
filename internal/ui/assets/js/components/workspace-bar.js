@@ -1,0 +1,387 @@
+/**
+ * Workspace Picker, Session Title Editor & 1-Click "Authorize for Engine Vault" Banner (Spec 03 §4.3).
+ */
+
+import { h, replaceContent } from "../dom.js";
+import { announce } from "../platform.js";
+
+const MAX_ENGINE_ALLOWED_ROOTS = 32;
+
+/**
+ * Mounts the main header (expand-sidebar button + editable session title) and Workspace Bar.
+ * @param {HTMLElement} container
+ * @param {ReturnType<import("../store.js").createAgentStore>} store
+ * @param {ReturnType<import("../api.js").createAgentApi>} api
+ * @param {Record<string, any>} bridge
+ * @param {{ rootEl: HTMLElement }} callbacks
+ */
+export function createWorkspaceBar(container, store, api, bridge, callbacks) {
+  let authorizing = false;
+  let applyingWorkspace = false;
+  let lastSyncedSessionId = null;
+  let lastSyncedWorkspace = "";
+  let lastSyncedTitle = "";
+  let lastDatalistKey = "";
+
+  const expandSidebarBtn = h("button", {
+    id: "agent-expand-sidebar-btn",
+    type: "button",
+    className: "btn btn-sm",
+    "aria-label": "Expand sessions sidebar",
+    "aria-expanded": "false",
+    "aria-controls": "agent-sidebar",
+    hidden: true,
+    text: "☰",
+    on: {
+      click: () => {
+        store.setSidebarCollapsed(false);
+        expandSidebarBtn.hidden = true;
+        const collapseBtn = callbacks.rootEl.querySelector("#agent-collapse-sidebar-btn");
+        if (collapseBtn instanceof HTMLElement) {
+          collapseBtn.focus();
+        }
+      },
+    },
+  });
+
+  const headingEl = h("h2", {
+    id: "agent-main-heading",
+    className: "sr-only",
+    text: "Agent Conversation",
+  });
+
+  const titleInput = h("input", {
+    id: "agent-session-title-input",
+    type: "text",
+    className: "agent-title-input",
+    placeholder: "Untitled session",
+    maxlength: "120",
+  });
+
+  const wsInput = h("input", {
+    id: "agent-workspace-input",
+    name: "workspace_root",
+    type: "text",
+    list: "agent-workspace-datalist",
+    className: "input mono select-sm agent-ws-input",
+    placeholder: "/Users/you/Developer/project",
+    autocorrect: "off",
+    autocapitalize: "none",
+    spellcheck: "false",
+  });
+
+  const wsDatalist = h("datalist", { id: "agent-workspace-datalist" });
+
+  const applyBtn = h("button", {
+    id: "agent-workspace-apply-btn",
+    type: "submit",
+    className: "btn btn-sm",
+    text: "Set",
+  });
+
+  const mountVaultBtn = h("button", {
+    id: "agent-vault-mount-btn",
+    type: "button",
+    className: "btn btn-sm",
+    hidden: true,
+    text: "Mount Vault…",
+    on: {
+      click: () => {
+        const ws = store.getState().activeSession?.workspace_root;
+        if (ws && typeof bridge?.openMemoryPackModal === "function") {
+          bridge.openMemoryPackModal(ws);
+        }
+      },
+    },
+  });
+
+  const wsForm = h(
+    "form",
+    { id: "agent-workspace-form", className: "agent-workspace-form", "aria-label": "Workspace selection" },
+    h("label", { for: "agent-workspace-input", className: "agent-field-label", text: "Workspace" }),
+    wsInput,
+    wsDatalist,
+    applyBtn,
+    mountVaultBtn
+  );
+
+  const busyHintEl = h("span", {
+    id: "agent-ws-busy-hint",
+    className: "sr-only",
+    text: "Stop the active turn before changing workspace.",
+  });
+
+  const wsErrorEl = h("p", {
+    id: "agent-ws-error",
+    className: "agent-field-error",
+    role: "alert",
+    hidden: true,
+  });
+
+  const authBtn = h("button", {
+    id: "agent-vault-auth-btn",
+    type: "button",
+    className: "btn btn-primary btn-sm",
+    text: "Authorize for Engine Vault",
+  });
+
+  const vaultAuthBanner = h(
+    "div",
+    {
+      id: "agent-vault-auth-banner",
+      className: "agent-vault-auth-banner",
+      role: "region",
+      "aria-label": "Engine Vault authorization",
+      hidden: true,
+    },
+    h(
+      "span",
+      { className: "agent-banner-text" },
+      h("span", { "aria-hidden": "true", text: "⚠" }),
+      " Workspace not authorized in Qwegn Engine for Vault v2 / .qwcache."
+    ),
+    authBtn
+  );
+
+  const barEl = h(
+    "div",
+    { className: "agent-workspace-bar" },
+    h(
+      "div",
+      { className: "agent-main-head" },
+      expandSidebarBtn,
+      headingEl,
+      h("label", { for: "agent-session-title-input", className: "sr-only", text: "Session title" }),
+      titleInput
+    ),
+    wsForm,
+    busyHintEl,
+    wsErrorEl,
+    vaultAuthBanner
+  );
+
+  container.replaceChildren(barEl);
+
+  function setWsError(message) {
+    if (!message) {
+      wsErrorEl.hidden = true;
+      wsErrorEl.textContent = "";
+      wsInput.removeAttribute("aria-invalid");
+      wsInput.removeAttribute("aria-describedby");
+      return;
+    }
+    wsErrorEl.hidden = false;
+    wsErrorEl.textContent = message;
+    wsInput.setAttribute("aria-invalid", "true");
+    wsInput.setAttribute("aria-describedby", "agent-ws-error");
+  }
+
+  const commitTitleRename = async () => {
+    const session = store.getState().activeSession;
+    if (!session) return;
+    const prevTitle = session.title || "";
+    const nextTitle = titleInput.value.trim();
+    if (!nextTitle || nextTitle === prevTitle) {
+      titleInput.value = prevTitle;
+      return;
+    }
+
+    // Optimistic title update with rollback on PATCH failure (Spec 03 §5.4).
+    store.upsertSessionSummary({ id: session.id, title: nextTitle });
+    try {
+      const resp = await api.patchSession(session.id, { title: nextTitle });
+      if (resp?.session) store.upsertSessionSummary(resp.session);
+      lastSyncedTitle = nextTitle;
+    } catch (err) {
+      store.upsertSessionSummary({ id: session.id, title: prevTitle });
+      titleInput.value = prevTitle;
+      bridge?.showToast?.(err?.message || "Failed to rename session.", true);
+    }
+  };
+
+  const onTitleKeydown = (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      titleInput.blur();
+    } else if (ev.key === "Escape") {
+      titleInput.value = store.getState().activeSession?.title || "";
+      titleInput.blur();
+    }
+  };
+  titleInput.addEventListener("blur", commitTitleRename);
+  titleInput.addEventListener("keydown", onTitleKeydown);
+
+  const onWsInput = () => setWsError("");
+  wsInput.addEventListener("input", onWsInput);
+
+  const onWsSubmit = async (ev) => {
+    ev.preventDefault();
+    if (applyBtn.getAttribute("aria-disabled") === "true" || applyingWorkspace) {
+      return;
+    }
+    const session = store.getState().activeSession;
+    if (!session) return;
+    const rawPath = wsInput.value.trim();
+    setWsError("");
+
+    applyingWorkspace = true;
+    applyBtn.setAttribute("aria-disabled", "true");
+    try {
+      let targetPath = "";
+      let vaultAuthorized = false;
+      if (rawPath !== "") {
+        const res = await api.validateWorkspace(rawPath);
+        if (!res?.exists || !res?.is_dir || !res?.agent_allowed) {
+          setWsError(res?.deny_reason || "Workspace directory is invalid or not allowed.");
+          wsInput.focus();
+          return;
+        }
+        targetPath = res.canonical_path || rawPath;
+        vaultAuthorized = Boolean(res.vault_authorized);
+      }
+
+      const patched = await api.patchSession(session.id, { workspace_root: targetPath });
+      if (patched?.session) {
+        store.upsertSessionSummary({
+          ...patched.session,
+          vault_authorized: targetPath ? (patched.session.vault_authorized ?? vaultAuthorized) : false,
+        });
+      }
+      wsInput.value = targetPath;
+      lastSyncedWorkspace = targetPath;
+      announce(
+        callbacks.rootEl,
+        targetPath ? `Workspace set to ${targetPath}` : "Workspace cleared"
+      );
+    } catch (err) {
+      setWsError(err?.message || "Failed to update workspace.");
+      wsInput.focus();
+    } finally {
+      applyingWorkspace = false;
+      update(store.getState());
+    }
+  };
+  wsForm.addEventListener("submit", onWsSubmit);
+
+  const onAuthorizeVault = async () => {
+    if (authorizing) return;
+    const session = store.getState().activeSession;
+    const canonicalPath = session?.workspace_root;
+    if (!canonicalPath) return;
+
+    if (
+      typeof bridge?.fetchFreshEngineSettings !== "function" ||
+      typeof bridge?.saveEngineSettings !== "function"
+    ) {
+      bridge?.showToast?.("Engine Settings bridge unavailable in standalone mode.", true);
+      return;
+    }
+
+    authorizing = true;
+    authBtn.setAttribute("aria-disabled", "true");
+    authBtn.textContent = "Authorizing…";
+
+    try {
+      const fresh = await bridge.fetchFreshEngineSettings();
+      const existing = Array.isArray(fresh?.allowedWorkspaceRoots)
+        ? fresh.allowedWorkspaceRoots.filter((r) => typeof r === "string")
+        : [];
+      const deduped = existing.includes(canonicalPath) ? existing : [...existing, canonicalPath];
+      if (deduped.length > MAX_ENGINE_ALLOWED_ROOTS) {
+        throw new Error(`Engine allows at most ${MAX_ENGINE_ALLOWED_ROOTS} authorized workspace roots.`);
+      }
+      await bridge.saveEngineSettings({ ...fresh, allowedWorkspaceRoots: deduped });
+      const check = await api.validateWorkspace(canonicalPath);
+      if (check?.vault_authorized) {
+        store.upsertSessionSummary({ id: session.id, vault_authorized: true });
+        announce(callbacks.rootEl, "Workspace authorized for Engine Vault");
+        bridge?.showToast?.("Workspace authorized for Engine Vault", false);
+      } else {
+        throw new Error("Engine did not confirm Vault authorization for this workspace.");
+      }
+    } catch (err) {
+      const msg = err?.message || "Failed to authorize workspace for Engine Vault.";
+      bridge?.showToast?.(msg, true);
+      announce(callbacks.rootEl, msg, "assertive");
+    } finally {
+      authorizing = false;
+      authBtn.removeAttribute("aria-disabled");
+      authBtn.textContent = "Authorize for Engine Vault";
+    }
+  };
+  authBtn.addEventListener("click", onAuthorizeVault);
+
+  function update(state) {
+    expandSidebarBtn.hidden = !state.sidebarCollapsed;
+    expandSidebarBtn.setAttribute("aria-expanded", state.sidebarCollapsed ? "false" : "true");
+
+    const session = state.activeSession;
+    const isBusy =
+      !session ||
+      applyingWorkspace ||
+      session.status === "running" ||
+      session.status === "awaiting_approval";
+
+    if (session) {
+      if (session.id !== lastSyncedSessionId || session.workspace_root !== lastSyncedWorkspace) {
+        if (document.activeElement !== wsInput || session.id !== lastSyncedSessionId) {
+          wsInput.value = session.workspace_root || "";
+          lastSyncedWorkspace = session.workspace_root || "";
+        }
+        setWsError("");
+      }
+      if (session.id !== lastSyncedSessionId || session.title !== lastSyncedTitle) {
+        if (document.activeElement !== titleInput || session.id !== lastSyncedSessionId) {
+          titleInput.value = session.title || "";
+          lastSyncedTitle = session.title || "";
+        }
+      }
+      lastSyncedSessionId = session.id;
+    } else {
+      lastSyncedSessionId = null;
+      lastSyncedWorkspace = "";
+      lastSyncedTitle = "";
+      wsInput.value = "";
+      titleInput.value = "";
+    }
+
+    titleInput.disabled = !session;
+    applyBtn.setAttribute("aria-disabled", isBusy ? "true" : "false");
+    if (isBusy && session) {
+      applyBtn.setAttribute("aria-describedby", "agent-ws-busy-hint");
+    } else {
+      applyBtn.removeAttribute("aria-describedby");
+    }
+
+    const hasWorkspace = Boolean(session?.workspace_root);
+    const vaultAuthorized = Boolean(session?.vault_authorized);
+    mountVaultBtn.hidden = !(hasWorkspace && vaultAuthorized);
+    vaultAuthBanner.hidden = !(hasWorkspace && !vaultAuthorized);
+
+    const suggestions = Array.from(
+      new Set([
+        ...(state.recentWorkspaces || []),
+        ...(state.settings?.locked?.allowed_workspace_roots || []),
+      ])
+    );
+    const datalistKey = suggestions.join("\0");
+    if (datalistKey !== lastDatalistKey) {
+      lastDatalistKey = datalistKey;
+      replaceContent(
+        wsDatalist,
+        suggestions.map((p) => h("option", { value: p }))
+      );
+    }
+  }
+
+  function destroy() {
+    titleInput.removeEventListener("blur", commitTitleRename);
+    titleInput.removeEventListener("keydown", onTitleKeydown);
+    wsInput.removeEventListener("input", onWsInput);
+    wsForm.removeEventListener("submit", onWsSubmit);
+    authBtn.removeEventListener("click", onAuthorizeVault);
+    container.replaceChildren();
+  }
+
+  return { update, destroy };
+}

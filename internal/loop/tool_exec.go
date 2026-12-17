@@ -1,0 +1,592 @@
+package loop
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
+	"github.com/qwegnai/qwegn-agent/internal/engine"
+	"github.com/qwegnai/qwegn-agent/internal/policy"
+	"github.com/qwegnai/qwegn-agent/internal/sandbox"
+	"github.com/qwegnai/qwegn-agent/internal/store"
+	"github.com/qwegnai/qwegn-agent/internal/tools"
+)
+
+func (m *Manager) executeOneToolCall(
+	ctx context.Context,
+	run *activeRun,
+	sess store.Session,
+	assistantMsgID, userGoal string,
+	maxSteps, budget int,
+	tc engine.ToolCall,
+) bool {
+	tool, known := m.tools.Get(tc.Function.Name)
+	if !known {
+		errText := fmt.Sprintf("unknown tool %q", tc.Function.Name)
+		m.appendToolResultMessage(ctx, sess.ID, tc.ID, tc.Function.Name, "", "", errText, true)
+		return true
+	}
+
+	rules, _ := m.store.ListSessionAllowRules(ctx, sess.ID)
+	allowPatterns := make([]string, 0, len(rules))
+	for _, r := range rules {
+		if r.ToolName == tc.Function.Name {
+			allowPatterns = append(allowPatterns, r.Pattern)
+		}
+	}
+
+	evalReq := policy.EvalRequest{
+		SessionID:          sess.ID,
+		Mode:               sess.ApprovalMode,
+		WorkspaceRoot:      sess.WorkspacePath,
+		RealHomeDir:        m.realHomeDir,
+		ToolName:           tc.Function.Name,
+		Mutating:           tool.Mutating(),
+		ArgsJSON:           tc.Function.Arguments,
+		Command:            extractStringArg(tc.Function.Arguments, "command"),
+		EditedPath:         extractStringArg(tc.Function.Arguments, "path"),
+		VaultWorkspacePath: extractStringArg(tc.Function.Arguments, "workspace_path"),
+		SessionAllowRules:  allowPatterns,
+	}
+
+	evalRes, err := m.policy.Evaluate(ctx, evalReq)
+	if err != nil {
+		errText := fmt.Sprintf("policy evaluation failed: %v", err)
+		m.appendToolResultMessage(ctx, sess.ID, tc.ID, tc.Function.Name, "", "", errText, true)
+		return true
+	}
+	if evalRes.GuardDegraded {
+		m.emitWarning(sess.ID, "SIDECAR_DEGRADED", "Decision sidecar degraded; failing closed to interactive confirmation.", map[string]any{
+			"tool_name": tc.Function.Name,
+			"reason":    evalRes.GuardReason,
+		})
+	}
+
+	toolRun := buildInitialToolRun(sess.ID, assistantMsgID, tc, tool, evalRes)
+	toolRun, err = m.store.CreateToolRun(ctx, toolRun)
+	if err != nil {
+		errText := fmt.Sprintf("failed to record tool run: %v", err)
+		m.appendToolResultMessage(ctx, sess.ID, tc.ID, tc.Function.Name, "", "", errText, true)
+		return true
+	}
+
+	if evalRes.Decision == policy.DecisionDeny {
+		return m.finalizeDeniedToolRun(ctx, run, sess.ID, toolRun, evalRes.ErrorCode, evalRes.Reason)
+	}
+
+	if evalRes.Decision == policy.DecisionAsk {
+		approved, denyCode, denyMsg := m.awaitToolApproval(ctx, run, sess, toolRun, evalRes, maxSteps, budget)
+		if ctx.Err() != nil {
+			now := m.nowFn().UTC()
+			code := "CANCELLED"
+			toolRun.Status = store.ToolRunCancelled
+			toolRun.ErrorCode = &code
+			toolRun.FinishedAt = &now
+			_ = m.store.UpdateToolRun(context.Background(), toolRun)
+			m.emitToolEvent(sess.ID, run.turnID, "tool.completed", toolRun)
+			return false
+		}
+		if !approved {
+			return m.finalizeDeniedToolRun(ctx, run, sess.ID, toolRun, denyCode, denyMsg)
+		}
+	}
+
+	return m.runAuthorizedTool(ctx, run, sess, tool, toolRun, tc, userGoal)
+}
+
+func (m *Manager) awaitToolApproval(
+	ctx context.Context,
+	run *activeRun,
+	sess store.Session,
+	toolRun store.ToolRun,
+	evalRes policy.EvalResult,
+	maxSteps, budget int,
+) (approved bool, denyCode, denyMsg string) {
+	settings := m.settings.Get()
+	ttl := time.Duration(settings.Locked.ApprovalTTLSeconds) * time.Second
+	if ttl <= 0 {
+		ttl = time.Duration(config.DefaultApprovalTTLSeconds) * time.Second
+	}
+	now := m.nowFn().UTC()
+	risk := evalRes.Reason
+	if risk == "" {
+		risk = fmt.Sprintf("Tool %s requires user approval", toolRun.ToolName)
+	}
+
+	ap, err := m.store.CreateApproval(ctx, store.Approval{
+		SessionID:   sess.ID,
+		ToolRunID:   toolRun.ID,
+		Decision:    store.ApprovalPending,
+		RiskSummary: risk,
+		CreatedAt:   now,
+		ExpiresAt:   now.Add(ttl),
+	})
+	if err != nil {
+		return false, "APPROVAL_ERROR", err.Error()
+	}
+
+	waitCh, err := m.broker.Register(ap.ID, sess.ID, ttl)
+	if err != nil {
+		return false, "APPROVAL_ERROR", err.Error()
+	}
+	m.mu.Lock()
+	m.pendingMeta[ap.ID] = pendingApprovalMeta{
+		canApproveSession: evalRes.CanApproveSession,
+		allowPattern:      evalRes.AllowPattern,
+		toolName:          toolRun.ToolName,
+	}
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.pendingMeta, ap.ID)
+		m.mu.Unlock()
+	}()
+
+	_ = m.store.UpdateSessionStatus(ctx, sess.ID, store.SessionAwaitingApproval, store.PauseReasonNone, nil)
+	m.emitSessionStatus(sess.ID, store.SessionAwaitingApproval, store.PauseReasonNone, run.step, maxSteps, sess.LastPromptTokens, budget)
+
+	if view, gErr := m.store.GetApprovalView(ctx, ap.ID); gErr == nil {
+		view.CanApproveSession = evalRes.CanApproveSession
+		payload, _ := json.Marshal(map[string]any{
+			"turn_id":  run.turnID,
+			"approval": ToApprovalDTO(view),
+		})
+		m.hub.Publish(sess.ID, Event{
+			TurnID:    run.turnID,
+			Type:      "approval.requested",
+			Payload:   payload,
+			Timestamp: now,
+		})
+	}
+
+	return m.waitForApprovalOutcome(ctx, run, sess, ap, maxSteps, budget, waitCh)
+}
+
+func (m *Manager) waitForApprovalOutcome(
+	ctx context.Context,
+	run *activeRun,
+	sess store.Session,
+	ap store.Approval,
+	maxSteps, budget int,
+	waitCh <-chan policy.ApprovalOutcome,
+) (approved bool, denyCode, denyMsg string) {
+	sessionID := sess.ID
+	approvalID := ap.ID
+	select {
+	case outcome := <-waitCh:
+		if ctx.Err() != nil {
+			_ = m.store.CancelPendingApproval(context.Background(), approvalID, m.nowFn().UTC())
+			return false, "CANCELLED", "Turn stopped while awaiting approval."
+		}
+		_ = m.store.UpdateSessionStatus(ctx, sessionID, store.SessionRunning, store.PauseReasonNone, nil)
+		lastPrompt := sess.LastPromptTokens
+		if refreshed, err := m.store.GetSession(ctx, sessionID); err == nil {
+			lastPrompt = refreshed.LastPromptTokens
+		}
+		m.emitSessionStatus(sessionID, store.SessionRunning, store.PauseReasonNone, run.step, maxSteps, lastPrompt, budget)
+		switch outcome.Resolution {
+		case policy.ResolutionApproveOnce, policy.ResolutionApproveSession:
+			return true, "", ""
+		case policy.ResolutionDeny:
+			return false, "USER_DENIED", "Tool execution was denied by the user."
+		default:
+			resolvedAt := outcome.ResolvedAt
+			if resolvedAt.Before(ap.ExpiresAt) {
+				resolvedAt = ap.ExpiresAt
+			}
+			if resolved, rErr := m.store.ResolveApproval(context.Background(), approvalID, store.ApprovalExpired, resolvedAt); rErr == nil {
+				payload, _ := json.Marshal(map[string]any{
+					"approval_id": resolved.ID,
+					"tool_run_id": resolved.ToolRunID,
+					"decision":    string(resolved.Decision),
+					"resolved_at": FormatTime(resolvedAt),
+				})
+				m.hub.Publish(sessionID, Event{
+					Type:      "approval.resolved",
+					Payload:   payload,
+					Timestamp: resolvedAt,
+				})
+			}
+			return false, "APPROVAL_EXPIRED", "Approval gate expired before user decision."
+		}
+	case <-ctx.Done():
+		_ = m.store.CancelPendingApproval(context.Background(), approvalID, m.nowFn().UTC())
+		return false, "CANCELLED", "Turn stopped while awaiting approval."
+	}
+}
+
+func (m *Manager) runAuthorizedTool(
+	ctx context.Context,
+	run *activeRun,
+	sess store.Session,
+	tool tools.Tool,
+	toolRun store.ToolRun,
+	tc engine.ToolCall,
+	userGoal string,
+) bool {
+	startedAt := m.nowFn().UTC()
+	toolRun.Status = store.ToolRunRunning
+	toolRun.StartedAt = &startedAt
+	_ = m.store.UpdateToolRun(ctx, toolRun)
+	run.addActiveTool(toolRun.ID)
+	defer run.removeActiveTool(toolRun.ID)
+	m.emitToolEvent(sess.ID, run.turnID, "tool.started", toolRun)
+
+	if tool.Mutating() && sess.WorkspacePath != "" {
+		wsLock := m.workspaceLock(sess.WorkspacePath)
+		wsLock.Lock()
+		defer wsLock.Unlock()
+	}
+
+	jail, err := sandbox.OpenWorkspaceJail(
+		sess.WorkspacePath,
+		filepath.Join(m.dataDir, "scratch", sess.ID),
+		filepath.Join(m.dataDir, "blobs"),
+	)
+	if err != nil {
+		return m.finalizeToolError(ctx, run, sess.ID, toolRun, tc, "WORKSPACE_ERROR", err.Error())
+	}
+	defer func() { _ = jail.Close() }()
+
+	settings := m.settings.Get()
+	throttler := newOutputThrottler(m.hub, sess.ID, run.turnID, toolRun.ID, m.nowFn)
+	env := tools.ExecEnv{
+		SessionID:             sess.ID,
+		QwgSessionIDs:         EpisodicShardIDs(sess.ID, sess.QwgSessionID),
+		RequestID:             "req_" + store.NewID(),
+		UserGoal:              userGoal,
+		WorkspaceRoot:         jail.WorkspacePath(),
+		AgentDataDir:          m.agentDataDir,
+		RealHomeDir:           m.realHomeDir,
+		Jail:                  jail,
+		EnvAllowlist:          settings.Locked.ShellEnvAllowlist,
+		SandboxExtraReadPaths: settings.Locked.SandboxExtraReadPaths,
+		ToolTimeout:           time.Duration(settings.Ergonomic.ToolTimeoutSeconds) * time.Second,
+		OnOutput:              throttler.Push,
+	}
+
+	budgeted, execErr := m.tools.Execute(ctx, env, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
+	throttler.Flush()
+	return m.applyToolExecutionResult(ctx, run, sess, toolRun, tc, budgeted, execErr)
+}
+
+func (m *Manager) applyToolExecutionResult(
+	ctx context.Context,
+	run *activeRun,
+	sess store.Session,
+	toolRun store.ToolRun,
+	tc engine.ToolCall,
+	budgeted tools.BudgetedOutput,
+	execErr error,
+) bool {
+	finishedAt := m.nowFn().UTC()
+	toolRun.FinishedAt = &finishedAt
+	applyBudgetedFieldsToToolRun(&toolRun, budgeted)
+	m.emitToolWarnings(sess, toolRun, budgeted)
+
+	isErr, excerpt := classifyToolOutcome(ctx, &toolRun, budgeted, execErr)
+	if !isErr && toolRun.Status == store.ToolRunSucceeded && toolRun.ToolName == "edit_file" && budgeted.Edit != nil {
+		_ = m.store.IncrementSummaryFiles(ctx, sess.ID, 1)
+	}
+
+	_ = m.store.UpdateToolRun(context.Background(), toolRun)
+	m.emitToolEvent(sess.ID, run.turnID, "tool.completed", toolRun)
+
+	if ctx.Err() == nil {
+		m.appendToolResultMessage(ctx, sess.ID, tc.ID, tc.Function.Name, toolRun.ID, budgeted.OutputBlobID, truncateUTF8Bytes(excerpt, tools.MaxLLMExcerptBytes), isErr)
+	}
+	return isErr
+}
+
+func applyBudgetedFieldsToToolRun(toolRun *store.ToolRun, budgeted tools.BudgetedOutput) {
+	toolRun.OutputBytes = budgeted.OutputBytes
+	toolRun.ExitCode = budgeted.ExitCode
+	if budgeted.OutputInline != "" {
+		s := budgeted.OutputInline
+		toolRun.OutputInline = &s
+	}
+	if budgeted.OutputBlobID != "" {
+		s := budgeted.OutputBlobID
+		toolRun.OutputBlobID = &s
+	}
+	if budgeted.ErrorCode != "" {
+		s := budgeted.ErrorCode
+		toolRun.ErrorCode = &s
+	}
+	if budgeted.Edit != nil {
+		applyEditMetaToToolRun(toolRun, budgeted.Edit)
+	}
+}
+
+func (m *Manager) emitToolWarnings(sess store.Session, toolRun store.ToolRun, budgeted tools.BudgetedOutput) {
+	if budgeted.InjectionScreened {
+		m.emitWarning(sess.ID, "INJECTION_SCREENED", "Prompt-injection content was filtered from tool output.", map[string]any{
+			"tool_run_id": toolRun.ID,
+			"tool_name":   toolRun.ToolName,
+		})
+	}
+	if budgeted.VaultDenied {
+		m.emitWarning(sess.ID, "VAULT_UNAUTHORIZED", "Workspace is not authorized for Qwegn Engine Vault.", map[string]any{
+			"workspace_root": sess.WorkspacePath,
+		})
+	}
+}
+
+func classifyToolOutcome(
+	ctx context.Context,
+	toolRun *store.ToolRun,
+	budgeted tools.BudgetedOutput,
+	execErr error,
+) (isErr bool, excerpt string) {
+	excerpt = budgeted.LLMExcerpt
+	switch {
+	case ctx.Err() != nil:
+		toolRun.Status = store.ToolRunCancelled
+		code := "CANCELLED"
+		toolRun.ErrorCode = &code
+	case errors.Is(execErr, sandbox.ErrTimeout) || budgeted.ErrorCode == "TIMEOUT":
+		toolRun.Status = store.ToolRunTimedOut
+		code := "TIMEOUT"
+		toolRun.ErrorCode = &code
+		isErr = true
+		if excerpt == "" {
+			excerpt = "Tool execution timed out."
+		}
+	case execErr != nil:
+		toolRun.Status = store.ToolRunFailed
+		isErr = true
+		if excerpt == "" {
+			excerpt = execErr.Error()
+		} else {
+			excerpt = excerpt + "\n[error: " + execErr.Error() + "]"
+		}
+	case budgeted.ExitCode != nil && *budgeted.ExitCode != 0:
+		toolRun.Status = store.ToolRunFailed
+		isErr = true
+	default:
+		toolRun.Status = store.ToolRunSucceeded
+	}
+	return isErr, excerpt
+}
+
+func applyEditMetaToToolRun(toolRun *store.ToolRun, edit *tools.EditMeta) {
+	p := edit.Path
+	act := edit.Action
+	diff := truncateUTF8Bytes(edit.UnifiedDiff, tools.MaxInlineOutputBytes)
+	toolRun.EditedPath = &p
+	toolRun.EditAction = &act
+	toolRun.DiffUnified = &diff
+	if edit.BeforeBlobID != "" {
+		b := edit.BeforeBlobID
+		toolRun.BeforeBlobID = &b
+	}
+	if edit.AfterBlobID != "" {
+		a := edit.AfterBlobID
+		toolRun.AfterBlobID = &a
+	}
+}
+
+func (m *Manager) finalizeDeniedToolRun(
+	ctx context.Context,
+	run *activeRun,
+	sessionID string,
+	toolRun store.ToolRun,
+	errorCode, reason string,
+) bool {
+	now := m.nowFn().UTC()
+	toolRun.Status = store.ToolRunDenied
+	if errorCode != "" {
+		toolRun.ErrorCode = &errorCode
+	}
+	if reason != "" {
+		toolRun.OutputInline = &reason
+		toolRun.OutputBytes = int64(len(reason))
+	}
+	toolRun.FinishedAt = &now
+	_ = m.store.UpdateToolRun(ctx, toolRun)
+	m.emitToolEvent(sessionID, run.turnID, "tool.completed", toolRun)
+	m.appendToolResultMessage(ctx, sessionID, toolRun.ToolCallID, toolRun.ToolName, toolRun.ID, "", "Tool call denied: "+reason, true)
+	return true
+}
+
+func (m *Manager) finalizeToolError(
+	ctx context.Context,
+	run *activeRun,
+	sessionID string,
+	toolRun store.ToolRun,
+	tc engine.ToolCall,
+	errorCode, msg string,
+) bool {
+	now := m.nowFn().UTC()
+	toolRun.Status = store.ToolRunFailed
+	toolRun.ErrorCode = &errorCode
+	toolRun.OutputInline = &msg
+	toolRun.OutputBytes = int64(len(msg))
+	toolRun.FinishedAt = &now
+	_ = m.store.UpdateToolRun(ctx, toolRun)
+	m.emitToolEvent(sessionID, run.turnID, "tool.completed", toolRun)
+	m.appendToolResultMessage(ctx, sessionID, tc.ID, tc.Function.Name, toolRun.ID, "", msg, true)
+	return true
+}
+
+func (m *Manager) appendToolResultMessage(
+	ctx context.Context,
+	sessionID, toolCallID, toolName, toolRunID, outputBlobID, excerpt string,
+	isErr bool,
+) {
+	metaBytes, _ := json.Marshal(map[string]any{
+		"tool_call_id":   toolCallID,
+		"tool_name":      toolName,
+		"tool_run_id":    toolRunID,
+		"output_blob_id": outputBlobID,
+		"is_error":       isErr,
+	})
+	metaStr := string(metaBytes)
+	part := store.MessagePart{
+		ID:          store.NewID(),
+		Seq:         1,
+		Kind:        store.PartToolResult,
+		TextBody:    &excerpt,
+		PayloadJSON: &metaStr,
+	}
+	if outputBlobID != "" {
+		b := outputBlobID
+		part.BlobID = &b
+	}
+	_, _ = m.store.AppendMessage(ctx, store.Message{
+		SessionID: sessionID,
+		Role:      store.RoleTool,
+	}, []store.MessagePart{part})
+}
+
+func buildInitialToolRun(
+	sessionID, messageID string,
+	tc engine.ToolCall,
+	tool tools.Tool,
+	evalRes policy.EvalResult,
+) store.ToolRun {
+	verdict := store.GuardVerdict(evalRes.GuardVerdict)
+	if verdict == "" {
+		verdict = store.GuardVerdictSkipped
+	}
+	var conf *float64
+	if verdict != store.GuardVerdictSkipped {
+		c := evalRes.GuardConfidence
+		conf = &c
+	}
+	var reason *string
+	if evalRes.GuardReason != "" {
+		r := evalRes.GuardReason
+		reason = &r
+	}
+	status := store.ToolRunRunning
+	switch evalRes.Decision {
+	case policy.DecisionAsk:
+		status = store.ToolRunPendingApproval
+	case policy.DecisionDeny:
+		status = store.ToolRunDenied
+	case policy.DecisionUnknown, policy.DecisionAllow:
+	}
+	return store.ToolRun{
+		ToolCallID:      tc.ID,
+		SessionID:       sessionID,
+		MessageID:       messageID,
+		Source:          tool.Source(),
+		ServerName:      tool.ServerName(),
+		ToolName:        tc.Function.Name,
+		ArgsJSON:        tc.Function.Arguments,
+		GuardVerdict:    verdict,
+		GuardConfidence: conf,
+		GuardReason:     reason,
+		GuardRedLine:    evalRes.GuardRedLine,
+		GuardDegraded:   evalRes.GuardDegraded,
+		Status:          status,
+	}
+}
+
+type outputThrottler struct {
+	hub       *EventHub
+	sessionID string
+	turnID    string
+	toolRunID string
+	nowFn     func() time.Time
+
+	mu       sync.Mutex
+	stream   string
+	buf      strings.Builder
+	lastEmit time.Time
+}
+
+func newOutputThrottler(hub *EventHub, sessionID, turnID, toolRunID string, nowFn func() time.Time) *outputThrottler {
+	return &outputThrottler{
+		hub:       hub,
+		sessionID: sessionID,
+		turnID:    turnID,
+		toolRunID: toolRunID,
+		nowFn:     nowFn,
+	}
+}
+
+func (t *outputThrottler) Push(stream string, chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.stream != "" && t.stream != stream && t.buf.Len() > 0 {
+		t.emitLocked(false)
+	}
+	t.stream = stream
+	t.buf.Write(chunk)
+
+	now := t.nowFn().UTC()
+	if t.buf.Len() >= toolOutputMaxChunkBytes || now.Sub(t.lastEmit) >= toolOutputThrottleInterval {
+		t.emitLocked(false)
+	}
+}
+
+func (t *outputThrottler) Flush() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.buf.Len() > 0 {
+		t.emitLocked(false)
+	}
+}
+
+func (t *outputThrottler) emitLocked(truncated bool) {
+	raw := t.buf.String()
+	t.buf.Reset()
+	if raw == "" {
+		return
+	}
+	if len(raw) > toolOutputMaxChunkBytes {
+		raw = truncateUTF8Bytes(raw, toolOutputMaxChunkBytes)
+		truncated = true
+	}
+	stream := t.stream
+	if stream == "" {
+		stream = "stdout"
+	}
+	now := t.nowFn().UTC()
+	t.lastEmit = now
+	payload, _ := json.Marshal(map[string]any{
+		"turn_id":     t.turnID,
+		"tool_run_id": t.toolRunID,
+		"stream":      stream,
+		"chunk":       raw,
+		"truncated":   truncated,
+	})
+	t.hub.Publish(t.sessionID, Event{
+		TurnID:    t.turnID,
+		Type:      "tool.output",
+		Payload:   payload,
+		Timestamp: now,
+	})
+}

@@ -1,0 +1,290 @@
+package config
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+const settingsFilename = "settings.json"
+
+// Option configures a Manager during construction.
+type Option func(*Manager) error
+
+// WithClock overrides the clock used for UpdatedAt timestamps (for deterministic tests).
+func WithClock(fn func() time.Time) Option {
+	return func(m *Manager) error {
+		if fn == nil {
+			return fmt.Errorf("%w: clock function must not be nil", ErrInvalidSetting)
+		}
+		m.now = fn
+		return nil
+	}
+}
+
+// Manager provides concurrency-safe access and atomic 0o600 persistence for settings.json.
+type Manager struct {
+	mu           sync.RWMutex
+	dataDir      string
+	settingsPath string
+	current      Settings
+	now          func() time.Time
+}
+
+// NewManager opens or initializes settings.json under dataDir with 0o700/0o600 permissions.
+func NewManager(dataDir string, opts ...Option) (*Manager, error) {
+	if dataDir == "" {
+		return nil, fmt.Errorf("%w: dataDir must not be empty", ErrInvalidSetting)
+	}
+	cleanDir := filepath.Clean(dataDir)
+	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+		return nil, fmt.Errorf("config: create data dir: %w", err)
+	}
+	//nolint:gosec // G302: private data directory requires owner execute bit (0o700).
+	if err := os.Chmod(cleanDir, 0o700); err != nil {
+		return nil, fmt.Errorf("config: chmod data dir: %w", err)
+	}
+
+	m := &Manager{
+		dataDir:      cleanDir,
+		settingsPath: filepath.Join(cleanDir, settingsFilename),
+		now:          func() time.Time { return time.Now().UTC() },
+	}
+	for _, opt := range opts {
+		if err := opt(m); err != nil {
+			return nil, err
+		}
+	}
+
+	loaded, err := m.loadOrInit()
+	if err != nil {
+		return nil, err
+	}
+	m.current = loaded
+	return m, nil
+}
+
+// Get returns a defensive deep copy of the current Settings snapshot.
+func (m *Manager) Get() Settings {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return cloneSettings(m.current)
+}
+
+// Path returns the filesystem path to settings.json.
+func (m *Manager) Path() string {
+	return m.settingsPath
+}
+
+// Reload re-reads settings.json from disk and updates the in-memory snapshot.
+func (m *Manager) Reload() (Settings, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	loaded, err := m.readFromDisk()
+	if err != nil {
+		return Settings{}, err
+	}
+	m.current = loaded
+	return cloneSettings(m.current), nil
+}
+
+// PatchErgonomic merges partial ergonomic updates while re-reading locked settings from disk
+// so manual disk edits to locked policy keys are never overwritten.
+func (m *Manager) PatchErgonomic(ctx context.Context, patch SettingsPatch) (Settings, error) {
+	if err := ctx.Err(); err != nil {
+		return Settings{}, err
+	}
+	if patch.DefaultApprovalMode != nil && *patch.DefaultApprovalMode == ModeAuto {
+		return Settings{}, fmt.Errorf("%w: default_approval_mode=auto requires disk opt-in", ErrLockedSetting)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	base := m.current
+	if disk, err := m.readFromDisk(); err == nil {
+		base.Locked = disk.Locked
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Settings{}, err
+	}
+
+	merged := applyErgonomicPatch(base.Ergonomic, patch)
+
+	if err := ValidateErgonomic(merged, base.Locked.AllowAutoMode); err != nil {
+		return Settings{}, err
+	}
+	if err := ValidateLocked(base.Locked); err != nil {
+		return Settings{}, err
+	}
+
+	next := cloneSettings(base)
+	next.Ergonomic = merged
+	next.UpdatedAt = m.now().UTC()
+	if err := m.writeAtomic(next); err != nil {
+		return Settings{}, err
+	}
+	m.current = next
+	return cloneSettings(m.current), nil
+}
+
+func applyErgonomicPatch(base ErgonomicSettings, patch SettingsPatch) ErgonomicSettings {
+	merged := base
+	if patch.DefaultApprovalMode != nil {
+		merged.DefaultApprovalMode = *patch.DefaultApprovalMode
+	}
+	if patch.MaxStepsPerTurn != nil {
+		merged.MaxStepsPerTurn = *patch.MaxStepsPerTurn
+	}
+	if patch.MaxConsecutiveToolErrors != nil {
+		merged.MaxConsecutiveToolErrors = *patch.MaxConsecutiveToolErrors
+	}
+	if patch.CompactionThresholdRatio != nil {
+		merged.CompactionThresholdRatio = *patch.CompactionThresholdRatio
+	}
+	if patch.ToolTimeoutSeconds != nil {
+		merged.ToolTimeoutSeconds = *patch.ToolTimeoutSeconds
+	}
+	if patch.ScratchTTLDays != nil {
+		merged.ScratchTTLDays = *patch.ScratchTTLDays
+	}
+	if patch.DefaultSystemPrompt != nil {
+		merged.DefaultSystemPrompt = *patch.DefaultSystemPrompt
+	}
+	if patch.DefaultReasoningEffort != nil {
+		merged.DefaultReasoningEffort = *patch.DefaultReasoningEffort
+	}
+	if patch.DefaultTemperature.Set {
+		if patch.DefaultTemperature.Value == nil {
+			merged.DefaultTemperature = nil
+		} else {
+			v := *patch.DefaultTemperature.Value
+			merged.DefaultTemperature = &v
+		}
+	}
+	return merged
+}
+
+func (m *Manager) loadOrInit() (Settings, error) {
+	loaded, err := m.readFromDisk()
+	if err == nil {
+		return loaded, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return Settings{}, err
+	}
+
+	def := DefaultSettings(m.settingsPath)
+	def.UpdatedAt = m.now().UTC()
+	if err := m.writeAtomic(def); err != nil {
+		return Settings{}, err
+	}
+	return def, nil
+}
+
+func (m *Manager) readFromDisk() (Settings, error) {
+	info, err := os.Stat(m.settingsPath)
+	if err != nil {
+		return Settings{}, err
+	}
+	raw, err := os.ReadFile(m.settingsPath)
+	if err != nil {
+		return Settings{}, fmt.Errorf("config: read settings: %w", err)
+	}
+
+	def := DefaultSettings(m.settingsPath)
+	disk := diskSettings{
+		Version:   def.Version,
+		Ergonomic: def.Ergonomic,
+		Locked:    def.Locked,
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&disk); err != nil {
+		return Settings{}, fmt.Errorf("%w: parse settings.json: %w", ErrInvalidSetting, err)
+	}
+	if err := ensureEOF(dec); err != nil {
+		return Settings{}, fmt.Errorf("%w: parse settings.json: %w", ErrInvalidSetting, err)
+	}
+	if disk.Version != CurrentSettingsVersion {
+		return Settings{}, fmt.Errorf("%w: unsupported settings version %d", ErrInvalidSetting, disk.Version)
+	}
+	if err := ValidateLocked(disk.Locked); err != nil {
+		return Settings{}, err
+	}
+	if err := ValidateErgonomic(disk.Ergonomic, disk.Locked.AllowAutoMode); err != nil {
+		return Settings{}, err
+	}
+
+	s := Settings{
+		Version:      disk.Version,
+		Ergonomic:    disk.Ergonomic,
+		Locked:       disk.Locked,
+		LockedKeys:   LockedKeys(),
+		SettingsPath: m.settingsPath,
+		UpdatedAt:    info.ModTime().UTC(),
+	}
+	return cloneSettings(s), nil
+}
+
+func (m *Manager) writeAtomic(s Settings) error {
+	payload := diskSettings{
+		Version:   s.Version,
+		Ergonomic: s.Ergonomic,
+		Locked:    s.Locked,
+	}
+	encoded, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return fmt.Errorf("config: marshal settings: %w", err)
+	}
+	encoded = append(encoded, '\n')
+
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return fmt.Errorf("config: random suffix: %w", err)
+	}
+	tmpPath := fmt.Sprintf("%s.tmp.%s", m.settingsPath, hex.EncodeToString(rnd[:]))
+
+	//nolint:gosec // G304: tmpPath is derived from canonical dataDir with CSPRNG suffix.
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("config: open temp settings: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := f.Write(encoded); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("config: write temp settings: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("config: sync temp settings: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("config: close temp settings: %w", err)
+	}
+	if err := os.Rename(tmpPath, m.settingsPath); err != nil {
+		return fmt.Errorf("config: rename settings: %w", err)
+	}
+	cleanup = false
+
+	dirFD, err := os.Open(m.dataDir)
+	if err == nil {
+		_ = dirFD.Sync()
+		_ = dirFD.Close()
+	}
+	return nil
+}

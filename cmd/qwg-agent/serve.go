@@ -1,0 +1,548 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
+	"github.com/qwegnai/qwegn-agent/internal/engine"
+	"github.com/qwegnai/qwegn-agent/internal/loop"
+	"github.com/qwegnai/qwegn-agent/internal/mcp"
+	"github.com/qwegnai/qwegn-agent/internal/policy"
+	"github.com/qwegnai/qwegn-agent/internal/sandbox"
+	"github.com/qwegnai/qwegn-agent/internal/server"
+	"github.com/qwegnai/qwegn-agent/internal/store"
+	"github.com/qwegnai/qwegn-agent/internal/tools"
+	"github.com/qwegnai/qwegn-agent/internal/ui"
+)
+
+const (
+	defaultStandaloneListen = "127.0.0.1:8081"
+	handshakeReadTimeout    = 5 * time.Second
+	shutdownGraceTimeout    = 5 * time.Second
+	gcInterval              = time.Hour
+	blobGCGrace             = 60 * time.Second
+)
+
+// Compile-time interface assertions for all wired collaborators.
+var (
+	_ policy.SettingsProvider   = (*config.Manager)(nil)
+	_ policy.GuardClient        = (*engine.Client)(nil)
+	_ tools.BlobStore           = (*store.Store)(nil)
+	_ tools.MCPCaller           = (*mcp.Client)(nil)
+	_ tools.ScreenClient        = (*engine.Client)(nil)
+	_ loop.SessionStore         = (*store.Store)(nil)
+	_ loop.EngineClient         = (*engine.Client)(nil)
+	_ loop.PolicyEvaluator      = (*policy.Evaluator)(nil)
+	_ loop.ToolExecutor         = (*tools.Registry)(nil)
+	_ server.SessionStore       = (*store.Store)(nil)
+	_ server.LoopController     = (*loop.Manager)(nil)
+	_ server.SettingsController = (*config.Manager)(nil)
+	_ server.EngineHealthClient = (*engine.Client)(nil)
+	_ server.MCPHealthProbe     = (*mcp.Client)(nil)
+)
+
+type serveFlags struct {
+	socket         string
+	listen         string
+	handshakeStdin bool
+	parentPID      int
+	dataDir        string
+	engineURL      string
+	workspace      string
+	authTokenFile  string
+	logLevel       string
+}
+
+type runtimeAuth struct {
+	listenCfg    server.ListenConfig
+	engineURL    string
+	engineAPIKey string
+}
+
+func runServe(ctx context.Context, args []string, stdin io.Reader, _, stderr io.Writer) int {
+	opts, code := parseServeFlags(args, stderr)
+	if code != exitOK {
+		return code
+	}
+
+	var bootstrap config.BootstrapConfig
+	if opts.handshakeStdin {
+		var err error
+		bootstrap, err = readBootstrapWithTimeout(ctx, stdin, handshakeReadTimeout)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "qwg-agent serve: %v\n", err)
+			return exitError
+		}
+	}
+
+	lock, err := server.AcquireInstanceLock(filepath.Join(opts.dataDir, "agent.lock"))
+	if err != nil {
+		if errors.Is(err, server.ErrAlreadyRunning) {
+			_, _ = fmt.Fprintf(stderr, "qwg-agent serve: %v\n", err)
+			return exitLockBusy
+		}
+		_, _ = fmt.Fprintf(stderr, "qwg-agent serve: lock error: %v\n", err)
+		return exitError
+	}
+	defer func() { _ = lock.Close() }()
+
+	return executeServe(ctx, opts, bootstrap, stdin, stderr)
+}
+
+func parseServeFlags(args []string, stderr io.Writer) (serveFlags, int) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var opts serveFlags
+	fs.StringVar(&opts.socket, "socket", "", "Unix domain socket path for supervised mode (mutually exclusive with --listen)")
+	fs.StringVar(&opts.listen, "listen", "", "Loopback TCP address for standalone mode (e.g. 127.0.0.1:8081)")
+	fs.BoolVar(&opts.handshakeStdin, "handshake-stdin", false, "Read single-line JSON bootstrap handshake from stdin and watch for EOF")
+	fs.IntVar(&opts.parentPID, "parent-pid", 0, "Parent PID to monitor for exit")
+	fs.StringVar(&opts.dataDir, "data-dir", defaultDataDir(), "Agent data directory")
+	fs.StringVar(&opts.engineURL, "engine-url", "", "Qwegn engine loopback URL override")
+	fs.StringVar(&opts.workspace, "workspace", "", "Optional default workspace directory to validate at startup")
+	fs.StringVar(&opts.authTokenFile, "auth-token-file", "", "File containing bearer token in standalone mode")
+	fs.StringVar(&opts.logLevel, "log-level", "info", "Log level: debug|info|warn|error")
+
+	if err := fs.Parse(args); err != nil {
+		return serveFlags{}, exitUsage
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintln(stderr, "serve: unexpected positional arguments")
+		return serveFlags{}, exitUsage
+	}
+	if opts.socket != "" && opts.listen != "" {
+		_, _ = fmt.Fprintln(stderr, "serve: --socket and --listen are mutually exclusive")
+		return serveFlags{}, exitUsage
+	}
+	if opts.socket == "" && opts.listen == "" {
+		opts.listen = defaultStandaloneListen
+	}
+	if opts.listen != "" {
+		if _, _, err := config.ValidateLoopbackListenAddr(opts.listen); err != nil {
+			_, _ = fmt.Fprintf(stderr, "serve: %v\n", err)
+			return serveFlags{}, exitUsage
+		}
+	}
+	if opts.engineURL != "" {
+		if _, err := config.ValidateLoopbackURL(opts.engineURL); err != nil {
+			_, _ = fmt.Fprintf(stderr, "serve: %v\n", err)
+			return serveFlags{}, exitUsage
+		}
+	}
+	return opts, exitOK
+}
+
+func executeServe(ctx context.Context, opts serveFlags, bootstrap config.BootstrapConfig, stdin io.Reader, stderr io.Writer) int {
+	cfgMgr, err := config.NewManager(opts.dataDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "qwg-agent serve: config error: %v\n", err)
+		return exitError
+	}
+	settings := cfgMgr.Get()
+	if opts.workspace != "" {
+		if _, err := config.ValidateWorkspaceRoot(opts.workspace, settings.Locked.AllowedWorkspaceRoots); err != nil {
+			_, _ = fmt.Fprintf(stderr, "qwg-agent serve: invalid --workspace: %v\n", err)
+			return exitUsage
+		}
+	}
+
+	auth, err := resolveRuntimeAuth(opts, bootstrap, settings)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "qwg-agent serve: %v\n", err)
+		return exitError
+	}
+	logger := server.NewRedactedLogger(stderr, parseLogLevel(opts.logLevel), []string{auth.listenCfg.AuthToken, auth.engineAPIKey})
+
+	rt, err := wireRuntime(ctx, opts, cfgMgr, auth, logger)
+	if err != nil {
+		logger.Error("startup failed", "err", err)
+		return exitError
+	}
+	defer rt.cleanup()
+
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
+	var bgWG sync.WaitGroup
+	startWatchers(serveCtx, cancelServe, &bgWG, opts, stdin, logger)
+	startPeriodicGC(serveCtx, &bgWG, opts.dataDir, cfgMgr, rt.store, logger)
+
+	logger.Info("qwg-agent listening", "version", version, "mode", listenModeLabel(auth.listenCfg.Mode), "addr", auth.listenCfg.Address)
+	serveErr := rt.srv.ListenAndServe(serveCtx)
+
+	cancelServe()
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), shutdownGraceTimeout)
+	defer shutCancel()
+	if err := rt.loopMgr.Shutdown(shutCtx); err != nil {
+		logger.Warn("loop shutdown warning", "err", err)
+	}
+	bgWG.Wait()
+
+	if serveErr != nil {
+		logger.Error("server exited with error", "err", serveErr)
+		return exitError
+	}
+	return exitOK
+}
+
+type runtimeHandles struct {
+	srv     *server.Server
+	loopMgr *loop.Manager
+	store   *store.Store
+	cleanup func()
+}
+
+func wireRuntime(
+	ctx context.Context,
+	opts serveFlags,
+	cfgMgr *config.Manager,
+	auth runtimeAuth,
+	logger *slog.Logger,
+) (runtimeHandles, error) {
+	st, engClient, mcpClient, cleanup, err := openCoreDeps(ctx, opts.dataDir, cfgMgr, auth, logger)
+	if err != nil {
+		return runtimeHandles{}, err
+	}
+
+	srv, loopMgr, err := buildLoopAndServer(opts, cfgMgr, auth, st, engClient, mcpClient, logger)
+	if err != nil {
+		cleanup()
+		return runtimeHandles{}, err
+	}
+	return runtimeHandles{srv: srv, loopMgr: loopMgr, store: st, cleanup: cleanup}, nil
+}
+
+func openCoreDeps(
+	ctx context.Context,
+	dataDir string,
+	cfgMgr *config.Manager,
+	auth runtimeAuth,
+	logger *slog.Logger,
+) (*store.Store, *engine.Client, *mcp.Client, func(), error) {
+	st, err := store.Open(ctx, dataDir)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("open store: %w", err)
+	}
+	if report, err := st.RecoverOnBoot(ctx); err != nil {
+		_ = st.Close()
+		return nil, nil, nil, nil, fmt.Errorf("boot recovery: %w", err)
+	} else if report.ResetSessions > 0 || report.CancelledToolRuns > 0 || report.ExpiredApprovals > 0 {
+		logger.Info("boot crash recovery complete",
+			"sessions_reset", report.ResetSessions,
+			"tool_runs_cancelled", report.CancelledToolRuns,
+			"approvals_expired", report.ExpiredApprovals)
+	}
+	_, _ = st.SweepUnreferencedBlobs(ctx, time.Now().UTC().Add(-blobGCGrace))
+	sweepExpiredScratchDirs(ctx, dataDir, cfgMgr.Get().Ergonomic.ScratchTTLDays, st, logger)
+
+	engClient, err := engine.NewClient(auth.engineURL, auth.engineAPIKey)
+	if err != nil {
+		_ = st.Close()
+		return nil, nil, nil, nil, fmt.Errorf("engine client: %w", err)
+	}
+
+	mcpTransport, err := mcp.NewHTTPTransport(strings.TrimRight(auth.engineURL, "/")+"/mcp", auth.engineAPIKey)
+	if err != nil {
+		_ = engClient.Close()
+		_ = st.Close()
+		return nil, nil, nil, nil, fmt.Errorf("mcp transport: %w", err)
+	}
+	mcpClient, err := mcp.NewClient(mcpTransport, mcp.CuratedQwegnTools())
+	if err != nil {
+		_ = mcpTransport.Close()
+		_ = engClient.Close()
+		_ = st.Close()
+		return nil, nil, nil, nil, fmt.Errorf("mcp client: %w", err)
+	}
+
+	cleanup := func() {
+		_ = mcpClient.Close()
+		_ = engClient.Close()
+		_ = st.Close()
+	}
+	return st, engClient, mcpClient, cleanup, nil
+}
+
+func buildLoopAndServer(
+	opts serveFlags,
+	cfgMgr *config.Manager,
+	auth runtimeAuth,
+	st *store.Store,
+	engClient *engine.Client,
+	mcpClient *mcp.Client,
+	logger *slog.Logger,
+) (*server.Server, *loop.Manager, error) {
+	runner, err := sandbox.NewSeatbeltRunner()
+	if err != nil {
+		return nil, nil, fmt.Errorf("seatbelt runner: %w", err)
+	}
+	eval, err := policy.NewEvaluator(cfgMgr, engClient)
+	if err != nil {
+		return nil, nil, fmt.Errorf("policy evaluator: %w", err)
+	}
+	broker := policy.NewApprovalBroker(time.Duration(cfgMgr.Get().Locked.ApprovalTTLSeconds) * time.Second)
+	reg, err := tools.NewRegistry(tools.RegistryDeps{
+		Runner:   runner,
+		Blobs:    st,
+		MCP:      mcpClient,
+		Screener: engClient,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("tools registry: %w", err)
+	}
+
+	realHome, _ := os.UserHomeDir()
+	hub := loop.NewEventHub(loop.DefaultEventRingCapacity)
+	loopMgr, err := loop.NewManager(loop.Deps{
+		Store:        st,
+		Settings:     cfgMgr,
+		Engine:       engClient,
+		Policy:       eval,
+		Broker:       broker,
+		Tools:        reg,
+		Hub:          hub,
+		DataDir:      opts.dataDir,
+		AgentDataDir: resolveAgentDataDir(opts.dataDir),
+		RealHomeDir:  realHome,
+		Logger:       logger,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("loop manager: %w", err)
+	}
+
+	srv, err := server.New(server.Deps{
+		Listen:   auth.listenCfg,
+		Loop:     loopMgr,
+		Store:    st,
+		Settings: cfgMgr,
+		Engine:   engClient,
+		MCPProbe: mcpClient,
+		UI:       ui.Handler(),
+		DataDir:  opts.dataDir,
+		Version:  version,
+		Logger:   logger,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("http server: %w", err)
+	}
+	return srv, loopMgr, nil
+}
+
+func resolveRuntimeAuth(opts serveFlags, bootstrap config.BootstrapConfig, settings config.Settings) (runtimeAuth, error) {
+	if opts.handshakeStdin {
+		mode := server.ListenUnixSocket
+		addr := opts.socket
+		if addr == "" {
+			mode = server.ListenLoopbackTCP
+			addr = opts.listen
+		}
+		return runtimeAuth{
+			listenCfg: server.ListenConfig{
+				Mode:      mode,
+				Address:   addr,
+				AuthToken: bootstrap.AgentToken,
+			},
+			engineURL:    bootstrap.EngineURL,
+			engineAPIKey: bootstrap.EngineAPIKey,
+		}, nil
+	}
+
+	token, err := resolveStandaloneToken(opts.dataDir, opts.authTokenFile)
+	if err != nil {
+		return runtimeAuth{}, err
+	}
+	engURL := opts.engineURL
+	if engURL == "" {
+		engURL = settings.Locked.EngineURL
+	}
+	if _, err := config.ValidateLoopbackURL(engURL); err != nil {
+		return runtimeAuth{}, err
+	}
+
+	mode := server.ListenLoopbackTCP
+	addr := opts.listen
+	if opts.socket != "" {
+		mode = server.ListenUnixSocket
+		addr = opts.socket
+	}
+	return runtimeAuth{
+		listenCfg: server.ListenConfig{
+			Mode:      mode,
+			Address:   addr,
+			AuthToken: token,
+		},
+		engineURL:    engURL,
+		engineAPIKey: os.Getenv("QWG_API_KEY"),
+	}, nil
+}
+
+func resolveStandaloneToken(dataDir, tokenFile string) (string, error) {
+	if tokenFile != "" {
+		//nolint:gosec // G304: explicit user CLI --auth-token-file path.
+		raw, err := os.ReadFile(tokenFile)
+		if err != nil {
+			return "", fmt.Errorf("read --auth-token-file: %w", err)
+		}
+		tok := strings.TrimSpace(string(raw))
+		if tok == "" {
+			return "", errors.New("--auth-token-file is empty")
+		}
+		return tok, nil
+	}
+	if envTok := strings.TrimSpace(os.Getenv("QWG_AGENT_TOKEN")); envTok != "" {
+		return envTok, nil
+	}
+
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate standalone token: %w", err)
+	}
+	tok := hex.EncodeToString(raw[:])
+	tokenPath := filepath.Join(dataDir, "standalone.token")
+	if err := os.WriteFile(tokenPath, []byte(tok+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("write standalone.token: %w", err)
+	}
+	if err := os.Chmod(tokenPath, 0o600); err != nil {
+		return "", fmt.Errorf("chmod standalone.token: %w", err)
+	}
+	return tok, nil
+}
+
+func readBootstrapWithTimeout(ctx context.Context, r io.Reader, timeout time.Duration) (config.BootstrapConfig, error) {
+	type result struct {
+		cfg config.BootstrapConfig
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		cfg, err := config.DecodeBootstrap(r)
+		ch <- result{cfg: cfg, err: err}
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		return res.cfg, res.err
+	case <-timer.C:
+		return config.BootstrapConfig{}, fmt.Errorf("timed out after %s waiting for stdin bootstrap", timeout)
+	case <-ctx.Done():
+		return config.BootstrapConfig{}, ctx.Err()
+	}
+}
+
+func startWatchers(ctx context.Context, cancel context.CancelFunc, wg *sync.WaitGroup, opts serveFlags, stdin io.Reader, logger *slog.Logger) {
+	var pipe io.Reader
+	if opts.handshakeStdin {
+		pipe = stdin
+	}
+	if pipe == nil && opts.parentPID <= 0 {
+		return
+	}
+	wg.Go(func() {
+		server.WatchParent(ctx, opts.parentPID, pipe, func() {
+			logger.Info("parent exit detected; shutting down")
+			cancel()
+		})
+	})
+}
+
+func startPeriodicGC(ctx context.Context, wg *sync.WaitGroup, dataDir string, cfgMgr *config.Manager, st *store.Store, logger *slog.Logger) {
+	wg.Go(func() {
+		ticker := time.NewTicker(gcInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := st.SweepUnreferencedBlobs(ctx, time.Now().UTC().Add(-blobGCGrace)); err != nil {
+					logger.Warn("periodic blob GC failed", "err", err)
+				}
+				sweepExpiredScratchDirs(ctx, dataDir, cfgMgr.Get().Ergonomic.ScratchTTLDays, st, logger)
+			}
+		}
+	})
+}
+
+func sweepExpiredScratchDirs(ctx context.Context, dataDir string, ttlDays int, st *store.Store, logger *slog.Logger) {
+	if ttlDays <= 0 {
+		ttlDays = config.DefaultScratchTTLDays
+	}
+	scratchRoot := filepath.Join(dataDir, "scratch")
+	entries, err := os.ReadDir(scratchRoot)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().UTC().Add(-time.Duration(ttlDays) * 24 * time.Hour)
+	for _, entry := range entries {
+		if !entry.IsDir() || !shouldSweepScratchEntry(ctx, entry, cutoff, st) {
+			continue
+		}
+		target := filepath.Join(scratchRoot, entry.Name())
+		if err := os.RemoveAll(target); err != nil {
+			logger.Warn("scratch TTL cleanup failed", "path", target, "err", err)
+		}
+	}
+}
+
+func shouldSweepScratchEntry(ctx context.Context, entry os.DirEntry, cutoff time.Time, st *store.Store) bool {
+	if st != nil {
+		sess, err := st.GetSession(ctx, entry.Name())
+		if err == nil {
+			if sess.Status == store.SessionRunning || sess.Status == store.SessionAwaitingApproval {
+				return false
+			}
+			return sess.UpdatedAt.Before(cutoff)
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return false
+		}
+	}
+	info, err := entry.Info()
+	if err != nil {
+		return false
+	}
+	return info.ModTime().Before(cutoff)
+}
+
+func resolveAgentDataDir(dataDir string) string {
+	clean := filepath.Clean(dataDir)
+	if filepath.Base(clean) == "agent" {
+		return filepath.Dir(clean)
+	}
+	return clean
+}
+
+func parseLogLevel(raw string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func listenModeLabel(mode server.ListenMode) string {
+	if mode == server.ListenUnixSocket {
+		return "uds"
+	}
+	return "tcp"
+}

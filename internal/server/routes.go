@@ -1,0 +1,581 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
+	"github.com/qwegnai/qwegn-agent/internal/loop"
+	"github.com/qwegnai/qwegn-agent/internal/store"
+)
+
+const (
+	defaultBlobSliceLimit = 262144
+	maxBlobSliceLimit     = 1048576
+	maxBlobDownloadLimit  = 16 * 1024 * 1024
+	healthProbeTimeout    = 1500 * time.Millisecond
+)
+
+func (s *Server) registerRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/agent/health", s.handleHealth)
+	mux.HandleFunc("GET /v1/agent/settings", s.handleGetSettings)
+	mux.HandleFunc("PATCH /v1/agent/settings", s.handlePatchSettings)
+	mux.HandleFunc("POST /v1/agent/workspaces/validate", s.handleValidateWorkspace)
+
+	mux.HandleFunc("GET /v1/agent/sessions", s.handleListSessions)
+	mux.HandleFunc("POST /v1/agent/sessions", s.handleCreateSession)
+	mux.HandleFunc("POST /v1/agent/sessions/import", s.handleImportSessions)
+	mux.HandleFunc("GET /v1/agent/sessions/{id}", s.handleGetSession)
+	mux.HandleFunc("PATCH /v1/agent/sessions/{id}", s.handlePatchSession)
+	mux.HandleFunc("DELETE /v1/agent/sessions/{id}", s.handleDeleteSession)
+
+	mux.HandleFunc("POST /v1/agent/sessions/{id}/turns", s.handleStartTurn)
+	mux.HandleFunc("POST /v1/agent/sessions/{id}/continue", s.handleContinueSession)
+	mux.HandleFunc("POST /v1/agent/sessions/{id}/stop", s.handleStopSession)
+	mux.HandleFunc("POST /v1/agent/sessions/{id}/compact", s.handleCompactSession)
+	mux.HandleFunc("GET /v1/agent/sessions/{id}/events", s.handleSessionEvents)
+
+	mux.HandleFunc("POST /v1/agent/approvals/{id}", s.handleResolveApproval)
+	mux.HandleFunc("POST /v1/agent/tool-runs/{id}/undo", s.handleUndoToolRun)
+	mux.HandleFunc("GET /v1/agent/blobs/{sha256}", s.handleGetBlob)
+
+	mux.HandleFunc("OPTIONS /v1/agent/{rest...}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Allow", "GET, POST, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.Handle("/ui/agent/", s.uiHandler)
+	mux.HandleFunc("/v1/agent/", func(w http.ResponseWriter, r *http.Request) {
+		writeAPIError(w, r, http.StatusNotFound, "not_found_error", "ROUTE_NOT_FOUND", "Unknown agent API route.", nil)
+	})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	probeCtx, cancel := context.WithTimeout(r.Context(), healthProbeTimeout)
+	defer cancel()
+
+	engInfo, sidecar := s.probeHealthEngine(probeCtx)
+
+	mcpReady := false
+	curatedTools := []string{}
+	if s.mcpProbe != nil {
+		ready, tools := s.mcpProbe.Health(probeCtx)
+		mcpReady = ready
+		if len(tools) > 0 {
+			curatedTools = tools
+		}
+	}
+
+	transport := "tcp"
+	if s.listen.Mode == ListenUnixSocket {
+		transport = "uds"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":            "ok",
+		"version":           s.version,
+		"pid":               os.Getpid(),
+		"uptime_ms":         max(s.nowFn().Sub(s.startedAt).Milliseconds(), int64(0)),
+		"transport":         transport,
+		"active_runs":       s.loop.ActiveRunCount(),
+		"pending_approvals": s.loop.PendingApprovalCount(),
+		"engine":            engInfo,
+		"sidecar":           sidecar,
+		"mcp": map[string]any{
+			"qwegine_ready": mcpReady,
+			"curated_tools": curatedTools,
+		},
+		"schema_version": store.CurrentSchemaVersion,
+	})
+}
+
+func (s *Server) probeHealthEngine(ctx context.Context) (engInfo, sidecar map[string]any) {
+	engInfo = map[string]any{
+		"reachable":      false,
+		"model_loaded":   false,
+		"model_name":     nil,
+		"context_budget": 32768,
+	}
+	sidecar = map[string]any{
+		"loaded":     false,
+		"degraded":   true,
+		"model_name": nil,
+		"reason":     "Decision sidecar not loaded; sandbox-auto falls back to ask for shell commands.",
+	}
+	if s.engine == nil {
+		return engInfo, sidecar
+	}
+	if info, err := s.engine.Info(ctx); err == nil {
+		engInfo["reachable"] = true
+		engInfo["model_loaded"] = info.ModelLoaded
+		if info.ModelName != "" {
+			engInfo["model_name"] = info.ModelName
+		}
+		engInfo["context_budget"] = info.ContextBudget
+	}
+	if ds, err := s.engine.DecisionStatus(ctx); err == nil {
+		sidecar["loaded"] = ds.Loaded
+		sidecar["degraded"] = !ds.Loaded
+		sidecar["model_name"] = ds.ModelName
+		switch {
+		case ds.Loaded:
+			sidecar["reason"] = nil
+		case ds.FailureDetail != nil && *ds.FailureDetail != "":
+			sidecar["reason"] = *ds.FailureDetail
+		}
+	}
+	return engInfo, sidecar
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, formatSettingsDTO(s.settings.Get()))
+}
+
+func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
+	raw, ok := readBoundedBody(w, r, controlMaxBodyBytes)
+	if !ok {
+		return
+	}
+	patch, err := config.DecodeSettingsPatch(raw)
+	if err != nil {
+		if errors.Is(err, config.ErrLockedSetting) {
+			writeAPIError(w, r, http.StatusForbidden, "permission_error", "SETTING_LOCKED", err.Error(), nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		return
+	}
+	updated, err := s.settings.PatchErgonomic(r.Context(), patch)
+	if err != nil {
+		if errors.Is(err, config.ErrLockedSetting) {
+			writeAPIError(w, r, http.StatusForbidden, "permission_error", "SETTING_LOCKED", err.Error(), nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, formatSettingsDTO(updated))
+}
+
+func (s *Server) handleValidateWorkspace(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path string `json:"path"`
+	}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &req) {
+		return
+	}
+	settings := s.settings.Get()
+	res := config.InspectWorkspace(req.Path, settings.Locked.AllowedWorkspaceRoots)
+
+	vaultAuthorized := false
+	if res.AgentAllowed && res.CanonicalPath != "" {
+		vaultAuthorized = s.isVaultAuthorized(r.Context(), res.CanonicalPath)
+	}
+	var denyReason *string
+	if res.DenyReason != "" {
+		d := res.DenyReason
+		denyReason = &d
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"canonical_path":   res.CanonicalPath,
+		"exists":           res.Exists,
+		"is_dir":           res.IsDir,
+		"agent_allowed":    res.AgentAllowed,
+		"vault_authorized": vaultAuthorized,
+		"deny_reason":      denyReason,
+	})
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	includeArchived := strings.EqualFold(q.Get("include_archived"), "true") || q.Get("include_archived") == "1"
+	limit := 50
+	if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
+		n, err := strconv.Atoi(rawLim)
+		if err != nil || n < 1 || n > 200 {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "limit must be an integer between 1 and 200.", nil)
+			return
+		}
+		limit = n
+	}
+
+	page, err := s.store.ListSessions(r.Context(), store.SessionListFilter{
+		IncludeArchived: includeArchived,
+		Limit:           limit,
+		Cursor:          q.Get("cursor"),
+		Query:           q.Get("q"),
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "cursor") {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to list sessions.", nil)
+		return
+	}
+
+	settings := s.settings.Get()
+	engineRoots := s.fetchVaultRoots(r.Context())
+	budget := s.fetchContextBudget(r.Context())
+
+	summaries := make([]map[string]any, 0, len(page.Sessions))
+	for _, sess := range page.Sessions {
+		summaries = append(summaries, buildSessionSummaryDTO(sess, settings, budget, 0, isPathInRoots(sess.WorkspacePath, engineRoots)))
+	}
+	var nextCursor *string
+	if page.NextCursor != "" {
+		c := page.NextCursor
+		nextCursor = &c
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions":    summaries,
+		"next_cursor": nextCursor,
+	})
+}
+
+type sessionParamsInput struct {
+	Temperature     *float64 `json:"temperature"`
+	ReasoningEffort string   `json:"reasoning_effort"`
+	MaxTokens       *int     `json:"max_tokens,omitempty"`
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Title         string              `json:"title"`
+		WorkspaceRoot string              `json:"workspace_root"`
+		ApprovalMode  config.ApprovalMode `json:"approval_mode"`
+		SystemPrompt  string              `json:"system_prompt"`
+		ModelID       *string             `json:"model_id"`
+		Params        *sessionParamsInput `json:"params"`
+	}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
+		return
+	}
+
+	settings := s.settings.Get()
+	wsPath, ok := validateWorkspaceInput(w, r, req.WorkspaceRoot, settings.Locked.AllowedWorkspaceRoots)
+	if !ok {
+		return
+	}
+	mode := req.ApprovalMode
+	if mode == "" {
+		mode = settings.Ergonomic.DefaultApprovalMode
+	}
+	if !validateApprovalModeInput(w, r, mode, settings.Locked.AllowAutoMode) {
+		return
+	}
+	if len(req.SystemPrompt) > config.MaxSystemPromptBytes {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "system_prompt exceeds 32 KiB limit.", nil)
+		return
+	}
+	paramsJSON, err := encodeValidatedParams(req.Params)
+	if err != nil {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		return
+	}
+
+	created, err := s.store.CreateSession(r.Context(), store.Session{
+		Title:         strings.TrimSpace(req.Title),
+		WorkspacePath: wsPath,
+		ApprovalMode:  mode,
+		ModelID:       req.ModelID,
+		SystemPrompt:  req.SystemPrompt,
+		ParamsJSON:    paramsJSON,
+	})
+	if err != nil {
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to create session.", nil)
+		return
+	}
+
+	budget := s.fetchContextBudget(r.Context())
+	vaultOK := wsPath != "" && s.isVaultAuthorized(r.Context(), wsPath)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"session":           buildSessionSummaryDTO(created, settings, budget, 0, vaultOK),
+		"messages":          []loop.MessageDTO{},
+		"tool_runs":         []loop.ToolRunDTO{},
+		"pending_approvals": []loop.ApprovalDTO{},
+		"compactions":       []loop.CompactionDTO{},
+		"live_turn":         nil,
+		"snapshot_seq":      0,
+		"ring_oldest_seq":   0,
+	})
+}
+
+func validateWorkspaceInput(w http.ResponseWriter, r *http.Request, rawWS string, allowedRoots []string) (string, bool) {
+	trimmed := strings.TrimSpace(rawWS)
+	if trimmed == "" {
+		return "", true
+	}
+	res := config.InspectWorkspace(trimmed, allowedRoots)
+	if !res.Exists || !res.IsDir {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_WORKSPACE", res.DenyReason, nil)
+		return "", false
+	}
+	if !res.AgentAllowed {
+		writeAPIError(w, r, http.StatusForbidden, "permission_error", "WORKSPACE_DENIED", res.DenyReason, nil)
+		return "", false
+	}
+	return res.CanonicalPath, true
+}
+
+func validateApprovalModeInput(w http.ResponseWriter, r *http.Request, mode config.ApprovalMode, allowAuto bool) bool {
+	if !mode.Valid() {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_MODE", "Unknown approval_mode.", nil)
+		return false
+	}
+	if mode == config.ModeAuto && !allowAuto {
+		writeAPIError(w, r, http.StatusForbidden, "permission_error", "SETTING_LOCKED", "auto approval mode requires disk opt-in (locked.allow_auto_mode=true).", nil)
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	snap, err := s.loop.SessionSnapshot(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to load session snapshot.", nil)
+		return
+	}
+
+	settings := s.settings.Get()
+	stepCount := 0
+	if snap.LiveTurn != nil {
+		stepCount = snap.LiveTurn.Step
+	} else if snap.Session.Status == store.SessionPaused && snap.Session.PauseReason == store.PauseReasonMaxSteps {
+		stepCount = settings.Ergonomic.MaxStepsPerTurn
+	}
+	vaultOK := snap.Session.WorkspacePath != "" && s.isVaultAuthorized(r.Context(), snap.Session.WorkspacePath)
+
+	msgs := make([]loop.MessageDTO, 0, len(snap.Messages))
+	for _, m := range snap.Messages {
+		msgs = append(msgs, loop.ToMessageDTO(m, snap.PartsByMessage[m.ID]))
+	}
+	runs := make([]loop.ToolRunDTO, 0, len(snap.ToolRuns))
+	for _, tr := range snap.ToolRuns {
+		runs = append(runs, loop.ToToolRunDTO(tr))
+	}
+	approvals := make([]loop.ApprovalDTO, 0, len(snap.PendingApprovals))
+	for _, ap := range snap.PendingApprovals {
+		approvals = append(approvals, loop.ToApprovalDTO(ap))
+	}
+	compactions := make([]loop.CompactionDTO, 0, len(snap.Compactions))
+	for _, c := range snap.Compactions {
+		compactions = append(compactions, loop.ToCompactionDTO(c))
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session":           buildSessionSummaryDTO(snap.Session, settings, snap.ContextBudget, stepCount, vaultOK),
+		"messages":          msgs,
+		"tool_runs":         runs,
+		"pending_approvals": approvals,
+		"compactions":       compactions,
+		"live_turn":         loop.ToLiveTurnDTO(snap.LiveTurn),
+		"snapshot_seq":      snap.SnapshotSeq,
+		"ring_oldest_seq":   snap.RingOldestSeq,
+	})
+}
+
+func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Title         *string              `json:"title"`
+		WorkspaceRoot *string              `json:"workspace_root"`
+		ApprovalMode  *config.ApprovalMode `json:"approval_mode"`
+		SystemPrompt  *string              `json:"system_prompt"`
+		Params        *sessionParamsInput  `json:"params"`
+		Archived      *bool                `json:"archived"`
+	}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &req) {
+		return
+	}
+
+	settings := s.settings.Get()
+	patch, ok := buildValidatedSessionPatch(w, r, settings, req.Title, req.WorkspaceRoot, req.ApprovalMode, req.SystemPrompt, req.Params, req.Archived)
+	if !ok {
+		return
+	}
+
+	updated, err := s.store.UpdateSession(r.Context(), id, patch)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+		case errors.Is(err, store.ErrConflict):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Session has an active run.", nil)
+		default:
+			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to update session.", nil)
+		}
+		return
+	}
+
+	budget := s.fetchContextBudget(r.Context())
+	vaultOK := updated.WorkspacePath != "" && s.isVaultAuthorized(r.Context(), updated.WorkspacePath)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session": buildSessionSummaryDTO(updated, settings, budget, 0, vaultOK),
+	})
+}
+
+func buildValidatedSessionPatch(
+	w http.ResponseWriter,
+	r *http.Request,
+	settings config.Settings,
+	title, workspaceRoot *string,
+	approvalMode *config.ApprovalMode,
+	systemPrompt *string,
+	params *sessionParamsInput,
+	archived *bool,
+) (store.SessionPatch, bool) {
+	patch := store.SessionPatch{
+		Title:        title,
+		SystemPrompt: systemPrompt,
+		Archived:     archived,
+	}
+	if workspaceRoot != nil {
+		canon, ok := validateWorkspaceInput(w, r, *workspaceRoot, settings.Locked.AllowedWorkspaceRoots)
+		if !ok {
+			return store.SessionPatch{}, false
+		}
+		patch.WorkspacePath = &canon
+	}
+	if approvalMode != nil {
+		if !validateApprovalModeInput(w, r, *approvalMode, settings.Locked.AllowAutoMode) {
+			return store.SessionPatch{}, false
+		}
+		patch.ApprovalMode = approvalMode
+	}
+	if systemPrompt != nil && len(*systemPrompt) > config.MaxSystemPromptBytes {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "system_prompt exceeds 32 KiB limit.", nil)
+		return store.SessionPatch{}, false
+	}
+	if params != nil {
+		encoded, err := encodeValidatedParams(params)
+		if err != nil {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+			return store.SessionPatch{}, false
+		}
+		patch.ParamsJSON = &encoded
+	}
+	return patch, true
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.loop.StopSession(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to stop active session run.", nil)
+		return
+	}
+	if err := s.store.DeleteSession(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to delete session.", nil)
+		return
+	}
+	s.loop.DropSession(id)
+	s.removeSessionScratch(id)
+	s.triggerAsyncBlobGC()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":    true,
+		"session_id": id,
+	})
+}
+
+func formatSettingsDTO(cfg config.Settings) map[string]any {
+	return map[string]any{
+		"version":       cfg.Version,
+		"ergonomic":     cfg.Ergonomic,
+		"locked":        cfg.Locked,
+		"locked_keys":   cfg.LockedKeys,
+		"settings_path": cfg.SettingsPath,
+		"updated_at":    loop.FormatTime(cfg.UpdatedAt),
+	}
+}
+
+func buildSessionSummaryDTO(
+	sess store.Session,
+	settings config.Settings,
+	contextBudget, stepCount int,
+	vaultAuthorized bool,
+) map[string]any {
+	params := json.RawMessage("{}")
+	if sess.ParamsJSON != "" && json.Valid([]byte(sess.ParamsJSON)) {
+		params = json.RawMessage(sess.ParamsJSON)
+	}
+	var pauseReason *string
+	if sess.PauseReason != store.PauseReasonNone {
+		p := string(sess.PauseReason)
+		pauseReason = &p
+	}
+	return map[string]any{
+		"id":                         sess.ID,
+		"title":                      sess.Title,
+		"workspace_root":             sess.WorkspacePath,
+		"vault_authorized":           vaultAuthorized,
+		"approval_mode":              string(sess.ApprovalMode),
+		"status":                     string(sess.Status),
+		"pause_reason":               pauseReason,
+		"interrupted_on_restart":     sess.InterruptedOnRestart,
+		"system_prompt":              sess.SystemPrompt,
+		"model_id":                   sess.ModelID,
+		"params":                     params,
+		"cache_salt":                 sess.CacheSalt,
+		"qwg_session_id":             sess.QwgSessionID,
+		"parent_session_id":          sess.ParentSessionID,
+		"fork_from_seq":              sess.ForkFromSeq,
+		"qwg_node_id":                sess.QwgNodeID,
+		"tokens_input":               sess.TokensInput,
+		"tokens_output":              sess.TokensOutput,
+		"tokens_cache_read":          sess.TokensCacheRead,
+		"last_prompt_tokens":         sess.LastPromptTokens,
+		"context_budget":             contextBudget,
+		"compaction_threshold_ratio": settings.Ergonomic.CompactionThresholdRatio,
+		"step_count":                 stepCount,
+		"max_steps":                  settings.Ergonomic.MaxStepsPerTurn,
+		"summary_files":              sess.SummaryFiles,
+		"created_at":                 loop.FormatTime(sess.CreatedAt),
+		"updated_at":                 loop.FormatTime(sess.UpdatedAt),
+	}
+}
+
+func encodeValidatedParams(in *sessionParamsInput) (string, error) {
+	if in == nil {
+		return "{}", nil
+	}
+	if in.Temperature != nil && (*in.Temperature < 0 || *in.Temperature > 2) {
+		return "", errors.New("params.temperature must be between 0.0 and 2.0")
+	}
+	if in.ReasoningEffort != "" {
+		switch in.ReasoningEffort {
+		case "inherit", "auto", "off", "low", "medium", "high", "xhigh":
+		default:
+			return "", fmt.Errorf("invalid params.reasoning_effort %q", in.ReasoningEffort)
+		}
+	}
+	if in.MaxTokens != nil && (*in.MaxTokens < 1 || *in.MaxTokens > 131072) {
+		return "", errors.New("params.max_tokens must be between 1 and 131072")
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
