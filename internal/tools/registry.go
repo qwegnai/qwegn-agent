@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"slices"
 
 	"github.com/qwegnai/qwegn-agent/internal/engine"
@@ -23,10 +24,11 @@ type Tool interface {
 
 // RegistryDeps holds concrete/mock dependencies for constructing a frozen 8-tool Registry.
 type RegistryDeps struct {
-	Runner   sandbox.Runner
-	Blobs    BlobStore
-	MCP      MCPCaller
-	Screener ScreenClient
+	Runner        sandbox.Runner
+	Blobs         BlobStore
+	MCP           MCPCaller
+	Screener      ScreenClient
+	WebHTTPClient *http.Client
 }
 
 // Registry owns the 8 deterministic v1.0 tools plus on-demand MCP catalog invocation.
@@ -128,7 +130,48 @@ func NewRegistry(deps RegistryDeps) (*Registry, error) {
 		r.frozen = append(r.frozen, t.Definition())
 	}
 	r.byName["call_mcp_tool"] = newGenericMCPBridgeTool(deps.MCP)
+	for _, wt := range buildWebTools(deps.WebHTTPClient) {
+		r.byName[wt.Name()] = wt
+	}
 	return r, nil
+}
+
+func buildWebTools(clientOverride *http.Client) []Tool {
+	return []Tool{
+		&builtinTool{
+			name:     "web_search",
+			mutating: false,
+			def:      webSearchToolDef(),
+			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
+				return executeWebSearch(ctx, env, clientOverride, args)
+			},
+		},
+		&builtinTool{
+			name:     "web_fetch",
+			mutating: false,
+			def:      webFetchToolDef(),
+			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
+				return executeWebFetch(ctx, env, clientOverride, args)
+			},
+		},
+		&builtinTool{
+			name:     "download_file",
+			mutating: true,
+			def:      downloadFileToolDef(),
+			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
+				return executeDownloadFile(ctx, env, clientOverride, args)
+			},
+		},
+	}
+}
+
+// WebToolDefs returns the canonical Tier-2 web and download tool definitions appended when web_tools_enabled is true.
+func WebToolDefs() []engine.ToolDef {
+	return []engine.ToolDef{
+		webSearchToolDef(),
+		webFetchToolDef(),
+		downloadFileToolDef(),
+	}
 }
 
 // CallMCPToolDef returns the on-demand schema for invoking any connected external or catalog MCP tool.
@@ -275,6 +318,39 @@ func episodicRecoverToolDef() engine.ToolDef {
 			Name:        "qwg_episodic_recover",
 			Description: "Recover verbatim archived turns, SHAs, paths, or error logs from this session's episodic store.",
 			Parameters:  json.RawMessage(`{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":true}`),
+		},
+	}
+}
+
+func webSearchToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "web_search",
+			Description: "Search the public web via the configured search provider and return screened URLs and snippets.",
+			Parameters:  json.RawMessage(`{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":10},"domain":{"type":"string","description":"Optional hostname filter (e.g. 'go.dev')"}},"additionalProperties":false}`),
+		},
+	}
+}
+
+func webFetchToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "web_fetch",
+			Description: "Fetch a public HTTP/HTTPS text or HTML page (SSRF-hardened), convert HTML to Markdown, and screen for prompt injection.",
+			Parameters:  json.RawMessage(`{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1000,"maximum":32000},"raw":{"type":"boolean"}},"additionalProperties":false}`),
+		},
+	}
+}
+
+func downloadFileToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "download_file",
+			Description: "Stream a public HTTP/HTTPS resource atomically to a workspace-relative dest_path with SSRF protection, size limits, and optional SHA-256 verification.",
+			Parameters:  json.RawMessage(`{"type":"object","required":["url","dest_path"],"properties":{"url":{"type":"string"},"dest_path":{"type":"string","description":"Relative workspace destination path"},"expected_sha256":{"type":"string","description":"Optional 64-hex SHA-256 verification hash"},"max_bytes":{"type":"integer","minimum":1},"overwrite":{"type":"boolean"}},"additionalProperties":false}`),
 		},
 	}
 }

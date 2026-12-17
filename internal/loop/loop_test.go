@@ -792,6 +792,74 @@ func TestTurnMaxTokensDefaultClampedAndOverride(t *testing.T) {
 	}
 }
 
+func TestWebToolsIncludedOnlyWhenEnabled(t *testing.T) {
+	t.Parallel()
+
+	var toolNames [][]string
+	var mu sync.Mutex
+	eng := &fakeEngine{
+		chatHandler: func(_ context.Context, _ int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			names := make([]string, 0, len(req.Tools))
+			for _, td := range req.Tools {
+				names = append(names, td.Function.Name)
+			}
+			mu.Lock()
+			toolNames = append(toolNames, names)
+			mu.Unlock()
+			return onChunk(engine.ChatChunk{TextDelta: "ok", FinishReason: "stop"})
+		},
+	}
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+
+	// 1. Default (WebToolsEnabled=false): frozen 8 tools only.
+	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "turn 1"}); err != nil {
+		t.Fatalf("StartTurn 1: %v", err)
+	}
+	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+	// 2. Enable locked.web_tools_enabled on disk and reload settings: 8 + 3 = 11 tools.
+	settingsPath := h.cfgMgr.Path()
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("read settings: %v", err)
+	}
+	var disk map[string]any
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		t.Fatalf("unmarshal settings: %v", err)
+	}
+	locked, _ := disk["locked"].(map[string]any)
+	locked["web_tools_enabled"] = true
+	updated, _ := json.MarshalIndent(disk, "", "  ")
+	if err := os.WriteFile(settingsPath, updated, 0o600); err != nil {
+		t.Fatalf("write settings: %v", err)
+	}
+	if _, err := h.cfgMgr.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "turn 2"}); err != nil {
+		t.Fatalf("StartTurn 2: %v", err)
+	}
+	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(toolNames) != 2 {
+		t.Fatalf("expected 2 chat calls, got %d", len(toolNames))
+	}
+	if len(toolNames[0]) != 8 {
+		t.Fatalf("disabled web tools count = %d, want 8: %v", len(toolNames[0]), toolNames[0])
+	}
+	wantEnabled := []string{
+		"read_file", "search_files", "edit_file", "run_shell",
+		"qwg_vault_query", "qwg_vault_status", "qwg_vault_mount", "qwg_episodic_recover",
+		"web_search", "web_fetch", "download_file",
+	}
+	if !slices.Equal(toolNames[1], wantEnabled) {
+		t.Fatalf("enabled web tools = %v, want %v", toolNames[1], wantEnabled)
+	}
+}
+
 func bytesContains(b []byte, sub string) bool {
 	return len(sub) == 0 || (len(b) >= len(sub) && indexString(string(b), sub) >= 0)
 }

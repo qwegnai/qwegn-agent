@@ -125,3 +125,43 @@ func TestValidateLoopbackURLAndListenAddr(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateWorkspaceDir(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	canonBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%s): %v", base, err)
+	}
+	target := filepath.Join(canonBase, "projects", "nested-tmp")
+
+	res, created := CreateWorkspaceDir(target, []string{canonBase})
+	if !created || !res.Exists || !res.IsDir || !res.AgentAllowed || res.CanonicalPath != target {
+		t.Fatalf("CreateWorkspaceDir(%q) = %+v created=%v", target, res, created)
+	}
+
+	// Second call is idempotent (created=false).
+	res2, created2 := CreateWorkspaceDir(target, []string{canonBase})
+	if created2 || !res2.AgentAllowed || res2.CanonicalPath != target {
+		t.Fatalf("second CreateWorkspaceDir(%q) = %+v created=%v", target, res2, created2)
+	}
+
+	// Outside allowed_workspace_roots must fail WITHOUT creating the directory on disk.
+	outsideRoot := t.TempDir()
+	outsideMissing := filepath.Join(outsideRoot, "should-not-exist")
+	badRes, badCreated := CreateWorkspaceDir(outsideMissing, []string{canonBase})
+	if badCreated || badRes.AgentAllowed {
+		t.Fatalf("expected outside root denied, got %+v created=%v", badRes, badCreated)
+	}
+	if _, statErr := os.Stat(outsideMissing); !os.IsNotExist(statErr) {
+		t.Fatalf("denied folder must not be created on disk, stat err=%v", statErr)
+	}
+
+	// Sensitive .qwg subdir must also be denied without creation.
+	home, _ := os.UserHomeDir()
+	sensRes, sensCreated := CreateWorkspaceDir(filepath.Join(home, ".qwg", "nope-test-dir"), nil)
+	if sensCreated || sensRes.AgentAllowed {
+		t.Fatalf("expected sensitive path denied, got %+v created=%v", sensRes, sensCreated)
+	}
+}

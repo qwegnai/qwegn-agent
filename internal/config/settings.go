@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -16,15 +17,18 @@ const (
 	// CurrentSettingsVersion is the supported on-disk settings.json schema version.
 	CurrentSettingsVersion = 1
 
-	DefaultMaxStepsPerTurn          = 25
-	DefaultMaxConsecutiveToolErrors = 3
-	DefaultCompactionThresholdRatio = 0.75
-	DefaultToolTimeoutSeconds       = 60
-	DefaultScratchTTLDays           = 7
-	DefaultReasoningEffort          = "inherit"
-	DefaultEngineURL                = "http://127.0.0.1:8080"
-	DefaultApprovalTTLSeconds       = 300
-	MaxSystemPromptBytes            = 32 * 1024
+	DefaultMaxStepsPerTurn                = 25
+	DefaultMaxConsecutiveToolErrors       = 3
+	DefaultCompactionThresholdRatio       = 0.75
+	DefaultToolTimeoutSeconds             = 60
+	DefaultScratchTTLDays                 = 7
+	DefaultReasoningEffort                = "inherit"
+	DefaultEngineURL                      = "http://127.0.0.1:8080"
+	DefaultApprovalTTLSeconds             = 300
+	DefaultWebSearchProvider              = "auto"
+	DefaultMaxDownloadBytes         int64 = 50 * 1024 * 1024
+	MaxAllowedDownloadBytes         int64 = 256 * 1024 * 1024
+	MaxSystemPromptBytes                  = 32 * 1024
 )
 
 var (
@@ -94,6 +98,12 @@ type LockedSettings struct {
 	AllowedWorkspaceRoots []string  `json:"allowed_workspace_roots"`
 	SandboxExtraReadPaths []string  `json:"sandbox_extra_read_paths"`
 	ApprovalTTLSeconds    int       `json:"approval_ttl_seconds"`
+	WebToolsEnabled       bool      `json:"web_tools_enabled"`
+	WebSearchProvider     string    `json:"web_search_provider"`
+	WebSearchEndpoint     string    `json:"web_search_endpoint"`
+	WebDomainAllowlist    []string  `json:"web_domain_allowlist"`
+	WebDomainDenylist     []string  `json:"web_domain_denylist"`
+	MaxDownloadBytes      int64     `json:"max_download_bytes"`
 }
 
 // Settings represents the full GET /v1/agent/settings payload and on-disk settings.json.
@@ -157,6 +167,12 @@ func LockedKeys() []string {
 		"allowed_workspace_roots",
 		"sandbox_extra_read_paths",
 		"approval_ttl_seconds",
+		"web_tools_enabled",
+		"web_search_provider",
+		"web_search_endpoint",
+		"web_domain_allowlist",
+		"web_domain_denylist",
+		"max_download_bytes",
 	}
 }
 
@@ -187,6 +203,12 @@ func DefaultSettings(settingsPath string) Settings {
 			AllowedWorkspaceRoots: []string{},
 			SandboxExtraReadPaths: []string{},
 			ApprovalTTLSeconds:    DefaultApprovalTTLSeconds,
+			WebToolsEnabled:       false,
+			WebSearchProvider:     DefaultWebSearchProvider,
+			WebSearchEndpoint:     "",
+			WebDomainAllowlist:    []string{},
+			WebDomainDenylist:     []string{},
+			MaxDownloadBytes:      DefaultMaxDownloadBytes,
 		},
 		LockedKeys:   LockedKeys(),
 		SettingsPath: settingsPath,
@@ -294,6 +316,62 @@ func ValidateLocked(l LockedSettings) error {
 			return err
 		}
 	}
+	return validateLockedWeb(l)
+}
+
+func validateLockedWeb(l LockedSettings) error {
+	if !isValidWebSearchProvider(l.WebSearchProvider) {
+		return fmt.Errorf("%w: invalid web_search_provider %q", ErrInvalidSetting, l.WebSearchProvider)
+	}
+	if strings.TrimSpace(l.WebSearchEndpoint) != "" {
+		if err := validateHTTPURL(l.WebSearchEndpoint); err != nil {
+			return fmt.Errorf("%w: invalid web_search_endpoint: %w", ErrInvalidSetting, err)
+		}
+	}
+	for _, rule := range l.WebDomainAllowlist {
+		if err := validateDomainRule(rule); err != nil {
+			return fmt.Errorf("%w: web_domain_allowlist: %w", ErrInvalidSetting, err)
+		}
+	}
+	for _, rule := range l.WebDomainDenylist {
+		if err := validateDomainRule(rule); err != nil {
+			return fmt.Errorf("%w: web_domain_denylist: %w", ErrInvalidSetting, err)
+		}
+	}
+	if l.MaxDownloadBytes != 0 && (l.MaxDownloadBytes < 1024 || l.MaxDownloadBytes > MaxAllowedDownloadBytes) {
+		return fmt.Errorf("%w: max_download_bytes must be 0 or 1024..%d", ErrInvalidSetting, MaxAllowedDownloadBytes)
+	}
+	return nil
+}
+
+func isValidWebSearchProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "", "auto", "exa", "tavily", "brave", "searxng", "ddg":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateHTTPURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return errors.New("url must use http or https with non-empty host")
+	}
+	return nil
+}
+
+func validateDomainRule(rule string) error {
+	trimmed := strings.TrimSpace(rule)
+	if trimmed == "" {
+		return errors.New("domain rule must not be empty")
+	}
+	if strings.Contains(trimmed, "://") || strings.ContainsAny(trimmed, " \t\r\n/") {
+		return fmt.Errorf("invalid domain rule %q", rule)
+	}
 	return nil
 }
 
@@ -323,7 +401,8 @@ func isForbiddenEnvKey(key string) bool {
 		"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
 		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT",
 		"PYTHONDONTWRITEBYTECODE", "NO_COLOR", "TERM", "LC_ALL", "LANG",
-		"GOFLAGS", "DEVELOPER_DIR", "SDKROOT":
+		"GOFLAGS", "DEVELOPER_DIR", "SDKROOT",
+		"EXA_API_KEY", "TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "SEARXNG_URL":
 		return true
 	default:
 		return false
@@ -351,6 +430,8 @@ func cloneSettings(s Settings) Settings {
 	out.Locked.ToolRules.Allow = nonNilClone(s.Locked.ToolRules.Allow)
 	out.Locked.AllowedWorkspaceRoots = nonNilClone(s.Locked.AllowedWorkspaceRoots)
 	out.Locked.SandboxExtraReadPaths = nonNilClone(s.Locked.SandboxExtraReadPaths)
+	out.Locked.WebDomainAllowlist = nonNilClone(s.Locked.WebDomainAllowlist)
+	out.Locked.WebDomainDenylist = nonNilClone(s.Locked.WebDomainDenylist)
 	out.LockedKeys = LockedKeys()
 	return out
 }

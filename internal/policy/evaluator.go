@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -46,7 +47,8 @@ type EvalRequest struct {
 	Mutating           bool
 	ArgsJSON           string
 	Command            string // Populated for run_shell.
-	EditedPath         string // Clean relative workspace path for edit_file.
+	EditedPath         string // Clean relative workspace path for edit_file / download_file.
+	TargetURL          string // Target URL for web_fetch / download_file.
 	VaultWorkspacePath string // Target workspace path for qwg_vault_mount.
 	SessionAllowRules  []string
 }
@@ -118,12 +120,8 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 		mode = config.ModeAsk // Fail closed if auto mode is not explicitly opted in on disk.
 	}
 
-	if !req.Mutating && isReadOnlyTool(req.ToolName) {
-		return EvalResult{
-			Decision:     DecisionAllow,
-			Reason:       "read-only tool allowed in all modes",
-			GuardVerdict: "skipped",
-		}, nil
+	if res, handled := evaluatePreModeReadOnly(mode, settings, req); handled {
+		return res, nil
 	}
 
 	if mode == config.ModeReadOnly {
@@ -138,6 +136,8 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 	switch req.ToolName {
 	case "edit_file":
 		return e.evaluateEditFile(mode, settings, req), nil
+	case "download_file":
+		return evaluateDownloadFile(mode, settings, req), nil
 	case "qwg_vault_mount":
 		return e.evaluateVaultMount(mode, settings, req), nil
 	case "run_shell":
@@ -145,6 +145,144 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 	default:
 		return evaluateOtherTool(mode, settings, req), nil
 	}
+}
+
+func evaluatePreModeReadOnly(mode config.ApprovalMode, settings config.Settings, req EvalRequest) (EvalResult, bool) {
+	if !req.Mutating && isReadOnlyTool(req.ToolName) {
+		return EvalResult{
+			Decision:     DecisionAllow,
+			Reason:       "read-only tool allowed in all modes",
+			GuardVerdict: "skipped",
+		}, true
+	}
+	if req.ToolName == "web_search" || req.ToolName == "web_fetch" {
+		return evaluateWebReadTool(mode, settings, req), true
+	}
+	return EvalResult{}, false
+}
+
+func evaluateWebReadTool(mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
+	if !settings.Locked.WebToolsEnabled {
+		return EvalResult{
+			Decision:     DecisionDeny,
+			Reason:       "web tools are disabled (set locked.web_tools_enabled=true in settings.json)",
+			ErrorCode:    "WEB_TOOLS_DISABLED",
+			GuardVerdict: "skipped",
+		}
+	}
+	host := extractURLHost(req.TargetURL)
+	targets := buildWebTargets(req.TargetURL, host)
+	if hit := matchToolRuleSet(settings.Locked.ToolRules.Deny, req.ToolName, targets); hit != "" {
+		return EvalResult{
+			Decision:     DecisionDeny,
+			Reason:       fmt.Sprintf("%s matched deny rule %q", req.ToolName, hit),
+			ErrorCode:    "POLICY_DENIED",
+			GuardVerdict: "skipped",
+		}
+	}
+	if hit := matchToolRuleSet(settings.Locked.ToolRules.Ask, req.ToolName, targets); hit != "" {
+		return EvalResult{
+			Decision:     DecisionAsk,
+			Reason:       fmt.Sprintf("%s matched ask rule %q", req.ToolName, hit),
+			GuardVerdict: "skipped",
+		}
+	}
+	if mode != config.ModeAsk {
+		return EvalResult{
+			Decision:     DecisionAllow,
+			Reason:       "web read tool allowed",
+			GuardVerdict: "skipped",
+		}
+	}
+
+	pattern := req.ToolName
+	if req.ToolName == "web_fetch" && host != "" {
+		pattern = "web_fetch:" + host
+	}
+	if matchesAnyPattern(pattern, req.SessionAllowRules) || matchToolRuleSet(settings.Locked.ToolRules.Allow, req.ToolName, targets) != "" {
+		return EvalResult{Decision: DecisionAllow, Reason: "matched allow rule", GuardVerdict: "skipped"}
+	}
+	return EvalResult{
+		Decision:          DecisionAsk,
+		Reason:            fmt.Sprintf("%s requires user approval in ask mode", req.ToolName),
+		CanApproveSession: true,
+		AllowPattern:      pattern,
+		GuardVerdict:      "skipped",
+	}
+}
+
+func evaluateDownloadFile(mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
+	if !settings.Locked.WebToolsEnabled {
+		return EvalResult{
+			Decision:     DecisionDeny,
+			Reason:       "web tools are disabled (set locked.web_tools_enabled=true in settings.json)",
+			ErrorCode:    "WEB_TOOLS_DISABLED",
+			GuardVerdict: "skipped",
+		}
+	}
+	host := extractURLHost(req.TargetURL)
+	targets := buildDownloadTargets(req.EditedPath, req.TargetURL, host)
+	if hit := matchToolRuleSet(settings.Locked.ToolRules.Deny, "download_file", targets); hit != "" {
+		return EvalResult{
+			Decision:     DecisionDeny,
+			Reason:       fmt.Sprintf("download_file matched deny rule %q", hit),
+			ErrorCode:    "POLICY_DENIED",
+			GuardVerdict: "skipped",
+		}
+	}
+	if hit := matchToolRuleSet(settings.Locked.ToolRules.Ask, "download_file", targets); hit != "" {
+		return EvalResult{
+			Decision:     DecisionAsk,
+			Reason:       fmt.Sprintf("download_file matched ask rule %q", hit),
+			GuardVerdict: "skipped",
+		}
+	}
+	if isSensitiveFilePath(req.EditedPath) {
+		return EvalResult{
+			Decision:          DecisionAsk,
+			Reason:            fmt.Sprintf("downloading into sensitive path %q requires explicit approval", req.EditedPath),
+			CanApproveSession: false,
+			GuardVerdict:      "skipped",
+		}
+	}
+	if mode == config.ModeAuto {
+		return EvalResult{Decision: DecisionAllow, Reason: "auto mode", GuardVerdict: "skipped"}
+	}
+
+	pattern := ""
+	if host != "" {
+		pattern = "download_file:" + host
+	}
+	if pattern != "" && matchesAnyPattern(pattern, req.SessionAllowRules) {
+		return EvalResult{Decision: DecisionAllow, Reason: "matched session allow rule", GuardVerdict: "skipped"}
+	}
+	return EvalResult{
+		Decision:          DecisionAsk,
+		Reason:            fmt.Sprintf("download_file from %q to %q requires user approval", req.TargetURL, req.EditedPath),
+		CanApproveSession: pattern != "",
+		AllowPattern:      pattern,
+		GuardVerdict:      "skipped",
+	}
+}
+
+func extractURLHost(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+}
+
+func buildWebTargets(rawURL, host string) []string {
+	return dedupeTrimmed([]string{host, rawURL})
+}
+
+func buildDownloadTargets(destPath, rawURL, host string) []string {
+	return dedupeTrimmed([]string{destPath, host, rawURL})
 }
 
 func evaluateOtherTool(mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {

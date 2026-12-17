@@ -243,6 +243,9 @@ func (m *Manager) streamOneAssistantStep(
 	}
 
 	turnTools := m.tools.FrozenDefinitions()
+	if settings.Locked.WebToolsEnabled {
+		turnTools = append(turnTools, tools.WebToolDefs()...)
+	}
 	if appendMCPBridge {
 		turnTools = append(turnTools, tools.CallMCPToolDef())
 	}

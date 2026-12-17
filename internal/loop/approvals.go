@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -181,15 +182,55 @@ func (m *Manager) approvalEligibility(view store.ApprovalView) (bool, string) {
 	case "qwg_vault_mount":
 		return vaultMountApprovalEligibility(view.ArgsJSON)
 	case "run_shell":
-		cmd := extractStringArg(view.ArgsJSON, "command")
-		parsed, err := policy.ParseShellCommandWithHome(cmd, m.realHomeDir)
-		if err != nil || parsed.RedLineHit != "" || !parsed.Simple {
-			return false, ""
-		}
-		return true, parsed.Canonical
+		return m.shellApprovalEligibility(view.ArgsJSON)
+	case "web_search":
+		return true, "web_search"
+	case "web_fetch":
+		return webFetchApprovalEligibility(view.ArgsJSON)
+	case "download_file":
+		return downloadApprovalEligibility(view.ArgsJSON)
 	default:
 		return true, view.ToolName
 	}
+}
+
+func (m *Manager) shellApprovalEligibility(argsJSON string) (bool, string) {
+	cmd := extractStringArg(argsJSON, "command")
+	parsed, err := policy.ParseShellCommandWithHome(cmd, m.realHomeDir)
+	if err != nil || parsed.RedLineHit != "" || !parsed.Simple {
+		return false, ""
+	}
+	return true, parsed.Canonical
+}
+
+func webFetchApprovalEligibility(argsJSON string) (bool, string) {
+	if host := extractApprovalURLHost(argsJSON); host != "" {
+		return true, "web_fetch:" + host
+	}
+	return true, "web_fetch"
+}
+
+func downloadApprovalEligibility(argsJSON string) (bool, string) {
+	destPath := extractStringArg(argsJSON, "dest_path")
+	if tools.IsSensitiveEditPath(destPath) {
+		return false, ""
+	}
+	if host := extractApprovalURLHost(argsJSON); host != "" {
+		return true, "download_file:" + host
+	}
+	return false, ""
+}
+
+func extractApprovalURLHost(argsJSON string) string {
+	rawURL := strings.TrimSpace(extractStringArg(argsJSON, "url"))
+	if rawURL == "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 }
 
 func vaultMountApprovalEligibility(argsJSON string) (bool, string) {

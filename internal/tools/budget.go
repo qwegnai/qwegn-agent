@@ -31,6 +31,8 @@ var (
 	ErrNoWorkspace = errors.New("tools: session has no workspace root attached")
 	ErrInvalidArgs = errors.New("tools: invalid tool arguments")
 	ErrUndoInvalid = errors.New("tools: tool run cannot be undone")
+	ErrWebDisabled = errors.New("tools: web tools disabled")
+	ErrWebBlocked  = errors.New("tools: url blocked by web policy")
 )
 
 // UndoDriftError reports a SHA-256 mismatch detected during hash-checked UndoEdit.
@@ -65,6 +67,12 @@ type ExecEnv struct {
 	Jail                  *sandbox.WorkspaceJail
 	EnvAllowlist          []string
 	SandboxExtraReadPaths []string
+	WebToolsEnabled       bool
+	WebSearchProvider     string
+	WebSearchEndpoint     string
+	WebDomainAllowlist    []string
+	WebDomainDenylist     []string
+	MaxDownloadBytes      int64
 	ToolTimeout           time.Duration
 	OnOutput              func(stream string, chunk []byte)
 }

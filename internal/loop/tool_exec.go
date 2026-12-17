@@ -41,6 +41,10 @@ func (m *Manager) executeOneToolCall(
 		}
 	}
 
+	editedPath := extractStringArg(tc.Function.Arguments, "path")
+	if tc.Function.Name == "download_file" {
+		editedPath = extractStringArg(tc.Function.Arguments, "dest_path")
+	}
 	evalReq := policy.EvalRequest{
 		SessionID:          sess.ID,
 		Mode:               sess.ApprovalMode,
@@ -50,7 +54,8 @@ func (m *Manager) executeOneToolCall(
 		Mutating:           tool.Mutating(),
 		ArgsJSON:           tc.Function.Arguments,
 		Command:            extractStringArg(tc.Function.Arguments, "command"),
-		EditedPath:         extractStringArg(tc.Function.Arguments, "path"),
+		EditedPath:         editedPath,
+		TargetURL:          extractStringArg(tc.Function.Arguments, "url"),
 		VaultWorkspacePath: extractStringArg(tc.Function.Arguments, "workspace_path"),
 		SessionAllowRules:  allowPatterns,
 	}
@@ -267,6 +272,12 @@ func (m *Manager) runAuthorizedTool(
 		Jail:                  jail,
 		EnvAllowlist:          settings.Locked.ShellEnvAllowlist,
 		SandboxExtraReadPaths: settings.Locked.SandboxExtraReadPaths,
+		WebToolsEnabled:       settings.Locked.WebToolsEnabled,
+		WebSearchProvider:     settings.Locked.WebSearchProvider,
+		WebSearchEndpoint:     settings.Locked.WebSearchEndpoint,
+		WebDomainAllowlist:    settings.Locked.WebDomainAllowlist,
+		WebDomainDenylist:     settings.Locked.WebDomainDenylist,
+		MaxDownloadBytes:      settings.Locked.MaxDownloadBytes,
 		ToolTimeout:           time.Duration(settings.Ergonomic.ToolTimeoutSeconds) * time.Second,
 		OnOutput:              throttler.Push,
 	}

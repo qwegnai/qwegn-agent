@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,6 +29,82 @@ func ValidateWorkspaceRoot(rawPath string, allowedRoots []string) (string, error
 		return "", fmt.Errorf("%w: %s", ErrForbiddenWorkspace, res.DenyReason)
 	}
 	return res.CanonicalPath, nil
+}
+
+// CreateWorkspaceDir ensures rawPath exists as a policy-compliant directory,
+// verifying all ancestor ownership and workspace policy rules before creating directories.
+func CreateWorkspaceDir(rawPath string, allowedRoots []string) (WorkspaceValidation, bool) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+		return WorkspaceValidation{DenyReason: "workspace path must not be empty or contain NUL bytes"}, false
+	}
+	expanded, err := ExpandTilde(trimmed)
+	if err != nil {
+		return WorkspaceValidation{DenyReason: err.Error()}, false
+	}
+	absPath, err := filepath.Abs(expanded)
+	if err != nil {
+		return WorkspaceValidation{DenyReason: fmt.Sprintf("invalid path: %v", err)}, false
+	}
+	if isInsideAppBundle(absPath) {
+		return WorkspaceValidation{CanonicalPath: absPath, DenyReason: "workspace must not reside inside an application bundle"}, false
+	}
+	if _, statErr := os.Stat(absPath); statErr == nil {
+		return InspectWorkspace(rawPath, allowedRoots), false
+	} else if !os.IsNotExist(statErr) {
+		return WorkspaceValidation{CanonicalPath: absPath, DenyReason: fmt.Sprintf("cannot access workspace: %v", statErr)}, false
+	}
+
+	targetCanonical, reason := resolveAndCheckNewWorkspaceTarget(absPath, allowedRoots)
+	if reason != "" {
+		return WorkspaceValidation{CanonicalPath: targetCanonical, Exists: false, IsDir: false, AgentAllowed: false, DenyReason: reason}, false
+	}
+	if mkErr := os.MkdirAll(targetCanonical, 0o750); mkErr != nil {
+		return WorkspaceValidation{CanonicalPath: targetCanonical, DenyReason: fmt.Sprintf("failed to create workspace directory: %v", mkErr)}, false
+	}
+	return InspectWorkspace(targetCanonical, allowedRoots), true
+}
+
+func resolveAndCheckNewWorkspaceTarget(absPath string, allowedRoots []string) (string, string) {
+	cur := absPath
+	var missingSegments []string
+	var ancestorInfo os.FileInfo
+	for {
+		info, err := os.Stat(cur)
+		if err == nil {
+			ancestorInfo = info
+			break
+		}
+		if !os.IsNotExist(err) {
+			return absPath, fmt.Sprintf("cannot access ancestor directory: %v", err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath, "cannot locate existing ancestor directory"
+		}
+		missingSegments = append(missingSegments, filepath.Base(cur))
+		cur = parent
+	}
+	if !ancestorInfo.IsDir() {
+		return absPath, "ancestor path is not a directory"
+	}
+	if !isOwnedByCurrentUID(ancestorInfo) {
+		return absPath, "parent workspace directory must be owned by the current user"
+	}
+	canonAncestor, err := filepath.EvalSymlinks(cur)
+	if err != nil {
+		return absPath, fmt.Sprintf("cannot resolve workspace symlinks: %v", err)
+	}
+	parts := make([]string, 0, 1+len(missingSegments))
+	parts = append(parts, filepath.Clean(canonAncestor))
+	for _, seg := range slices.Backward(missingSegments) {
+		parts = append(parts, seg)
+	}
+	targetCanonical := filepath.Clean(filepath.Join(parts...))
+	if reason := checkWorkspacePathPolicy(targetCanonical, allowedRoots); reason != "" {
+		return targetCanonical, reason
+	}
+	return targetCanonical, ""
 }
 
 // InspectWorkspace validates rawPath and returns structured fields for workspace APIs.
@@ -175,6 +252,10 @@ func checkWorkspacePolicy(canonical string, info os.FileInfo, allowedRoots []str
 	if !isOwnedByCurrentUID(info) {
 		return "workspace directory must be owned by the current user"
 	}
+	return checkWorkspacePathPolicy(canonical, allowedRoots)
+}
+
+func checkWorkspacePathPolicy(canonical string, allowedRoots []string) string {
 	if isInsideAppBundle(canonical) {
 		return "workspace must not reside inside an application bundle"
 	}

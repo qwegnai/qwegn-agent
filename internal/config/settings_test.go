@@ -78,6 +78,12 @@ func TestDecodeSettingsPatch(t *testing.T) {
 			`{"allowed_workspace_roots": ["/tmp"]}`,
 			`{"sandbox_extra_read_paths": ["/opt"]}`,
 			`{"approval_ttl_seconds": 60}`,
+			`{"web_tools_enabled": true}`,
+			`{"web_search_provider": "exa"}`,
+			`{"web_search_endpoint": "http://127.0.0.1:8888"}`,
+			`{"web_domain_allowlist": ["go.dev"]}`,
+			`{"web_domain_denylist": ["evil.example"]}`,
+			`{"max_download_bytes": 4096}`,
 			`{"default_approval_mode": "auto"}`,
 			`{"locked": {}}`,
 		}
@@ -150,6 +156,7 @@ func TestValidateErgonomicAndLocked(t *testing.T) {
 		"HOME", "PATH", "TMPDIR", "GOCACHE", "GOPATH", "GOMODCACHE",
 		"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
 		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GOFLAGS", "DEVELOPER_DIR", "SDKROOT",
+		"EXA_API_KEY", "TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "SEARXNG_URL",
 	} {
 		if IsAllowedEnvKey(managed) {
 			t.Errorf("IsAllowedEnvKey(%q) = true, want false (sandbox-managed)", managed)
@@ -157,6 +164,33 @@ func TestValidateErgonomicAndLocked(t *testing.T) {
 		l.ShellEnvAllowlist = []string{managed}
 		if err := ValidateLocked(l); !errors.Is(err, ErrInvalidSetting) {
 			t.Errorf("ValidateLocked(%q) err = %v, want ErrInvalidSetting", managed, err)
+		}
+	}
+
+	// Web locked settings validation.
+	l = def.Locked
+	l.WebSearchProvider = "searxng"
+	l.WebSearchEndpoint = "http://127.0.0.1:8888"
+	l.WebDomainAllowlist = []string{"*.go.dev", "github.com"}
+	l.WebDomainDenylist = []string{"internal.corp"}
+	l.MaxDownloadBytes = 1024 * 1024
+	if err := ValidateLocked(l); err != nil {
+		t.Fatalf("valid web locked settings err = %v", err)
+	}
+
+	badWebCases := []func(*LockedSettings){
+		func(ls *LockedSettings) { ls.WebSearchProvider = "bing" },
+		func(ls *LockedSettings) { ls.WebSearchEndpoint = "ftp://127.0.0.1:8888" },
+		func(ls *LockedSettings) { ls.WebDomainAllowlist = []string{"https://go.dev"} },
+		func(ls *LockedSettings) { ls.WebDomainDenylist = []string{"go.dev/path"} },
+		func(ls *LockedSettings) { ls.MaxDownloadBytes = 512 },
+		func(ls *LockedSettings) { ls.MaxDownloadBytes = MaxAllowedDownloadBytes + 1 },
+	}
+	for i, mutate := range badWebCases {
+		bad := def.Locked
+		mutate(&bad)
+		if err := ValidateLocked(bad); !errors.Is(err, ErrInvalidSetting) {
+			t.Errorf("badWebCases[%d] err = %v, want ErrInvalidSetting", i, err)
 		}
 	}
 }
