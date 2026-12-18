@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 
+	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/engine"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
@@ -31,6 +32,7 @@ type RegistryDeps struct {
 	MCP           MCPCaller
 	MCPSearch     MCPSearcher
 	Screener      ScreenClient
+	Skills        *config.SkillCatalog
 	WebHTTPClient *http.Client
 }
 
@@ -149,7 +151,7 @@ func NewRegistry(deps RegistryDeps) (*Registry, error) {
 		r.frozen = append(r.frozen, t.Definition())
 	}
 	r.byName["call_mcp_tool"] = newGenericMCPBridgeTool(deps.MCP)
-	r.byName["load_skill"] = newLoadSkillTool()
+	r.byName["load_skill"] = newLoadSkillTool(deps.Skills)
 	r.byName["update_plan"] = newUpdatePlanTool(deps.Plans)
 	r.byName["ask_user"] = newAskUserTool()
 	r.byName["search_mcp_tools"] = newSearchMCPTool(searcher)

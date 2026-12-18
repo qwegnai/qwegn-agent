@@ -8,11 +8,13 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/engine"
 	"github.com/qwegnai/qwegn-agent/internal/policy"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
@@ -163,6 +165,7 @@ type Deps struct {
 	Broker       *policy.ApprovalBroker
 	Processes    *sandbox.ProcessManager
 	Tools        ToolExecutor
+	Skills       *config.SkillCatalog
 	Hub          *EventHub
 	DataDir      string
 	AgentDataDir string // Optional canonical ~/.qwg/ root; defaults to filepath.Dir(DataDir).
@@ -215,13 +218,16 @@ type activeRun struct {
 	done            chan struct{}
 	stopReason      atomic.Value // "user_stop" | "shutdown"
 
-	mu              sync.Mutex
-	step            int
-	reasoning       strings.Builder
-	content         strings.Builder
-	activeToolOrder []string
-	steers          []string
-	startedAt       time.Time
+	mu                sync.Mutex
+	step              int
+	reasoning         strings.Builder
+	content           strings.Builder
+	activeToolOrder   []string
+	steers            []string
+	skillNotice       string
+	skillNoticeSeq    uint64
+	skillNoticeSkills []config.SkillEntry
+	startedAt         time.Time
 }
 
 func (r *activeRun) snapshot() *LiveTurnSnapshot {
@@ -293,6 +299,51 @@ func (r *activeRun) consumeSteers(count int) {
 	r.mu.Unlock()
 }
 
+func (r *activeRun) setSkillNotice(msg string, skills []config.SkillEntry) {
+	if r == nil || strings.TrimSpace(msg) == "" {
+		return
+	}
+	r.mu.Lock()
+	r.skillNotice = msg
+	r.skillNoticeSeq++
+	r.skillNoticeSkills = slices.Clone(skills)
+	r.mu.Unlock()
+}
+
+func (r *activeRun) peekSkillNotice() (msg string, seq uint64, skills []config.SkillEntry) {
+	if r == nil {
+		return "", 0, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.skillNotice, r.skillNoticeSeq, slices.Clone(r.skillNoticeSkills)
+}
+
+func (r *activeRun) clearSkillNotice() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.skillNotice = ""
+	r.skillNoticeSkills = nil
+	r.skillNoticeSeq++
+	r.mu.Unlock()
+}
+
+func (r *activeRun) consumeSkillNotice(seq uint64) bool {
+	if r == nil {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.skillNoticeSeq != seq {
+		return false
+	}
+	r.skillNotice = ""
+	r.skillNoticeSkills = nil
+	return true
+}
+
 // Manager orchestrates decoupled session turns, approvals, compaction, undo, and live SSE streaming.
 type Manager struct {
 	store               SessionStore
@@ -304,6 +355,7 @@ type Manager struct {
 	processes           *sandbox.ProcessManager
 	subagents           *subagentCoordinator
 	tools               ToolExecutor
+	skills              *config.SkillCatalog
 	hub                 *EventHub
 	dataDir             string
 	agentDataDir        string
@@ -319,6 +371,7 @@ type Manager struct {
 	activeRuns    map[string]*activeRun
 	busySessions  map[string]struct{}
 	pendingMeta   map[string]pendingApprovalMeta
+	skillSessions map[string]*sessionSkillState
 	wsLocks       map[string]*sync.RWMutex
 	idem          *idempotencyCache
 	queueMu       sync.Mutex
@@ -373,26 +426,32 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error) {
 		realHome, _ = os.UserHomeDir()
 	}
 
+	skills := deps.Skills
+	if skills == nil {
+		skills = config.NewSkillCatalog()
+	}
 	m := &Manager{
-		store:        deps.Store,
-		settings:     deps.Settings,
-		engine:       deps.Engine,
-		policy:       deps.Policy,
-		broker:       broker,
-		qBroker:      newQuestionBroker(),
-		processes:    deps.Processes,
-		tools:        deps.Tools,
-		hub:          hub,
-		dataDir:      filepath.Clean(deps.DataDir),
-		agentDataDir: filepath.Clean(agentDataDir),
-		realHomeDir:  realHome,
-		logger:       logger,
-		nowFn:        func() time.Time { return time.Now().UTC() },
-		activeRuns:   make(map[string]*activeRun),
-		busySessions: make(map[string]struct{}),
-		pendingMeta:  make(map[string]pendingApprovalMeta),
-		wsLocks:      make(map[string]*sync.RWMutex),
-		queues:       make(map[string][]*QueuedMessage),
+		store:         deps.Store,
+		settings:      deps.Settings,
+		engine:        deps.Engine,
+		policy:        deps.Policy,
+		broker:        broker,
+		qBroker:       newQuestionBroker(),
+		processes:     deps.Processes,
+		tools:         deps.Tools,
+		skills:        skills,
+		hub:           hub,
+		dataDir:       filepath.Clean(deps.DataDir),
+		agentDataDir:  filepath.Clean(agentDataDir),
+		realHomeDir:   realHome,
+		logger:        logger,
+		nowFn:         func() time.Time { return time.Now().UTC() },
+		activeRuns:    make(map[string]*activeRun),
+		busySessions:  make(map[string]struct{}),
+		pendingMeta:   make(map[string]pendingApprovalMeta),
+		skillSessions: make(map[string]*sessionSkillState),
+		wsLocks:       make(map[string]*sync.RWMutex),
+		queues:        make(map[string][]*QueuedMessage),
 	}
 	m.subagents = newSubagentCoordinator(m)
 	for _, opt := range opts {
@@ -549,6 +608,7 @@ func (m *Manager) abortActiveRun(sessionID string, run *activeRun) {
 	m.mu.Lock()
 	if m.activeRuns[sessionID] == run {
 		delete(m.activeRuns, sessionID)
+		m.promoteUnconsumedSkillDeltaLocked(sessionID)
 	}
 	m.mu.Unlock()
 	close(run.done)
@@ -560,13 +620,16 @@ func (m *Manager) resolveTurnUserInjected(ctx context.Context, sessionID string,
 		return ""
 	}
 	var injectedBlocks []string
+	if delta := m.takePendingSkillDelta(sessionID, sess.WorkspacePath); delta != "" {
+		injectedBlocks = append(injectedBlocks, delta)
+	}
 	if len(req.ContextRefs) > 0 {
 		if refBlock, _ := m.resolveUserContextRefs(ctx, sess, req.ContextRefs); refBlock != "" {
 			injectedBlocks = append(injectedBlocks, refBlock)
 		}
 	}
 	if sel, ok := m.engine.(SkillSelector); ok {
-		if skillBlock := selectTurnGlobalSkillsBlock(ctx, sel, sess.WorkspacePath, m.realHomeDir, req.Content, req.ContextRefs); skillBlock != "" {
+		if skillBlock := selectTurnGlobalSkillsBlock(ctx, sel, m.skills, sess.WorkspacePath, m.realHomeDir, req.Content, req.ContextRefs); skillBlock != "" {
 			injectedBlocks = append(injectedBlocks, skillBlock)
 		}
 	}
@@ -742,6 +805,9 @@ func (m *Manager) SnapshotSeq(sessionID string) uint64 {
 
 // DropSession removes in-memory ring, idempotency caches, background processes, and isolated worktrees for a deleted session.
 func (m *Manager) DropSession(sessionID string) {
+	m.mu.Lock()
+	delete(m.skillSessions, sessionID)
+	m.mu.Unlock()
 	m.hub.DropSession(sessionID)
 	m.idem.dropSession(sessionID)
 	m.dropQueue(sessionID)

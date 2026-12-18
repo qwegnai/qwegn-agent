@@ -31,6 +31,7 @@ type SkillEntry struct {
 	Description string      `json:"description"`
 	Source      SkillSource `json:"source"`
 	Path        string      `json:"path"`
+	ContentHash string      `json:"-"`
 }
 
 type skillRootSpec struct {
@@ -85,6 +86,7 @@ func DiscoverSkills(workspacePath, homeDir string) []SkillEntry {
 				Description: desc,
 				Source:      root.source,
 				Path:        realFile,
+				ContentHash: sumHex,
 			})
 		}
 	}

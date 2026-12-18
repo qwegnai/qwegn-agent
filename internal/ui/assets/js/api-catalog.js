@@ -16,6 +16,8 @@ export function createCatalogApiMethods(requestJson) {
     listPresets: () => requestJson("GET", "/v1/agent/presets"),
     listSkills: (workspace = "") =>
       requestJson("GET", `/v1/agent/skills${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`),
+    reloadSkills: (workspace = "", sessionId = "") =>
+      requestJson("POST", "/v1/agent/skills/reload", { workspace, session_id: sessionId }),
     listMcpServers: () => requestJson("GET", "/v1/agent/mcp/servers"),
     reloadMcpServers: () => requestJson("POST", "/v1/agent/mcp/reload", {}),
     enableMcpPreset: (presetId) =>

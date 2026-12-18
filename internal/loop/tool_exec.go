@@ -388,6 +388,10 @@ func (m *Manager) buildToolExecEnv(
 		ToolTimeout:             time.Duration(settings.Ergonomic.ToolTimeoutSeconds) * time.Second,
 		OnOutput:                throttler.Push,
 		OnProcessesChanged:      func() { m.emitProcessesUpdated(sess.ID) },
+		OnSkillsReloaded: func(summary config.SkillReloadSummary) {
+			m.applySkillReloadToSessions(sess.WorkspacePath, summary)
+			m.publishSkillsUpdated(sess.ID, sess.WorkspacePath, summary)
+		},
 		OnPlanUpdated: func(plan store.SessionPlan) {
 			payload, _ := json.Marshal(map[string]any{
 				"turn_id": run.turnID,
@@ -426,6 +430,9 @@ func (m *Manager) applyToolExecutionResult(
 	isErr, excerpt := classifyToolOutcome(ctx, &toolRun, budgeted, execErr)
 	if !isErr && toolRun.Status == store.ToolRunSucceeded && toolRun.ToolName == "edit_file" && budgeted.Edit != nil {
 		_ = m.store.IncrementSummaryFiles(ctx, sess.ID, 1)
+		if strings.EqualFold(filepath.Base(strings.TrimSpace(budgeted.Edit.Path)), "SKILL.md") {
+			_ = m.ReloadSkills(sess.ID, sess.WorkspacePath)
+		}
 	}
 
 	_ = m.store.UpdateToolRun(context.Background(), toolRun)

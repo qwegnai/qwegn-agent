@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/engine"
@@ -189,4 +191,268 @@ func TestLargeGlobalSkillsUsesSidecarShortlistWithoutSystemPromptBloat(t *testin
 	if !strings.Contains(userMsg, "<suggested_global_skills>") || !strings.Contains(userMsg, "global-skill-07") {
 		t.Fatalf("expected sidecar shortlisted global skill in user message, got: %s", userMsg)
 	}
+}
+
+func TestSkillReloadPreservesRadixKVAndAutoReloadsOnSkillEdit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("explicit reload keeps system prompt identical and injects append-only delta", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		var captured []engine.ChatRequest
+		eng := &fakeEngine{
+			chatHandler: func(_ context.Context, callNum int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+				mu.Lock()
+				captured = append(captured, req)
+				mu.Unlock()
+				if callNum == 2 {
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "call_ls_new", Type: "function",
+							Function: engine.ToolCallFunction{Name: "load_skill", Arguments: `{"name":"live-added"}`},
+						}},
+						FinishReason: "tool_calls",
+					})
+				}
+				return onChunk(engine.ChatChunk{TextDelta: "ok", FinishReason: "stop"})
+			},
+		}
+		h := newTestHarness(t, eng, config.ModeSandboxAuto)
+		writeTestSkill(t, filepath.Join(h.wsDir, ".qwg", "skills"), "base-skill", "Base v1.", "Body v1.")
+
+		evCh, _, _, unsub := h.mgr.Subscribe(t.Context(), h.sess.ID, nil)
+		defer unsub()
+
+		if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "turn 1"}); err != nil {
+			t.Fatal(err)
+		}
+		waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+		// Add a new skill and edit the existing skill on disk, then reload.
+		writeTestSkill(t, filepath.Join(h.wsDir, ".qwg", "skills"), "live-added", "Added mid-session.", "Fresh live instructions.")
+		writeTestSkill(t, filepath.Join(h.wsDir, ".qwg", "skills"), "base-skill", "Base v2.", "Body v2.")
+		sum := h.mgr.ReloadSkills(h.sess.ID, h.wsDir)
+		if strings.Join(sum.Added, ",") != "live-added" || strings.Join(sum.Updated, ",") != "base-skill" {
+			t.Fatalf("unexpected ReloadSkills summary: %+v", sum)
+		}
+
+		// Verify SSE skills.updated was published.
+		sawSSE := false
+		dl := time.NewTimer(2 * time.Second)
+		defer dl.Stop()
+		for !sawSSE {
+			select {
+			case ev := <-evCh:
+				if ev.Type == "skills.updated" {
+					sawSSE = true
+				}
+			case <-dl.C:
+				t.Fatal("timed out waiting for skills.updated SSE event")
+			}
+		}
+
+		if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "turn 2"}); err != nil {
+			t.Fatal(err)
+		}
+		waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+		mu.Lock()
+		reqs := append([]engine.ChatRequest(nil), captured...)
+		mu.Unlock()
+		if len(reqs) < 3 {
+			t.Fatalf("expected >= 3 LLM calls, got %d", len(reqs))
+		}
+		sys1 := fmt.Sprint(reqs[0].Messages[0].Content)
+		sys2 := fmt.Sprint(reqs[1].Messages[0].Content)
+		if sys1 != sys2 {
+			t.Fatalf("system prompt mutated after mid-session skill reload (breaks Radix KV):\nBEFORE:\n%s\nAFTER:\n%s", sys1, sys2)
+		}
+		lastUser := ""
+		for _, m := range slices.Backward(reqs[1].Messages) {
+			if m.Role == "user" {
+				lastUser = fmt.Sprint(m.Content)
+				break
+			}
+		}
+		if !strings.Contains(lastUser, "<skills_reloaded>") || !strings.Contains(lastUser, "live-added") || !strings.Contains(lastUser, "base-skill") {
+			t.Fatalf("turn 2 user message missing <skills_reloaded> delta: %s", lastUser)
+		}
+		lastTool := fmt.Sprint(reqs[2].Messages[len(reqs[2].Messages)-1].Content)
+		if !strings.Contains(lastTool, "Fresh live instructions.") {
+			t.Fatalf("load_skill did not return newly added skill body: %s", lastTool)
+		}
+	})
+
+	t.Run("edit_file on SKILL.md auto-reloads and notifies next step in same turn", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		var captured []engine.ChatRequest
+		eng := &fakeEngine{
+			chatHandler: func(_ context.Context, callNum int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+				mu.Lock()
+				captured = append(captured, req)
+				mu.Unlock()
+				if callNum == 1 {
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "call_edit_skill", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "edit_file",
+								Arguments: `{"path":".qwg/skills/auto-skill/SKILL.md","action":"create","replacement":"---\nname: auto-skill\ndescription: Created by agent.\n---\nAuto body.\n"}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				}
+				return onChunk(engine.ChatChunk{TextDelta: "done", FinishReason: "stop"})
+			},
+		}
+		h := newTestHarness(t, eng, config.ModeSandboxAuto)
+		evCh, _, _, unsub := h.mgr.Subscribe(t.Context(), h.sess.ID, nil)
+		defer unsub()
+
+		if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "create auto skill"}); err != nil {
+			t.Fatal(err)
+		}
+		waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+		sawSSE := false
+		dl := time.NewTimer(2 * time.Second)
+		defer dl.Stop()
+		for !sawSSE {
+			select {
+			case ev := <-evCh:
+				if ev.Type == "skills.updated" && strings.Contains(string(ev.Payload), "auto-skill") {
+					sawSSE = true
+				}
+			case <-dl.C:
+				t.Fatal("timed out waiting for auto skills.updated SSE event")
+			}
+		}
+
+		mu.Lock()
+		reqs := append([]engine.ChatRequest(nil), captured...)
+		mu.Unlock()
+		if len(reqs) != 2 {
+			t.Fatalf("expected 2 LLM calls, got %d", len(reqs))
+		}
+		lastMsg := fmt.Sprint(reqs[1].Messages[len(reqs[1].Messages)-1].Content)
+		if !strings.Contains(lastMsg, "<skills_reloaded>") || !strings.Contains(lastMsg, "auto-skill") {
+			t.Fatalf("step 2 missing ephemeral <skills_reloaded> notice after SKILL.md edit: %s", lastMsg)
+		}
+	})
+}
+
+func TestSkillReloadInFlightAndCumulativeNotices(t *testing.T) {
+	t.Parallel()
+
+	t.Run("in-flight reload during final streaming step survives to next turn", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu       sync.Mutex
+			captured []engine.ChatRequest
+			h        *testHarness
+		)
+		eng := &fakeEngine{
+			chatHandler: func(_ context.Context, callNum int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+				mu.Lock()
+				captured = append(captured, req)
+				mu.Unlock()
+				if callNum == 1 {
+					writeTestSkill(t, filepath.Join(h.wsDir, ".qwg", "skills"), "in-flight-skill", "Added while streaming.", "In-flight body.")
+					sum := h.mgr.ReloadSkills(h.sess.ID, h.wsDir)
+					if strings.Join(sum.Added, ",") != "in-flight-skill" {
+						t.Errorf("expected in-flight-skill added, got %+v", sum)
+					}
+				}
+				return onChunk(engine.ChatChunk{TextDelta: "ok", FinishReason: "stop"})
+			},
+		}
+		h = newTestHarness(t, eng, config.ModeSandboxAuto)
+		writeTestSkill(t, filepath.Join(h.wsDir, ".qwg", "skills"), "base-skill", "Base v1.", "Body v1.")
+
+		if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "turn 1"}); err != nil {
+			t.Fatal(err)
+		}
+		waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+		if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "turn 2"}); err != nil {
+			t.Fatal(err)
+		}
+		waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+		mu.Lock()
+		reqs := append([]engine.ChatRequest(nil), captured...)
+		mu.Unlock()
+		if len(reqs) != 2 {
+			t.Fatalf("expected 2 LLM calls, got %d", len(reqs))
+		}
+		if fmt.Sprint(reqs[0].Messages[0].Content) != fmt.Sprint(reqs[1].Messages[0].Content) {
+			t.Fatalf("system prompt mutated across turns (breaks Radix KV)")
+		}
+		lastUser := ""
+		for _, m := range slices.Backward(reqs[1].Messages) {
+			if m.Role == "user" {
+				lastUser = fmt.Sprint(m.Content)
+				break
+			}
+		}
+		if !strings.Contains(lastUser, "<skills_reloaded>") || !strings.Contains(lastUser, "in-flight-skill") {
+			t.Fatalf("turn 2 user message lost in-flight <skills_reloaded> delta: %s", lastUser)
+		}
+	})
+
+	t.Run("two consecutive mid-turn reloads accumulate before next step", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu       sync.Mutex
+			captured []engine.ChatRequest
+		)
+		eng := &fakeEngine{
+			chatHandler: func(_ context.Context, callNum int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+				mu.Lock()
+				captured = append(captured, req)
+				mu.Unlock()
+				if callNum == 1 {
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{
+							{
+								Index: 0, ID: "call_edit_skill_a", Type: "function",
+								Function: engine.ToolCallFunction{
+									Name:      "edit_file",
+									Arguments: `{"path":".qwg/skills/skill-a/SKILL.md","action":"create","replacement":"---\nname: skill-a\ndescription: First skill.\n---\nBody A.\n"}`,
+								},
+							},
+							{
+								Index: 1, ID: "call_edit_skill_b", Type: "function",
+								Function: engine.ToolCallFunction{
+									Name:      "edit_file",
+									Arguments: `{"path":".qwg/skills/skill-b/SKILL.md","action":"create","replacement":"---\nname: skill-b\ndescription: Second skill.\n---\nBody B.\n"}`,
+								},
+							},
+						},
+						FinishReason: "tool_calls",
+					})
+				}
+				return onChunk(engine.ChatChunk{TextDelta: "done", FinishReason: "stop"})
+			},
+		}
+		h := newTestHarness(t, eng, config.ModeSandboxAuto)
+
+		if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "create two skills"}); err != nil {
+			t.Fatal(err)
+		}
+		waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+		mu.Lock()
+		reqs := append([]engine.ChatRequest(nil), captured...)
+		mu.Unlock()
+		if len(reqs) != 2 {
+			t.Fatalf("expected 2 LLM calls, got %d", len(reqs))
+		}
+		lastMsg := fmt.Sprint(reqs[1].Messages[len(reqs[1].Messages)-1].Content)
+		if !strings.Contains(lastMsg, "<skills_reloaded>") || !strings.Contains(lastMsg, "skill-a") || !strings.Contains(lastMsg, "skill-b") {
+			t.Fatalf("step 2 missing cumulative <skills_reloaded> notice for both skills: %s", lastMsg)
+		}
+	})
 }

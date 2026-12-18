@@ -107,6 +107,15 @@ export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, p
     catch (err) { bridge?.showToast?.(err?.message || "Compaction failed.", true); }
     return;
   }
+  if (cmd === "/reload-skills") {
+    try {
+      const res = await api.reloadSkills(sess?.workspace_root || "", sess?.id || "");
+      if (Array.isArray(res?.skills)) store.setSkills(res.skills);
+      const diff = [res?.added?.length ? `+${res.added.length} added` : "", res?.updated?.length ? `${res.updated.length} updated` : "", res?.removed?.length ? `-${res.removed.length} removed` : ""].filter(Boolean).join(", ");
+      bridge?.showToast?.(`Reloaded ${res?.total ?? res?.skills?.length ?? 0} skills${diff ? ` (${diff})` : ""}.`, false);
+    } catch (err) { bridge?.showToast?.(err?.message || "Failed to reload skills.", true); }
+    return;
+  }
   if (cmd === "/mode" && sess) {
     const order = ["ask", "sandbox-auto", "read-only"];
     const nextMode = order[(order.indexOf(sess.approval_mode) + 1) % order.length];
@@ -119,7 +128,7 @@ export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, p
     return;
   }
   if (cmd === "/help") {
-    bridge?.showToast?.("Commands: /plan, /orchestrate, /delegate, /stop-agents, /web, /autopilot, /preset, /mode, /compact, /new, /clear. Use / for skills & MCP tools, @ for files & chats.", false);
+    bridge?.showToast?.("Commands: /plan, /orchestrate, /delegate, /stop-agents, /web, /autopilot, /preset, /mode, /compact, /reload-skills, /new, /clear. Use / for skills & MCP tools, @ for files & chats.", false);
   }
 }
 

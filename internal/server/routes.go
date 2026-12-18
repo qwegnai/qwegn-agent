@@ -38,6 +38,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /v1/agent/presets", s.handleListPresets)
 	mux.HandleFunc("GET /v1/agent/skills", s.handleListSkills)
+	mux.HandleFunc("POST /v1/agent/skills/reload", s.handleReloadSkills)
 	mux.HandleFunc("GET /v1/agent/skills/{name}", s.handleGetSkill)
 	mux.HandleFunc("GET /v1/agent/mcp/servers", s.handleListMCPServers)
 	mux.HandleFunc("POST /v1/agent/mcp/reload", s.handleReloadMCPServers)

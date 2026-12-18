@@ -22,18 +22,66 @@ func (s *Server) handleListPresets(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+type skillReloader interface {
+	ReloadSkills(sessionID, workspacePath string) config.SkillReloadSummary
+}
+
+func (s *Server) reloadSkillsSummary(sessionID, workspace string) config.SkillReloadSummary {
+	if sr, ok := s.loop.(skillReloader); ok {
+		return sr.ReloadSkills(sessionID, workspace)
+	}
+	return s.skills.Reload(workspace, s.homeDir)
+}
+
 func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
 	workspace := strings.TrimSpace(r.URL.Query().Get("workspace"))
-	skills := config.DiscoverSkills(workspace, s.homeDir)
+	refresh := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh")))
+	if refresh == "1" || refresh == "true" {
+		sum := s.reloadSkillsSummary("", workspace)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"skills":   sum.Skills,
+			"revision": sum.Revision,
+		})
+		return
+	}
+	skills, rev := s.skills.Get(workspace, s.homeDir)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"skills": skills,
+		"skills":   skills,
+		"revision": rev,
 	})
+}
+
+func (s *Server) handleReloadSkills(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Workspace string `json:"workspace"`
+		SessionID string `json:"session_id"`
+	}
+	if r.Body != nil {
+		if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &body) {
+			return
+		}
+	}
+	workspace := strings.TrimSpace(body.Workspace)
+	if workspace == "" {
+		workspace = strings.TrimSpace(r.URL.Query().Get("workspace"))
+	}
+	sessionID := strings.TrimSpace(body.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.URL.Query().Get("session_id"))
+	}
+	if workspace == "" && sessionID != "" && s.store != nil {
+		if sess, err := s.store.GetSession(r.Context(), sessionID); err == nil {
+			workspace = sess.WorkspacePath
+		}
+	}
+	sum := s.reloadSkillsSummary(sessionID, workspace)
+	writeJSON(w, http.StatusOK, sum)
 }
 
 func (s *Server) handleGetSkill(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	workspace := strings.TrimSpace(r.URL.Query().Get("workspace"))
-	entry, body, err := config.ReadSkillBody(workspace, s.homeDir, name)
+	entry, body, err := s.skills.ReadBody(workspace, s.homeDir, name)
 	if err != nil {
 		if os.IsNotExist(err) {
 			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SKILL_NOT_FOUND", "Skill not found.", nil)

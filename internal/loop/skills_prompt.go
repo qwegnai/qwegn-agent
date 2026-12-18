@@ -2,10 +2,13 @@ package loop
 
 import (
 	"context"
+	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/engine"
+	"github.com/qwegnai/qwegn-agent/internal/store"
 )
 
 const (
@@ -31,8 +34,216 @@ func splitDiscoveredSkills(entries []config.SkillEntry) (core, global []config.S
 	return core, global
 }
 
-func buildSystemSkillsSection(workspacePath, homeDir string) (section string, hasAny bool) {
-	all := config.DiscoverSkills(workspacePath, homeDir)
+type sessionSkillState struct {
+	workspacePath      string
+	compactionID       string
+	baselineSection    string
+	baselineHasSkills  bool
+	lastNotifiedSkills []config.SkillEntry
+	latestSkills       []config.SkillEntry
+	pendingDelta       string
+}
+
+func (m *Manager) resolveSessionSkillsBaseline(sess store.Session, compactionID string) (section string, hasLoadSkill bool) {
+	entries, _ := m.skills.Get(sess.WorkspacePath, m.realHomeDir)
+	wsKey := config.CanonicalSkillWorkspace(sess.WorkspacePath)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.skillSessions[sess.ID]
+	if !ok || st.workspacePath != wsKey || st.compactionID != compactionID {
+		sec, hasAny := buildSystemSkillsSectionFromEntries(entries)
+		st = &sessionSkillState{
+			workspacePath:      wsKey,
+			compactionID:       compactionID,
+			baselineSection:    sec,
+			baselineHasSkills:  hasAny,
+			lastNotifiedSkills: slices.Clone(entries),
+			latestSkills:       slices.Clone(entries),
+		}
+		m.skillSessions[sess.ID] = st
+	}
+	return st.baselineSection, st.baselineHasSkills || len(entries) > 0
+}
+
+func (m *Manager) takePendingSkillDelta(sessionID, workspacePath string) string {
+	wsKey := config.CanonicalSkillWorkspace(workspacePath)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.skillSessions[sessionID]
+	if !ok || st.workspacePath != wsKey || st.pendingDelta == "" {
+		return ""
+	}
+	delta := st.pendingDelta
+	st.pendingDelta = ""
+	if st.latestSkills != nil {
+		st.lastNotifiedSkills = slices.Clone(st.latestSkills)
+	}
+	return delta
+}
+
+// ReloadSkills rescans disk skills, queues Radix-KV-safe append-only <skills_reloaded>
+// notices for tracked sessions sharing workspacePath, and publishes SSE skills.updated events.
+// Safe to call from any goroutine (including tool-exec callbacks that already hold the
+// workspace lock); the fan-out helpers acquire m.mu themselves.
+func (m *Manager) ReloadSkills(sessionID, workspacePath string) config.SkillReloadSummary {
+	ws := strings.TrimSpace(workspacePath)
+	if ws == "" && sessionID != "" {
+		if sess, err := m.store.GetSession(context.Background(), sessionID); err == nil {
+			ws = sess.WorkspacePath
+		}
+	}
+	summary := m.skills.Reload(ws, m.realHomeDir)
+	m.applySkillReloadToSessions(ws, summary)
+	m.publishSkillsUpdated(sessionID, ws, summary)
+	return summary
+}
+
+// applySkillReloadToSessions fans a rescan summary out to tracked sessions
+// sharing workspacePath. Callers must NOT hold m.mu: the function acquires it.
+func (m *Manager) applySkillReloadToSessions(workspacePath string, summary config.SkillReloadSummary) {
+	wsKey := config.CanonicalSkillWorkspace(workspacePath)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for id, st := range m.skillSessions {
+		if st.workspacePath != wsKey {
+			continue
+		}
+		added, updated, removed := config.DiffSkillHashes(st.lastNotifiedSkills, summary.Skills)
+		st.latestSkills = slices.Clone(summary.Skills)
+		if len(added)+len(updated)+len(removed) == 0 {
+			st.pendingDelta = ""
+			if run := m.activeRuns[id]; run != nil {
+				run.clearSkillNotice()
+			}
+			continue
+		}
+		block := formatSkillsReloadedBlock(summary.Skills, added, updated, removed)
+		if block == "" {
+			continue
+		}
+		if run := m.activeRuns[id]; run != nil {
+			run.setSkillNotice(block, summary.Skills)
+			st.pendingDelta = ""
+		} else {
+			st.pendingDelta = block
+		}
+	}
+}
+
+func (m *Manager) ackSkillNoticeDelivered(sessionID string, run *activeRun, seq uint64, delivered []config.SkillEntry) {
+	if seq == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	st, ok := m.skillSessions[sessionID]
+	if !ok {
+		run.consumeSkillNotice(seq)
+		return
+	}
+	st.lastNotifiedSkills = slices.Clone(delivered)
+	if run.consumeSkillNotice(seq) {
+		return
+	}
+	added, updated, removed := config.DiffSkillHashes(st.lastNotifiedSkills, st.latestSkills)
+	if len(added)+len(updated)+len(removed) > 0 {
+		run.setSkillNotice(formatSkillsReloadedBlock(st.latestSkills, added, updated, removed), st.latestSkills)
+	} else {
+		run.clearSkillNotice()
+	}
+}
+
+// promoteUnconsumedSkillDeltaLocked promotes any diff between lastNotifiedSkills
+// and latestSkills to pendingDelta when an activeRun exits. Callers must hold m.mu.
+func (m *Manager) promoteUnconsumedSkillDeltaLocked(sessionID string) {
+	st, ok := m.skillSessions[sessionID]
+	if !ok {
+		return
+	}
+	added, updated, removed := config.DiffSkillHashes(st.lastNotifiedSkills, st.latestSkills)
+	if len(added)+len(updated)+len(removed) > 0 {
+		st.pendingDelta = formatSkillsReloadedBlock(st.latestSkills, added, updated, removed)
+	} else {
+		st.pendingDelta = ""
+	}
+}
+
+// publishSkillsUpdated publishes a skills.updated SSE event to the calling
+// session plus every tracked session sharing workspacePath. Callers must NOT hold
+// m.mu: the function acquires it to snapshot the target set, then publishes outside it.
+func (m *Manager) publishSkillsUpdated(sessionID, workspacePath string, summary config.SkillReloadSummary) {
+	wsKey := config.CanonicalSkillWorkspace(workspacePath)
+	targets := make(map[string]struct{})
+	if sessionID != "" {
+		targets[sessionID] = struct{}{}
+	}
+	m.mu.Lock()
+	for id, st := range m.skillSessions {
+		if st.workspacePath == wsKey {
+			targets[id] = struct{}{}
+		}
+	}
+	m.mu.Unlock()
+
+	if len(targets) == 0 {
+		return
+	}
+	payload, _ := json.Marshal(summary)
+	now := m.nowFn().UTC()
+	for id := range targets {
+		m.hub.Publish(id, Event{
+			Type:      "skills.updated",
+			Payload:   payload,
+			Timestamp: now,
+		})
+	}
+}
+
+func formatSkillsReloadedBlock(all []config.SkillEntry, added, updated, removed []string) string {
+	if len(added)+len(updated)+len(removed) == 0 {
+		return ""
+	}
+	byName := make(map[string]config.SkillEntry, len(all))
+	for _, e := range all {
+		byName[strings.ToLower(strings.TrimSpace(e.Name))] = e
+	}
+
+	var b strings.Builder
+	b.WriteString("<skills_reloaded>\n")
+	b.WriteString("Skills changed on disk mid-session. Use load_skill(name) to read newly added or updated instructions before relying on them.\n")
+	writeReloadedSkillLines(&b, "Added", added, byName)
+	writeReloadedSkillLines(&b, "Updated (re-call load_skill if previously loaded)", updated, byName)
+	if len(removed) > 0 {
+		b.WriteString("Removed: ")
+		b.WriteString(strings.Join(removed, ", "))
+		b.WriteByte('\n')
+	}
+	b.WriteString("</skills_reloaded>")
+	return b.String()
+}
+
+func writeReloadedSkillLines(b *strings.Builder, label string, names []string, byName map[string]config.SkillEntry) {
+	if len(names) == 0 {
+		return
+	}
+	b.WriteString(label)
+	b.WriteString(":\n")
+	for _, name := range names {
+		if entry, ok := byName[strings.ToLower(strings.TrimSpace(name))]; ok {
+			b.WriteString(config.FormatSkillHeaderLine(entry))
+			b.WriteByte('\n')
+		} else {
+			b.WriteString("- ")
+			b.WriteString(name)
+			b.WriteByte('\n')
+		}
+	}
+}
+
+func buildSystemSkillsSectionFromEntries(all []config.SkillEntry) (section string, hasAny bool) {
 	if len(all) == 0 {
 		return "", false
 	}
@@ -64,13 +275,20 @@ func buildSystemSkillsSection(workspacePath, homeDir string) (section string, ha
 func selectTurnGlobalSkillsBlock(
 	ctx context.Context,
 	selector SkillSelector,
+	catalogStore *config.SkillCatalog,
 	workspacePath, homeDir, userPrompt string,
 	explicitRefs []ContextRef,
 ) string {
 	if selector == nil || strings.TrimSpace(userPrompt) == "" {
 		return ""
 	}
-	_, global := splitDiscoveredSkills(config.DiscoverSkills(workspacePath, homeDir))
+	var all []config.SkillEntry
+	if catalogStore != nil {
+		all, _ = catalogStore.Get(workspacePath, homeDir)
+	} else {
+		all = config.DiscoverSkills(workspacePath, homeDir)
+	}
+	_, global := splitDiscoveredSkills(all)
 	if len(global) <= maxInlineGlobalSkills {
 		return ""
 	}

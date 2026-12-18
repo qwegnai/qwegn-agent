@@ -26,13 +26,15 @@ const (
 )
 
 type assembledAssistant struct {
-	reasoning    string
-	content      string
-	toolCalls    []engine.ToolCall
-	finishReason string
-	usage        *engine.ChatUsage
-	requestID    string
-	steerCount   int
+	reasoning         string
+	content           string
+	toolCalls         []engine.ToolCall
+	finishReason      string
+	usage             *engine.ChatUsage
+	requestID         string
+	steerCount        int
+	skillNoticeSeq    uint64
+	skillNoticeSkills []config.SkillEntry
 }
 
 func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal string, maxSteps int) {
@@ -80,6 +82,7 @@ func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal 
 			return
 		}
 		run.ap.clearNudges()
+		m.ackSkillNoticeDelivered(sess.ID, run, assembled.skillNoticeSeq, assembled.skillNoticeSkills)
 		run.consumeSteers(assembled.steerCount)
 		if assembled.usage != nil {
 			lastUsage = assembled.usage
@@ -179,6 +182,7 @@ func (m *Manager) releaseActiveRunMapping(run *activeRun) {
 	m.mu.Lock()
 	if m.activeRuns[run.sessionID] == run {
 		delete(m.activeRuns, run.sessionID)
+		m.promoteUnconsumedSkillDeltaLocked(run.sessionID)
 	}
 	m.mu.Unlock()
 }
@@ -331,6 +335,7 @@ func (m *Manager) streamOneAssistantStep(
 	for _, nudge := range run.ap.peekNudges() {
 		chatMsgs = append(chatMsgs, engine.ChatMessage{Role: "user", Content: nudge})
 	}
+	skillNoticeSeq, skillNoticeSkills := appendRunSkillNotice(&chatMsgs, run)
 	steers := run.peekSteers()
 	for _, steer := range steers {
 		chatMsgs = append(chatMsgs, engine.ChatMessage{Role: "user", Content: steer})
@@ -405,7 +410,18 @@ func (m *Manager) streamOneAssistantStep(
 	out.content = textBuf.String()
 	out.toolCalls = finalizeToolCalls(tcByIdx)
 	out.steerCount = len(steers)
+	out.skillNoticeSeq = skillNoticeSeq
+	out.skillNoticeSkills = skillNoticeSkills
 	return out, nil
+}
+
+func appendRunSkillNotice(chatMsgs *[]engine.ChatMessage, run *activeRun) (uint64, []config.SkillEntry) {
+	notice, seq, skills := run.peekSkillNotice()
+	if notice == "" {
+		return 0, nil
+	}
+	*chatMsgs = append(*chatMsgs, engine.ChatMessage{Role: "user", Content: notice})
+	return seq, skills
 }
 
 func (m *Manager) resolveTurnTools(
@@ -604,7 +620,11 @@ func (m *Manager) buildChatMessages(
 		return nil, turnPromptFlags{}, err
 	}
 
-	skillsSection, hasSkills := buildSystemSkillsSection(sess.WorkspacePath, m.realHomeDir)
+	compID := ""
+	if hasComp {
+		compID = comp.ID
+	}
+	skillsSection, hasSkills := m.resolveSessionSkillsBaseline(sess, compID)
 	apEnabled := ResolveSessionAutopilot(sess.ParamsJSON).Enabled
 	planMode := ResolveSessionPlanMode(sess.ParamsJSON)
 	goalMode := ResolveSessionGoalMode(sess.ParamsJSON)

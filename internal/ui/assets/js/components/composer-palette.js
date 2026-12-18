@@ -15,6 +15,7 @@ const BUILTIN_COMMANDS = [
   { name: "/web", desc: "Toggle web search, fetch & download for this conversation" },
   { name: "/autopilot", desc: "Toggle supervised Autopilot execution (budgets, verify & supervise)" },
   { name: "/compact", desc: "Losslessly summarize older turns to reclaim context" },
+  { name: "/reload-skills", desc: "Rescan project & global SKILL.md files without restarting" },
   { name: "/preset", desc: "Switch system prompt preset for this conversation" },
   { name: "/mode", desc: "Cycle approval mode (read-only / ask / sandbox-auto)" },
   { name: "/new", desc: "Start a fresh conversation inheriting project workspace" },
@@ -29,6 +30,9 @@ export function createComposerPalettes(wrapEl, inputEl, store, api, callbacks) {
   let cachedFiles = [];
   let cachedChats = [];
   let fetchDebounce = 0;
+  let lastSlashQuery = "";
+  let lastSkillsFetchAt = 0;
+  let skillsFetchInFlight = false;
 
   const popoverEl = h("div", { id: "agent-composer-palette", className: "agent-palette-popover", role: "listbox", hidden: true });
   wrapEl.insertBefore(popoverEl, wrapEl.firstChild);
@@ -221,10 +225,30 @@ export function createComposerPalettes(wrapEl, inputEl, store, api, callbacks) {
     renderPaletteRows([{ title: "System Prompt Presets", items }]);
   }
 
+  function refreshSkillsIfStale() {
+    if (skillsFetchInFlight || typeof api.listSkills !== "function") return;
+    const now = Date.now();
+    if (now - lastSkillsFetchAt < 3000) return;
+    lastSkillsFetchAt = now;
+    skillsFetchInFlight = true;
+    const ws = store.getState().activeSession?.workspace_root || "";
+    api.listSkills(ws)
+      .then((res) => {
+        if (Array.isArray(res?.skills)) {
+          store.setSkills(res.skills);
+          if (mode === "slash") renderSlash(lastSlashQuery);
+        }
+      })
+      .catch(() => {})
+      .finally(() => { skillsFetchInFlight = false; });
+  }
+
   function openSlash(query = "") {
     mode = "slash";
+    lastSlashQuery = query;
     selectedIdx = 0;
     renderSlash(query);
+    refreshSkillsIfStale();
   }
 
   function openMention(query = "") {

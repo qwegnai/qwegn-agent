@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
 )
 
@@ -60,5 +62,74 @@ func TestLoadSkillTool(t *testing.T) {
 	}, missArgs)
 	if err != nil || missOut.ErrorCode != "SKILL_NOT_FOUND" {
 		t.Fatalf("expected SKILL_NOT_FOUND without hard error, got err=%v out=%+v", err, missOut)
+	}
+}
+
+func TestLoadSkillRefreshAndLiveBodyUpdate(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	wsDir := filepath.Join(base, "repo")
+	homeDir := filepath.Join(base, "home")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cat := config.NewSkillCatalog(config.WithSkillCatalogTTL(10 * time.Minute))
+	reg, err := tools.NewRegistry(tools.RegistryDeps{Skills: cat})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	tool, ok := reg.Get("load_skill")
+	if !ok {
+		t.Fatalf("missing load_skill")
+	}
+
+	// Prime cache with empty catalog.
+	_, _ = cat.Get(wsDir, homeDir)
+
+	skillDir := filepath.Join(wsDir, ".qwg", "skills", "new-skill")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	skillPath := filepath.Join(skillDir, "SKILL.md")
+	if err := os.WriteFile(skillPath, []byte("---\nname: new-skill\ndescription: Added live.\n---\nVersion 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var notified config.SkillReloadSummary
+	env := tools.ExecEnv{
+		WorkspaceRoot: wsDir,
+		RealHomeDir:   homeDir,
+		OnSkillsReloaded: func(s config.SkillReloadSummary) {
+			notified = s
+		},
+	}
+
+	listOut, err := tool.Execute(t.Context(), env, json.RawMessage(`{"refresh":true}`))
+	if err != nil {
+		t.Fatalf("load_skill refresh: %v", err)
+	}
+	if !strings.Contains(string(listOut.Raw), "new-skill") || !strings.Contains(string(listOut.Raw), `added="new-skill"`) {
+		t.Fatalf("unexpected refresh list output: %s", string(listOut.Raw))
+	}
+	if len(notified.Added) != 1 || notified.Added[0] != "new-skill" {
+		t.Fatalf("OnSkillsReloaded got %+v, want added=[new-skill]", notified)
+	}
+
+	v1Out, err := tool.Execute(t.Context(), env, json.RawMessage(`{"name":"new-skill"}`))
+	if err != nil || !strings.Contains(string(v1Out.Raw), "Version 1") {
+		t.Fatalf("load_skill v1 got (%s, %v)", string(v1Out.Raw), err)
+	}
+
+	if err := os.WriteFile(skillPath, []byte("---\nname: new-skill\ndescription: Updated live.\n---\nVersion 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v2Out, err := tool.Execute(t.Context(), env, json.RawMessage(`{"name":"new-skill"}`))
+	if err != nil || !strings.Contains(string(v2Out.Raw), "Version 2") {
+		t.Fatalf("load_skill v2 got (%s, %v)", string(v2Out.Raw), err)
 	}
 }

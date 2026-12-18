@@ -332,6 +332,7 @@ export function createAgentStore() {
         return "applied";
 
       case "plan.updated": applyPlanSse(state, data); emit("plan"); return "applied";
+      case "skills.updated": if (Array.isArray(data.skills)) { state.skills = data.skills.slice(); emit("catalog"); } return "applied";
       case "queue.updated": applyQueueSse(state, data); emit("queue"); return "applied";
       case "process.updated": applyProcessSse(state, data); emit("process"); return "applied";
       case "message.created": applyMessageCreatedSse(state, data); emit("transcript"); return "applied";

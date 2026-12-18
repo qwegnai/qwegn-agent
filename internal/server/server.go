@@ -129,6 +129,7 @@ type Deps struct {
 	MCPProbe     MCPHealthProbe
 	MCPCatalog   MCPCatalog
 	MCPConfigDir string
+	Skills       *config.SkillCatalog
 	UI           http.Handler
 	DataDir      string
 	HomeDir      string
@@ -172,6 +173,7 @@ type Server struct {
 	mcpProbe     MCPHealthProbe
 	mcpCatalog   MCPCatalog
 	mcpConfigDir string
+	skills       *config.SkillCatalog
 	uiHandler    http.Handler
 	dataDir      string
 	homeDir      string
@@ -226,14 +228,10 @@ func New(deps Deps, opts ...Option) (*Server, error) {
 	if mcpCat == nil {
 		mcpCat, _ = deps.MCPProbe.(MCPCatalog)
 	}
-	mcpConfigDir := deps.MCPConfigDir
-	if mcpConfigDir == "" && deps.DataDir != "" {
-		cleanData := filepath.Clean(deps.DataDir)
-		if filepath.Base(cleanData) == "agent" {
-			mcpConfigDir = filepath.Dir(cleanData)
-		} else {
-			mcpConfigDir = cleanData
-		}
+	mcpConfigDir := resolveMCPConfigDir(deps.MCPConfigDir, deps.DataDir)
+	skills := deps.Skills
+	if skills == nil {
+		skills = config.NewSkillCatalog()
 	}
 	s := &Server{
 		listen:       deps.Listen,
@@ -245,6 +243,7 @@ func New(deps Deps, opts ...Option) (*Server, error) {
 		mcpProbe:     deps.MCPProbe,
 		mcpCatalog:   mcpCat,
 		mcpConfigDir: mcpConfigDir,
+		skills:       skills,
 		uiHandler:    uiHandler,
 		dataDir:      deps.DataDir,
 		homeDir:      deps.HomeDir,
@@ -266,6 +265,17 @@ func New(deps Deps, opts ...Option) (*Server, error) {
 	s.registerRoutes(mux)
 	s.handler = s.wrapMiddleware(mux)
 	return s, nil
+}
+
+func resolveMCPConfigDir(explicit, dataDir string) string {
+	if explicit != "" || dataDir == "" {
+		return explicit
+	}
+	cleanData := filepath.Clean(dataDir)
+	if filepath.Base(cleanData) == "agent" {
+		return filepath.Dir(cleanData)
+	}
+	return cleanData
 }
 
 func validateServerDeps(deps Deps) error {

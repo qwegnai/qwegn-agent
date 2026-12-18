@@ -386,7 +386,15 @@ export function mountAgentApp(rootEl, bridge = {}) {
     closeStreamOnly();
     stopHealthPolling();
   };
+  let lastFocusSkillsAt = 0;
+  const onWindowFocus = () => {
+    if (destroyed || Date.now() - lastFocusSkillsAt < 5000) return;
+    lastFocusSkillsAt = Date.now();
+    const ws = store.getState().activeSession?.workspace_root || "";
+    api.listSkills(ws).then((res) => { if (!destroyed && Array.isArray(res?.skills)) store.setSkills(res.skills); }).catch(() => {});
+  };
   window.addEventListener("beforeunload", onBeforeUnload);
+  window.addEventListener("focus", onWindowFocus);
 
   // Initial sync render and hydration.
   const initialState = store.getState();
@@ -437,6 +445,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
       closeStreamOnly();
       stopHealthPolling();
       window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("focus", onWindowFocus);
       if (typeof unsubDashboard === "function") unsubDashboard();
       if (typeof unsubStore === "function") unsubStore();
       statusBar.destroy();

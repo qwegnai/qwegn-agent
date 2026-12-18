@@ -99,6 +99,34 @@ func TestProjectsPresetsSkillsMCPAndMentionsRoutes(t *testing.T) {
 		t.Fatalf("unexpected skills response: %d %+v", skResp.StatusCode, skOut.Skills)
 	}
 
+	// Add a new skill on disk and verify POST /v1/agent/skills/reload returns the live diff.
+	newSkillDir := filepath.Join(ws, ".qwg", "skills", "reloaded-ws-skill")
+	if err := os.MkdirAll(newSkillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newSkillDir, "SKILL.md"), []byte("---\nname: reloaded-ws-skill\ndescription: Added live.\n---\nBody\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	relBody, _ := json.Marshal(map[string]string{"workspace": ws})
+	relResp := env.doReq(t, http.MethodPost, "/v1/agent/skills/reload", string(relBody), nil)
+	var relOut config.SkillReloadSummary
+	_ = json.NewDecoder(relResp.Body).Decode(&relOut)
+	_ = relResp.Body.Close()
+	if relResp.StatusCode != http.StatusOK || len(relOut.Added) != 1 || relOut.Added[0] != "reloaded-ws-skill" || relOut.Total < 2 || relOut.Revision < 2 {
+		t.Fatalf("unexpected skills reload response: %d %+v", relResp.StatusCode, relOut)
+	}
+
+	refResp := env.doReq(t, http.MethodGet, "/v1/agent/skills?workspace="+ws+"&refresh=1", "", nil)
+	var refOut struct {
+		Skills   []config.SkillEntry `json:"skills"`
+		Revision uint64              `json:"revision"`
+	}
+	_ = json.NewDecoder(refResp.Body).Decode(&refOut)
+	_ = refResp.Body.Close()
+	if refResp.StatusCode != http.StatusOK || len(refOut.Skills) != relOut.Total || refOut.Revision != relOut.Revision {
+		t.Fatalf("unexpected skills refresh=1 response: %d %+v", refResp.StatusCode, refOut)
+	}
+
 	mcpResp := env.doReq(t, http.MethodGet, "/v1/agent/mcp/servers", "", nil)
 	var mcpOut struct {
 		Servers    []config.MCPServerStatus `json:"servers"`

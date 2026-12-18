@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 )
@@ -181,6 +182,7 @@ type ExecEnv struct {
 	OnOutput                func(stream string, chunk []byte)
 	OnPlanUpdated           func(plan store.SessionPlan)
 	OnProcessesChanged      func()
+	OnSkillsReloaded        func(summary config.SkillReloadSummary)
 	AskUser                 func(ctx context.Context, req AskUserRequest) (AskUserResponse, error)
 	DelegateTask            func(ctx context.Context, req DelegateTaskRequest) (DelegateTaskResult, error)
 }

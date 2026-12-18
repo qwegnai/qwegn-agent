@@ -311,6 +311,7 @@ func buildLoopAndServer(
 		return nil, nil, fmt.Errorf("policy evaluator: %w", err)
 	}
 	broker := policy.NewApprovalBroker(time.Duration(cfgMgr.Get().Locked.ApprovalTTLSeconds) * time.Second)
+	skillCatalog := config.NewSkillCatalog()
 	reg, err := tools.NewRegistry(tools.RegistryDeps{
 		Runner:    runner,
 		Blobs:     st,
@@ -318,6 +319,7 @@ func buildLoopAndServer(
 		MCP:       mcpReg,
 		MCPSearch: mcpReg,
 		Screener:  engClient,
+		Skills:    skillCatalog,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("tools registry: %w", err)
@@ -334,6 +336,7 @@ func buildLoopAndServer(
 		Broker:       broker,
 		Processes:    procMgr,
 		Tools:        reg,
+		Skills:       skillCatalog,
 		Hub:          hub,
 		DataDir:      opts.dataDir,
 		AgentDataDir: resolveAgentDataDir(opts.dataDir),
@@ -354,6 +357,7 @@ func buildLoopAndServer(
 		MCPProbe:     mcpReg,
 		MCPCatalog:   mcpReg,
 		MCPConfigDir: resolveAgentDataDir(opts.dataDir),
+		Skills:       skillCatalog,
 		UI:           ui.Handler(),
 		DataDir:      opts.dataDir,
 		HomeDir:      realHome,
