@@ -20,7 +20,7 @@ export function createAgentStore() {
     projects: [],
     presets: [],
     skills: [],
-    mcpServers: [],
+    mcpServers: [], mcpPresets: [],
     activeProjectId: null,
     nextCursor: null,
     filterQuery: "",
@@ -443,7 +443,7 @@ export function createAgentStore() {
     setActiveProjectId(projectId) { state.activeProjectId = projectId || null; emit("projects"); },
     setPresets(presets) { state.presets = Array.isArray(presets) ? presets.slice() : []; emit("catalog"); },
     setSkills(skills) { state.skills = Array.isArray(skills) ? skills.slice() : []; emit("catalog"); },
-    setMcpServers(servers) { state.mcpServers = Array.isArray(servers) ? servers.slice() : []; emit("mcp"); },
+    setMcpServers(servers, presets) { state.mcpServers = Array.isArray(servers) ? servers.slice() : []; if (Array.isArray(presets)) state.mcpPresets = presets.slice(); emit("mcp"); },
     upsertMcpServer(server) {
       if (!server?.id) return;
       const idx = state.mcpServers.findIndex((s) => s.id === server.id || s.name === server.name);

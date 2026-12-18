@@ -40,7 +40,7 @@ type validatedDownloadPlan struct {
 	limit       int64
 }
 
-func executeDownloadFile(ctx context.Context, env ExecEnv, clientOverride *http.Client, rawArgs json.RawMessage) (Output, error) {
+func executeDownloadFile(ctx context.Context, env ExecEnv, rt *webRuntime, rawArgs json.RawMessage) (Output, error) {
 	if err := ctx.Err(); err != nil {
 		return Output{}, err
 	}
@@ -56,7 +56,7 @@ func executeDownloadFile(ctx context.Context, env ExecEnv, clientOverride *http.
 	if err != nil {
 		return Output{}, err
 	}
-	return performDownload(ctx, root, env, clientOverride, plan)
+	return performDownload(ctx, root, env, rt, plan)
 }
 
 func buildDownloadPlan(root *os.Root, env ExecEnv, rawArgs json.RawMessage) (validatedDownloadPlan, error) {
@@ -96,7 +96,7 @@ func performDownload(
 	ctx context.Context,
 	root *os.Root,
 	env ExecEnv,
-	clientOverride *http.Client,
+	rt *webRuntime,
 	plan validatedDownloadPlan,
 ) (Output, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, plan.targetURL, nil)
@@ -105,7 +105,7 @@ func performDownload(
 	}
 	req.Header.Set("User-Agent", defaultUserAgent)
 
-	client := resolveWebClient(clientOverride, env.ToolTimeout, env.WebDomainAllowlist, env.WebDomainDenylist)
+	client := rt.client(env.ToolTimeout, env.WebDomainAllowlist, env.WebDomainDenylist)
 	resp, err := doCheckedRequest(client, req)
 	if err != nil {
 		return Output{}, err

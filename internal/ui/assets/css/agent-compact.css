@@ -467,3 +467,25 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   padding-inline: 4px;
   user-select: none;
 }
+
+.agent-mcp-presets {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  font-size: 11px;
+  & summary { cursor: pointer; color: #8b94a5; font-weight: 600; user-select: none; }
+}
+
+.agent-mcp-presets-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.agent-mcp-preset-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.agent-mcp-preset-meta { min-inline-size: 0; }
+.agent-mcp-preset-cat {
+  margin-left: 6px;
+  font-size: 10px;
+  text-transform: uppercase;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #8b94a5;
+}

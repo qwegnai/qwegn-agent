@@ -24,23 +24,36 @@ const (
 	hardMaxDownloadCap = int64(256 * 1024 * 1024)
 )
 
-func resolveWebClient(override *http.Client, timeout time.Duration, allowlist, denylist []string) *http.Client {
-	if override != nil {
-		return override
-	}
-	if timeout <= 0 {
-		timeout = defaultWebTimeout
-	}
-	return newSSRFHTTPClient(timeout, allowlist, denylist)
+type webRuntime struct {
+	clientOverride   *http.Client
+	transport        *http.Transport
+	searxngTransport *http.Transport
+	searchCache      *webSearchCache
+	nowFn            func() time.Time
 }
 
-func newSSRFHTTPClient(timeout time.Duration, allowlist, denylist []string) *http.Client {
+func newWebRuntime(override *http.Client) *webRuntime {
+	return &webRuntime{
+		clientOverride: override,
+		transport:      newSSRFTransport(),
+		searxngTransport: &http.Transport{
+			Proxy:                 nil,
+			MaxIdleConns:          8,
+			IdleConnTimeout:       30 * time.Second,
+			ResponseHeaderTimeout: 20 * time.Second,
+		},
+		searchCache: newWebSearchCache(),
+		nowFn:       func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func newSSRFTransport() *http.Transport {
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 		Control:   ssrfDialControl,
 	}
-	transport := &http.Transport{
+	return &http.Transport{
 		Proxy:                 nil,
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
@@ -49,6 +62,62 @@ func newSSRFHTTPClient(timeout time.Duration, allowlist, denylist []string) *htt
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
 	}
+}
+
+func (w *webRuntime) now() time.Time {
+	if w != nil && w.nowFn != nil {
+		return w.nowFn()
+	}
+	return time.Now().UTC()
+}
+
+func (w *webRuntime) client(timeout time.Duration, allowlist, denylist []string) *http.Client {
+	if w != nil && w.clientOverride != nil {
+		return w.clientOverride
+	}
+	if timeout <= 0 {
+		timeout = defaultWebTimeout
+	}
+	return newCheckedHTTPClient(w.ssrfTransport(), timeout, allowlist, denylist)
+}
+
+func (w *webRuntime) searxngClient(timeout time.Duration, allowedHost string) *http.Client {
+	if w != nil && w.clientOverride != nil {
+		return w.clientOverride
+	}
+	if timeout <= 0 {
+		timeout = defaultWebTimeout
+	}
+	var tr *http.Transport
+	if w != nil && w.searxngTransport != nil {
+		tr = w.searxngTransport
+	} else {
+		tr = &http.Transport{Proxy: nil, ResponseHeaderTimeout: 20 * time.Second}
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			if !strings.EqualFold(req.URL.Host, allowedHost) {
+				return fmt.Errorf("%w: searxng redirect off configured host %q blocked", ErrWebBlocked, allowedHost)
+			}
+			return nil
+		},
+	}
+}
+
+func (w *webRuntime) ssrfTransport() *http.Transport {
+	if w != nil && w.transport != nil {
+		return w.transport
+	}
+	return newSSRFTransport()
+}
+
+func newSSRFHTTPClient(timeout time.Duration, allowlist, denylist []string) *http.Client {
+	return newWebRuntime(nil).client(timeout, allowlist, denylist)
+}
+
+func newCheckedHTTPClient(transport *http.Transport, timeout time.Duration, allowlist, denylist []string) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: transport,

@@ -384,3 +384,107 @@ func TestDownloadFile_AtomicSHA256LimitsAndContainment(t *testing.T) {
 		}
 	})
 }
+
+func TestWebSearch_FreshnessCacheRateLimitAndSPAHint(t *testing.T) {
+	var httpCalls int
+	var lastExaBody string
+	var lastBraveURL string
+	var lastDDGURL string
+
+	spaHTML := `<html><head><title>App</title><script src="/bundle.js"></script><style>` + strings.Repeat("body{margin:0}", 80) + `</style></head><body><div id="__next"></div></body></html>`
+
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			httpCalls++
+			switch req.URL.Hostname() {
+			case "api.exa.ai":
+				if req.Body != nil {
+					b, _ := io.ReadAll(req.Body)
+					lastExaBody = string(b)
+				}
+				return makeMockHTTPResponse(200, "application/json", []byte(`{"results":[{"title":"Recent","url":"https://go.dev/doc","highlights":["Updated"]}]}`), req), nil
+			case "api.search.brave.com":
+				lastBraveURL = req.URL.String()
+				return makeMockHTTPResponse(200, "application/json", []byte(`{"web":{"results":[{"title":"Brave","url":"https://go.dev/blog","description":"Post"}]}}`), req), nil
+			case "html.duckduckgo.com":
+				lastDDGURL = req.URL.String()
+				return makeMockHTTPResponse(200, "text/html", []byte(`<div class="result"><a class="result__a" href="https://go.dev/tour">Tour</a></div>`), req), nil
+			case "spa.example.test":
+				return makeMockHTTPResponse(200, "text/html; charset=utf-8", []byte(spaHTML), req), nil
+			default:
+				return makeMockHTTPResponse(404, "text/plain", []byte("missing"), req), nil
+			}
+		}),
+	}
+
+	_, _, blobs, env := openTestJailEnv(t, nil)
+	env.WebToolsEnabled = true
+	env.SessionID = "sess-rate-1"
+
+	rt := newWebRuntime(mockClient)
+	fakeNow := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+	rt.nowFn = func() time.Time { return fakeNow }
+
+	// Invalid freshness fails with ErrInvalidArgs.
+	if _, err := executeWebSearch(t.Context(), env, rt, json.RawMessage(`{"query":"go","freshness":"century"}`)); !errors.Is(err, ErrInvalidArgs) {
+		t.Fatalf("expected ErrInvalidArgs for invalid freshness, got %v", err)
+	}
+
+	// Freshness wiring on Brave and DDG.
+	t.Setenv("BRAVE_SEARCH_API_KEY", "k")
+	bEnv := env
+	bEnv.WebSearchProvider = "brave"
+	if _, err := executeWebSearch(t.Context(), bEnv, rt, json.RawMessage(`{"query":"go","freshness":"week"}`)); err != nil {
+		t.Fatalf("brave freshness search: %v", err)
+	}
+	if !strings.Contains(lastBraveURL, "freshness=pw") {
+		t.Fatalf("expected brave URL freshness=pw, got %q", lastBraveURL)
+	}
+
+	// Repeat identical Brave search hits short-TTL cache (no new HTTP call).
+	callsBeforeCache := httpCalls
+	cachedOut, err := executeWebSearch(t.Context(), bEnv, rt, json.RawMessage(`{"query":"go","freshness":"week"}`))
+	if err != nil || httpCalls != callsBeforeCache || !strings.Contains(string(cachedOut.Raw), "https://go.dev/blog") {
+		t.Fatalf("expected cached search hit without HTTP call: calls=%d/%d err=%v", httpCalls, callsBeforeCache, err)
+	}
+
+	// Advancing fake clock past TTL expires cache entry and performs fresh fetch.
+	fakeNow = fakeNow.Add(webSearchCacheTTL + time.Second)
+	dEnv := env
+	dEnv.WebSearchProvider = "ddg"
+	if _, err := executeWebSearch(t.Context(), dEnv, rt, json.RawMessage(`{"query":"go","freshness":"month"}`)); err != nil {
+		t.Fatalf("ddg freshness search: %v", err)
+	}
+	if !strings.Contains(lastDDGURL, "df=m") {
+		t.Fatalf("expected ddg URL df=m, got %q", lastDDGURL)
+	}
+	_ = blobs
+
+	// Exa startPublishedDate wiring.
+	t.Setenv("EXA_API_KEY", "k")
+	eEnv := env
+	eEnv.WebSearchProvider = "exa"
+	if _, err := executeWebSearch(t.Context(), eEnv, rt, json.RawMessage(`{"query":"release","freshness":"day"}`)); err != nil || !strings.Contains(lastExaBody, `"startPublishedDate"`) {
+		t.Fatalf("expected Exa startPublishedDate, body=%q err=%v", lastExaBody, err)
+	}
+
+	// Per-session burst limit blocks after webSearchMaxPerWindow distinct uncached searches.
+	for i := range webSearchMaxPerWindow {
+		raw := json.RawMessage(strings.ReplaceAll(`{"query":"burst-IDX"}`, "IDX", string(rune('a'+i))))
+		if _, bErr := executeWebSearch(t.Context(), dEnv, rt, raw); bErr != nil {
+			// Might hit limit early because previous calls in same window counted toward sess-rate-1.
+			if !errors.Is(bErr, ErrWebBlocked) {
+				t.Fatalf("unexpected error during burst loop: %v", bErr)
+			}
+			goto spaCheck
+		}
+	}
+	t.Fatal("expected per-session rate limit rejection within burst loop")
+
+spaCheck:
+	// JS SPA hint appears only when rendered HTML yields < 120 chars and matches SPA markers.
+	spaOut, err := executeWebFetch(t.Context(), env, rt, json.RawMessage(`{"url":"https://spa.example.test/"}`))
+	if err != nil || !strings.Contains(string(spaOut.Raw), "docs/browser-mcp.md") {
+		t.Fatalf("expected SPA Playwright MCP hint in web_fetch output, got (%q, %v)", string(spaOut.Raw), err)
+	}
+}

@@ -207,7 +207,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
       if (projRes?.projects) store.setProjects(projRes.projects);
       if (presetRes?.presets) store.setPresets(presetRes.presets);
       if (skillsRes?.skills) store.setSkills(skillsRes.skills);
-      if (mcpRes?.servers) store.setMcpServers(mcpRes.servers);
+      if (mcpRes?.servers) store.setMcpServers(mcpRes.servers, mcpRes.presets);
     } catch (_) {
       // Non-fatal catalog fetch errors leave previous state intact.
     }
@@ -264,7 +264,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
       ]);
       if (destroyed) return;
       store.setHealth(health);
-      if (mcpRes?.servers) store.setMcpServers(mcpRes.servers);
+      if (mcpRes?.servers) store.setMcpServers(mcpRes.servers, mcpRes.presets);
       const st = store.getState();
       const canMarkOnline =
         !terminalAuthOrRemote &&

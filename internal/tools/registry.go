@@ -147,20 +147,20 @@ func NewRegistry(deps RegistryDeps) (*Registry, error) {
 	r.byName["search_mcp_tools"] = newSearchMCPTool(searcher)
 	r.byName["delegate_task"] = newDelegateTaskTool()
 	r.byName["manage_process"] = newManageProcessTool()
-	for _, wt := range buildWebTools(deps.WebHTTPClient) {
+	for _, wt := range buildWebTools(newWebRuntime(deps.WebHTTPClient)) {
 		r.byName[wt.Name()] = wt
 	}
 	return r, nil
 }
 
-func buildWebTools(clientOverride *http.Client) []Tool {
+func buildWebTools(rt *webRuntime) []Tool {
 	return []Tool{
 		&builtinTool{
 			name:     "web_search",
 			mutating: false,
 			def:      webSearchToolDef(),
 			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
-				return executeWebSearch(ctx, env, clientOverride, args)
+				return executeWebSearch(ctx, env, rt, args)
 			},
 		},
 		&builtinTool{
@@ -168,7 +168,7 @@ func buildWebTools(clientOverride *http.Client) []Tool {
 			mutating: false,
 			def:      webFetchToolDef(),
 			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
-				return executeWebFetch(ctx, env, clientOverride, args)
+				return executeWebFetch(ctx, env, rt, args)
 			},
 		},
 		&builtinTool{
@@ -176,7 +176,7 @@ func buildWebTools(clientOverride *http.Client) []Tool {
 			mutating: true,
 			def:      downloadFileToolDef(),
 			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
-				return executeDownloadFile(ctx, env, clientOverride, args)
+				return executeDownloadFile(ctx, env, rt, args)
 			},
 		},
 	}
@@ -374,7 +374,7 @@ func webSearchToolDef() engine.ToolDef {
 		Function: engine.ToolFunction{
 			Name:        "web_search",
 			Description: "Search the public web via the configured search provider and return screened URLs and snippets.",
-			Parameters:  json.RawMessage(`{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":10},"domain":{"type":"string","description":"Optional hostname filter (e.g. 'go.dev')"}},"additionalProperties":false}`),
+			Parameters:  json.RawMessage(`{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":10},"domain":{"type":"string","description":"Optional hostname filter (e.g. 'go.dev')"},"freshness":{"type":"string","enum":["day","week","month"],"description":"Optional recency filter ('day', 'week', or 'month')"}},"additionalProperties":false}`),
 		},
 	}
 }

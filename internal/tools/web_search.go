@@ -21,10 +21,26 @@ const (
 	maxSearchLimit     = 10
 )
 
+var (
+	reDDGLink    = regexp.MustCompile(`(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>`)
+	reDDGSnippet = regexp.MustCompile(`(?is)<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>|<div[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</div>`)
+	reHTMLTag    = regexp.MustCompile(`<[^>]+>`)
+)
+
 type webSearchArgs struct {
-	Query  string `json:"query"`
-	Limit  int    `json:"limit"`
-	Domain string `json:"domain"`
+	Query     string `json:"query"`
+	Limit     int    `json:"limit"`
+	Domain    string `json:"domain"`
+	Freshness string `json:"freshness"`
+}
+
+type webSearchQuery struct {
+	provider  string
+	query     string
+	domain    string
+	freshness string
+	limit     int
+	now       time.Time
 }
 
 type webSearchResult struct {
@@ -33,7 +49,7 @@ type webSearchResult struct {
 	Snippet string
 }
 
-func executeWebSearch(ctx context.Context, env ExecEnv, clientOverride *http.Client, rawArgs json.RawMessage) (Output, error) {
+func executeWebSearch(ctx context.Context, env ExecEnv, rt *webRuntime, rawArgs json.RawMessage) (Output, error) {
 	if err := ctx.Err(); err != nil {
 		return Output{}, err
 	}
@@ -41,36 +57,84 @@ func executeWebSearch(ctx context.Context, env ExecEnv, clientOverride *http.Cli
 		return Output{}, ErrWebDisabled
 	}
 
-	var args webSearchArgs
-	if err := decodeStrictArgs(rawArgs, &args); err != nil {
-		return Output{}, err
-	}
-	query := strings.TrimSpace(args.Query)
-	if query == "" {
-		return Output{}, fmt.Errorf("%w: web_search requires non-empty query", ErrInvalidArgs)
-	}
-	domain, err := validateDomainHint(args.Domain)
+	req, err := parseAndResolveWebSearch(env, rawArgs)
 	if err != nil {
 		return Output{}, err
 	}
-	limit := clampSearchLimit(args.Limit)
-
-	provider, err := resolveSearchProvider(env, os.Getenv)
-	if err != nil {
-		return Output{}, err
+	now := rt.now()
+	cacheKey := buildSearchCacheKey(req, env.WebDomainAllowlist, env.WebDomainDenylist)
+	if cached, hit := rt.searchCache.get(cacheKey, now); hit {
+		return Output{Raw: []byte(cached), FromExternal: true}, nil
+	}
+	if allowed, retryAfter := rt.searchCache.allowSearch(env.SessionID, now); !allowed {
+		return Output{}, fmt.Errorf("%w: web_search rate limit reached for this session; retry in %ds", ErrWebBlocked, max(1, int(retryAfter.Seconds())))
 	}
 
-	results, err := dispatchWebSearch(ctx, env, clientOverride, os.Getenv, provider, query, domain, limit)
+	req.now = now
+	results, err := dispatchWebSearch(ctx, env, rt, os.Getenv, req)
 	if err != nil {
 		return Output{}, err
 	}
 
-	filtered := filterSearchResults(results, env.WebDomainAllowlist, env.WebDomainDenylist, limit)
-	formatted := formatSearchResults(provider, query, filtered)
+	filtered := filterSearchResults(results, env.WebDomainAllowlist, env.WebDomainDenylist, req.limit)
+	formatted := formatSearchResults(req.provider, req.query, filtered)
+	rt.searchCache.put(cacheKey, formatted, now)
 	return Output{
 		Raw:          []byte(formatted),
 		FromExternal: true,
 	}, nil
+}
+
+func parseAndResolveWebSearch(env ExecEnv, rawArgs json.RawMessage) (webSearchQuery, error) {
+	var args webSearchArgs
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return webSearchQuery{}, err
+	}
+	query := strings.TrimSpace(args.Query)
+	if query == "" {
+		return webSearchQuery{}, fmt.Errorf("%w: web_search requires non-empty query", ErrInvalidArgs)
+	}
+	domain, err := validateDomainHint(args.Domain)
+	if err != nil {
+		return webSearchQuery{}, err
+	}
+	freshness, err := normalizeSearchFreshness(args.Freshness)
+	if err != nil {
+		return webSearchQuery{}, err
+	}
+	provider, err := resolveSearchProvider(env, os.Getenv)
+	if err != nil {
+		return webSearchQuery{}, err
+	}
+	return webSearchQuery{
+		provider:  provider,
+		query:     query,
+		domain:    domain,
+		freshness: freshness,
+		limit:     clampSearchLimit(args.Limit),
+	}, nil
+}
+
+func normalizeSearchFreshness(raw string) (string, error) {
+	f := strings.ToLower(strings.TrimSpace(raw))
+	switch f {
+	case "", "day", "week", "month":
+		return f, nil
+	default:
+		return "", fmt.Errorf("%w: web_search freshness must be 'day', 'week', or 'month'", ErrInvalidArgs)
+	}
+}
+
+func buildSearchCacheKey(req webSearchQuery, allowlist, denylist []string) string {
+	return strings.Join([]string{
+		req.provider,
+		req.domain,
+		req.freshness,
+		strconv.Itoa(req.limit),
+		strings.ToLower(req.query),
+		strings.Join(allowlist, ","),
+		strings.Join(denylist, ","),
+	}, "|")
 }
 
 func clampSearchLimit(n int) int {
@@ -141,36 +205,51 @@ func resolveSearXNGEndpoint(env ExecEnv, getenv func(string) string) string {
 func dispatchWebSearch(
 	ctx context.Context,
 	env ExecEnv,
-	clientOverride *http.Client,
+	rt *webRuntime,
 	getenv func(string) string,
-	provider, query, domain string,
-	limit int,
+	req webSearchQuery,
 ) ([]webSearchResult, error) {
-	client := resolveWebClient(clientOverride, env.ToolTimeout, nil, nil)
-	switch provider {
+	client := rt.client(env.ToolTimeout, nil, nil)
+	switch req.provider {
 	case "exa":
-		return searchExa(ctx, client, getenv("EXA_API_KEY"), query, domain, limit)
+		return searchExa(ctx, client, getenv("EXA_API_KEY"), req)
 	case "tavily":
-		return searchTavily(ctx, client, getenv("TAVILY_API_KEY"), query, domain, limit)
+		return searchTavily(ctx, client, getenv("TAVILY_API_KEY"), req)
 	case "brave":
-		return searchBrave(ctx, client, getenv("BRAVE_SEARCH_API_KEY"), query, domain, limit)
+		return searchBrave(ctx, client, getenv("BRAVE_SEARCH_API_KEY"), req)
 	case "searxng":
-		return searchSearXNG(ctx, clientOverride, env.ToolTimeout, resolveSearXNGEndpoint(env, getenv), query, domain, limit)
+		return searchSearXNG(ctx, rt, env.ToolTimeout, resolveSearXNGEndpoint(env, getenv), req)
 	case "ddg":
-		return searchDDG(ctx, client, query, domain, limit)
+		return searchDDG(ctx, client, req)
 	default:
-		return nil, fmt.Errorf("%w: unsupported web_search provider %q", ErrInvalidArgs, provider)
+		return nil, fmt.Errorf("%w: unsupported web_search provider %q", ErrInvalidArgs, req.provider)
 	}
 }
 
-func searchExa(ctx context.Context, client *http.Client, apiKey, query, domain string, limit int) ([]webSearchResult, error) {
+func freshnessDuration(freshness string) (time.Duration, bool) {
+	switch freshness {
+	case "day":
+		return 24 * time.Hour, true
+	case "week":
+		return 7 * 24 * time.Hour, true
+	case "month":
+		return 30 * 24 * time.Hour, true
+	default:
+		return 0, false
+	}
+}
+
+func searchExa(ctx context.Context, client *http.Client, apiKey string, sreq webSearchQuery) ([]webSearchResult, error) {
 	payload := map[string]any{
-		"query":      query,
-		"numResults": limit,
+		"query":      sreq.query,
+		"numResults": sreq.limit,
 		"contents":   map[string]any{"highlights": map[string]any{"numSentences": 2}},
 	}
-	if domain != "" {
-		payload["includeDomains"] = []string{domain}
+	if sreq.domain != "" {
+		payload["includeDomains"] = []string{sreq.domain}
+	}
+	if d, ok := freshnessDuration(sreq.freshness); ok {
+		payload["startPublishedDate"] = sreq.now.Add(-d).UTC().Format(time.RFC3339)
 	}
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
@@ -211,14 +290,17 @@ func searchExa(ctx context.Context, client *http.Client, apiKey, query, domain s
 	return out, nil
 }
 
-func searchTavily(ctx context.Context, client *http.Client, apiKey, query, domain string, limit int) ([]webSearchResult, error) {
+func searchTavily(ctx context.Context, client *http.Client, apiKey string, sreq webSearchQuery) ([]webSearchResult, error) {
 	payload := map[string]any{
 		"api_key":     strings.TrimSpace(apiKey),
-		"query":       query,
-		"max_results": limit,
+		"query":       sreq.query,
+		"max_results": sreq.limit,
 	}
-	if domain != "" {
-		payload["include_domains"] = []string{domain}
+	if sreq.domain != "" {
+		payload["include_domains"] = []string{sreq.domain}
+	}
+	if sreq.freshness != "" {
+		payload["time_range"] = sreq.freshness
 	}
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
@@ -253,12 +335,20 @@ func searchTavily(ctx context.Context, client *http.Client, apiKey, query, domai
 	return out, nil
 }
 
-func searchBrave(ctx context.Context, client *http.Client, apiKey, query, domain string, limit int) ([]webSearchResult, error) {
-	q := query
-	if domain != "" {
-		q = fmt.Sprintf("site:%s %s", domain, query)
+func searchBrave(ctx context.Context, client *http.Client, apiKey string, sreq webSearchQuery) ([]webSearchResult, error) {
+	q := sreq.query
+	if sreq.domain != "" {
+		q = fmt.Sprintf("site:%s %s", sreq.domain, sreq.query)
 	}
-	u := "https://api.search.brave.com/res/v1/web/search?q=" + url.QueryEscape(q) + "&count=" + strconv.Itoa(limit)
+	u := "https://api.search.brave.com/res/v1/web/search?q=" + url.QueryEscape(q) + "&count=" + strconv.Itoa(sreq.limit)
+	switch sreq.freshness {
+	case "day":
+		u += "&freshness=pd"
+	case "week":
+		u += "&freshness=pw"
+	case "month":
+		u += "&freshness=pm"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -292,20 +382,23 @@ func searchBrave(ctx context.Context, client *http.Client, apiKey, query, domain
 
 func searchSearXNG(
 	ctx context.Context,
-	clientOverride *http.Client,
+	rt *webRuntime,
 	timeout time.Duration,
-	endpoint, query, domain string,
-	limit int,
+	endpoint string,
+	sreq webSearchQuery,
 ) ([]webSearchResult, error) {
 	base, err := url.Parse(endpoint)
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" {
 		return nil, fmt.Errorf("%w: invalid searxng endpoint %q", ErrInvalidArgs, endpoint)
 	}
-	q := query
-	if domain != "" {
-		q = fmt.Sprintf("site:%s %s", domain, query)
+	q := sreq.query
+	if sreq.domain != "" {
+		q = fmt.Sprintf("site:%s %s", sreq.domain, sreq.query)
 	}
 	searchURL := strings.TrimRight(base.String(), "/") + "/search?format=json&q=" + url.QueryEscape(q)
+	if sreq.freshness != "" {
+		searchURL += "&time_range=" + url.QueryEscape(sreq.freshness)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, searchURL, nil)
 	if err != nil {
 		return nil, err
@@ -313,7 +406,7 @@ func searchSearXNG(
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", defaultUserAgent)
 
-	client := newSearXNGHTTPClient(clientOverride, timeout, base.Host)
+	client := rt.searxngClient(timeout, base.Host)
 	respBytes, err := readSearchHTTPResponse(client, req, "searxng")
 	if err != nil {
 		return nil, err
@@ -328,41 +421,30 @@ func searchSearXNG(
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
 		return nil, fmt.Errorf("web_search searxng decode: %w", err)
 	}
-	out := make([]webSearchResult, 0, min(limit, len(parsed.Results)))
+	out := make([]webSearchResult, 0, min(sreq.limit, len(parsed.Results)))
 	for _, r := range parsed.Results {
 		out = append(out, webSearchResult{Title: r.Title, URL: r.URL, Snippet: r.Content})
-		if len(out) >= limit {
+		if len(out) >= sreq.limit {
 			break
 		}
 	}
 	return out, nil
 }
 
-func newSearXNGHTTPClient(override *http.Client, timeout time.Duration, allowedHost string) *http.Client {
-	if override != nil {
-		return override
-	}
-	if timeout <= 0 {
-		timeout = defaultWebTimeout
-	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: &http.Transport{Proxy: nil, ResponseHeaderTimeout: 20 * time.Second},
-		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
-			if !strings.EqualFold(req.URL.Host, allowedHost) {
-				return fmt.Errorf("%w: searxng redirect off configured host %q blocked", ErrWebBlocked, allowedHost)
-			}
-			return nil
-		},
-	}
-}
-
-func searchDDG(ctx context.Context, client *http.Client, query, domain string, limit int) ([]webSearchResult, error) {
-	q := query
-	if domain != "" {
-		q = fmt.Sprintf("site:%s %s", domain, query)
+func searchDDG(ctx context.Context, client *http.Client, sreq webSearchQuery) ([]webSearchResult, error) {
+	q := sreq.query
+	if sreq.domain != "" {
+		q = fmt.Sprintf("site:%s %s", sreq.domain, sreq.query)
 	}
 	u := "https://html.duckduckgo.com/html/?q=" + url.QueryEscape(q)
+	switch sreq.freshness {
+	case "day":
+		u += "&df=d"
+	case "week":
+		u += "&df=w"
+	case "month":
+		u += "&df=m"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -375,7 +457,7 @@ func searchDDG(ctx context.Context, client *http.Client, query, domain string, l
 		return nil, err
 	}
 	body := string(respBytes)
-	results := parseDDGHTMLResults(body, limit)
+	results := parseDDGHTMLResults(body, sreq.limit)
 	if len(results) == 0 && looksLikeBotChallenge(body) {
 		return nil, fmt.Errorf("%w: DuckDuckGo returned an anti-bot challenge; configure EXA_API_KEY, TAVILY_API_KEY, BRAVE_SEARCH_API_KEY, or SearXNG", ErrWebBlocked)
 	}
@@ -400,10 +482,7 @@ func readSearchHTTPResponse(client *http.Client, req *http.Request, provider str
 }
 
 func parseDDGHTMLResults(raw string, limit int) []webSearchResult {
-	linkRe := regexp.MustCompile(`(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>`)
-	snipRe := regexp.MustCompile(`(?is)<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>|<div[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</div>`)
-
-	linkMatches := linkRe.FindAllStringSubmatchIndex(raw, limit*2)
+	linkMatches := reDDGLink.FindAllStringSubmatchIndex(raw, limit*2)
 	out := make([]webSearchResult, 0, min(limit, len(linkMatches)))
 	for i, loc := range linkMatches {
 		href := resolveDDGHref(html.UnescapeString(raw[loc[2]:loc[3]]))
@@ -416,7 +495,7 @@ func parseDDGHTMLResults(raw string, limit int) []webSearchResult {
 			segEnd = linkMatches[i+1][0]
 		}
 		snippet := ""
-		if sm := snipRe.FindStringSubmatch(raw[loc[1]:segEnd]); len(sm) >= 3 {
+		if sm := reDDGSnippet.FindStringSubmatch(raw[loc[1]:segEnd]); len(sm) >= 3 {
 			snippet = stripHTMLText(sm[1] + sm[2])
 		}
 		out = append(out, webSearchResult{Title: title, URL: href, Snippet: snippet})
@@ -445,8 +524,7 @@ func resolveDDGHref(rawHref string) string {
 }
 
 func stripHTMLText(s string) string {
-	tagRe := regexp.MustCompile(`<[^>]+>`)
-	clean := tagRe.ReplaceAllString(s, " ")
+	clean := reHTMLTag.ReplaceAllString(s, " ")
 	return strings.TrimSpace(collapseInlineWhitespace(html.UnescapeString(clean)))
 }
 

@@ -17,7 +17,7 @@ type webFetchArgs struct {
 	Raw      bool   `json:"raw"`
 }
 
-func executeWebFetch(ctx context.Context, env ExecEnv, clientOverride *http.Client, rawArgs json.RawMessage) (Output, error) {
+func executeWebFetch(ctx context.Context, env ExecEnv, rt *webRuntime, rawArgs json.RawMessage) (Output, error) {
 	if err := ctx.Err(); err != nil {
 		return Output{}, err
 	}
@@ -34,14 +34,14 @@ func executeWebFetch(ctx context.Context, env ExecEnv, clientOverride *http.Clie
 		return Output{}, err
 	}
 
-	body, mediaType, finalURL, err := fetchWebTextBody(ctx, env, clientOverride, target.String())
+	body, mediaType, finalURL, err := fetchWebTextBody(ctx, env, rt, target.String())
 	if err != nil {
 		return Output{}, err
 	}
 	return formatWebFetchOutput(finalURL, mediaType, body, clampFetchChars(args.MaxChars), args.Raw), nil
 }
 
-func fetchWebTextBody(ctx context.Context, env ExecEnv, clientOverride *http.Client, targetURL string) ([]byte, string, string, error) {
+func fetchWebTextBody(ctx context.Context, env ExecEnv, rt *webRuntime, targetURL string) ([]byte, string, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("%w: build web_fetch request: %w", ErrInvalidArgs, err)
@@ -49,7 +49,7 @@ func fetchWebTextBody(ctx context.Context, env ExecEnv, clientOverride *http.Cli
 	req.Header.Set("User-Agent", defaultUserAgent)
 	req.Header.Set("Accept", "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.7")
 
-	client := resolveWebClient(clientOverride, env.ToolTimeout, env.WebDomainAllowlist, env.WebDomainDenylist)
+	client := rt.client(env.ToolTimeout, env.WebDomainAllowlist, env.WebDomainDenylist)
 	resp, err := doCheckedRequest(client, req)
 	if err != nil {
 		return nil, "", "", err
@@ -81,16 +81,33 @@ func fetchWebTextBody(ctx context.Context, env ExecEnv, clientOverride *http.Cli
 }
 
 func formatWebFetchOutput(finalURL, mediaType string, body []byte, maxChars int, rawMode bool) Output {
-	text := string(body)
+	rawHTML := string(body)
+	text := rawHTML
+	spaHint := ""
 	if !rawMode && (mediaType == "text/html" || mediaType == "application/xhtml+xml") {
-		text = htmlToMarkdown(text)
+		text = htmlToMarkdown(rawHTML)
+		if looksLikeJSSPAShell(rawHTML, text) {
+			spaHint = "\n\n[Note: This page appears to require client-side JavaScript rendering. Configure the local Playwright or Chrome DevTools MCP preset (see docs/browser-mcp.md) to render it without sending URLs to third-party proxies.]"
+		}
 	}
 	text = clipRunesWithNotice(text, maxChars)
-	formatted := fmt.Sprintf("URL: %s\nContent-Type: %s\n\n%s\n", finalURL, mediaType, strings.TrimSpace(text))
+	formatted := fmt.Sprintf("URL: %s\nContent-Type: %s\n\n%s%s\n", finalURL, mediaType, strings.TrimSpace(text), spaHint)
 	return Output{
 		Raw:          []byte(formatted),
 		FromExternal: true,
 	}
+}
+
+func looksLikeJSSPAShell(rawHTML, extractedMD string) bool {
+	if len(rawHTML) < 1024 || len([]rune(strings.TrimSpace(extractedMD))) >= 120 {
+		return false
+	}
+	low := strings.ToLower(rawHTML)
+	return strings.Contains(low, `id="__next"`) ||
+		strings.Contains(low, `id="root"`) ||
+		strings.Contains(low, `id="app"`) ||
+		strings.Contains(low, "data-reactroot") ||
+		strings.Contains(low, "enable javascript")
 }
 
 func clampFetchChars(n int) int {
