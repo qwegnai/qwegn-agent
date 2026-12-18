@@ -111,17 +111,19 @@ export async function executePlanPanelAction({ action, store, api, bridge, rootE
     }
     if (action === "goal") {
       await activateGoalMode({ store, api, bridge, rootEl, quiet: true });
-      await api.submitTurn(sess.id, {
+      const resp = await api.submitTurn(sess.id, {
         content: "Execute the approved plan autonomously, keep checklist statuses updated with update_plan, and verify every change before finishing.",
         idempotency_key: makeClientId("plan_goal"),
       });
+      if (resp?.user_message?.id) store.applySseEvent("message.created", { session_id: sess.id, message: resp.user_message });
       return;
     }
     await toggleSessionPlanMode({ store, api, bridge, rootEl, forceEnable: false, quiet: true });
-    await api.submitTurn(sess.id, {
+    const resp = await api.submitTurn(sess.id, {
       content: "Execute the approved plan step by step, updating statuses with update_plan and verifying the result.",
       idempotency_key: makeClientId("plan_exec"),
     });
+    if (resp?.user_message?.id) store.applySseEvent("message.created", { session_id: sess.id, message: resp.user_message });
   } catch (err) {
     bridge?.showToast?.(err?.message || "Plan action failed.", true);
   }

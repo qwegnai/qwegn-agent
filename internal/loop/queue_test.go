@@ -109,10 +109,24 @@ func TestQueueEditDeleteSteerAndAutoDequeue(t *testing.T) {
 	dl := time.NewTimer(3 * time.Second)
 	defer dl.Stop()
 	var sawSteeredMsg, sawQueueUpdated bool
+	turnStartedWithUserMsg := 0
 	turnCompletedCount := 0
 	for turnCompletedCount < 2 {
 		select {
 		case ev := <-evCh:
+			if ev.Type == "turn.started" {
+				var p struct {
+					UserMessageSeq int `json:"user_message_seq"`
+					UserMessage    *struct {
+						ID        string `json:"id"`
+						Role      string `json:"role"`
+						CreatedAt string `json:"created_at"`
+					} `json:"user_message"`
+				}
+				if err := json.Unmarshal(ev.Payload, &p); err == nil && p.UserMessage != nil && p.UserMessage.ID != "" && p.UserMessage.Role == "user" && p.UserMessage.CreatedAt != "" && p.UserMessageSeq > 0 {
+					turnStartedWithUserMsg++
+				}
+			}
 			if ev.Type == "queue.updated" {
 				sawQueueUpdated = true
 			}
@@ -127,6 +141,9 @@ func TestQueueEditDeleteSteerAndAutoDequeue(t *testing.T) {
 		case <-dl.C:
 			t.Fatalf("timed out waiting for 2 turn completions (got %d)", turnCompletedCount)
 		}
+	}
+	if turnStartedWithUserMsg != 2 {
+		t.Fatalf("expected 2 turn.started events with user_message.created_at, got %d", turnStartedWithUserMsg)
 	}
 
 	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)

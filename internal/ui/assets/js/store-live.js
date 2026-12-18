@@ -2,7 +2,7 @@
  * Bounded live tool output buffer helper for Agent store.
  */
 
-import { formatBytes } from "./dom.js";
+import { formatBytes, formatDurationMs } from "./dom.js";
 
 const LIVE_HEAD_BYTES = 4096;
 const LIVE_TAIL_BYTES = 3584;
@@ -154,9 +154,66 @@ export function applyProcessSse(state, data) {
 export function applyMessageCreatedSse(state, data) {
   const msg = data?.message;
   if (!msg?.id) return;
-  if (!state.messages.some((m) => m.id === msg.id)) {
+  const idx = state.messages.findIndex((m) => m.id === msg.id);
+  if (idx >= 0) {
+    state.messages[idx] = { ...msg };
+    state.messages = state.messages.slice();
+    return;
+  }
+  const optIdx = msg.role === "user" ? state.messages.findIndex((m) => m._optimistic && m.role === "user") : -1;
+  if (optIdx >= 0) {
+    const next = state.messages.slice();
+    next[optIdx] = { ...msg };
+    state.messages = next;
+  } else {
     state.messages = [...state.messages, { ...msg }];
   }
+  state.messages.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+}
+
+export function computeTurnDurationsByMsgId(messages, isActiveTurn, toolRunsById = null, lastTurnCompletedAt = "") {
+  const out = new Map();
+  const maxToolEndByMsgId = new Map();
+  if (toolRunsById instanceof Map) {
+    for (const run of toolRunsById.values()) {
+      if (!run?.message_id) continue;
+      const endMs = Math.max(Date.parse(run.finished_at || "") || 0, Date.parse(run.started_at || "") || 0);
+      if (endMs > (maxToolEndByMsgId.get(run.message_id) || 0)) maxToolEndByMsgId.set(run.message_id, endMs);
+    }
+  }
+  let turnStartMs = NaN;
+  let turnEndMs = 0;
+  let lastAssistantMsg = null;
+  const flush = () => {
+    if (Number.isFinite(turnStartMs) && lastAssistantMsg?.id && turnEndMs >= turnStartMs) {
+      const dur = formatDurationMs(turnEndMs - turnStartMs);
+      if (dur) out.set(lastAssistantMsg.id, dur);
+    }
+    turnStartMs = NaN;
+    turnEndMs = 0;
+    lastAssistantMsg = null;
+  };
+  for (const m of messages || []) {
+    if (m.role === "user") {
+      flush();
+      const ms = !m._optimistic && m.created_at ? Date.parse(m.created_at) : NaN;
+      if (Number.isFinite(ms)) turnStartMs = ms;
+    } else if (Number.isFinite(turnStartMs)) {
+      const msgMs = Date.parse(m.created_at || "");
+      if (Number.isFinite(msgMs) && msgMs > turnEndMs) turnEndMs = msgMs;
+      if (m.role === "assistant") {
+        lastAssistantMsg = m;
+        const toolEndMs = maxToolEndByMsgId.get(m.id) || 0;
+        if (toolEndMs > turnEndMs) turnEndMs = toolEndMs;
+      }
+    }
+  }
+  if (!isActiveTurn) {
+    const doneMs = lastTurnCompletedAt ? Date.parse(lastTurnCompletedAt) : NaN;
+    if (Number.isFinite(doneMs) && doneMs > turnEndMs) turnEndMs = doneMs;
+    flush();
+  }
+  return out;
 }
 
 export function syncActiveSessionFromSettings(state, settings, upsertSessionSummary) {

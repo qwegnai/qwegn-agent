@@ -5,7 +5,10 @@
 
 import { createCopyIconButton, formatDuration, h, iconSvg, isValidSha256, replaceContent } from "../dom.js";
 import { announce, safeSetRenderedHtml } from "../platform.js";
+import { computeTurnDurationsByMsgId } from "../store-live.js";
 import { isCompactReadTool, renderToolBurstGroup, renderToolCard } from "./tool-card.js";
+
+export { computeTurnDurationsByMsgId };
 
 const DATA_MEDIA_RE = /^data:(image\/(?:png|jpeg|webp|gif)|video\/(?:mp4|webm));base64,/i;
 const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "video/mp4", "video/webm"]);
@@ -335,40 +338,17 @@ export function renderMessagePartsGrouped(msg, state, deps, mountedRunIds, mount
   return out;
 }
 
-export function computeTurnDurationsByMsgId(messages, isActiveTurn) {
-  const out = new Map();
-  let turnStartIso = "";
-  let lastAssistantMsg = null;
-  const flush = () => {
-    if (turnStartIso && lastAssistantMsg?.id && lastAssistantMsg?.created_at) {
-      const dur = formatDuration(turnStartIso, lastAssistantMsg.created_at);
-      if (dur) out.set(lastAssistantMsg.id, dur);
-    }
-    turnStartIso = "";
-    lastAssistantMsg = null;
-  };
-  for (const m of messages || []) {
-    if (m.role === "user") {
-      flush();
-      if (!m._optimistic && m.created_at) turnStartIso = m.created_at;
-    } else if (m.role === "assistant" && turnStartIso) {
-      lastAssistantMsg = m;
-    }
-  }
-  if (!isActiveTurn) flush();
-  return out;
-}
-
 export function formatTurnStatusText(session, liveTurn, messages, questionsById) {
   if (!session) return "No session";
   const active = session.status === "running" || session.status === "awaiting_approval";
   if (!active) return "Ready";
-  let startIso = liveTurn?.started_at || "";
-  if (!startIso && Array.isArray(messages)) {
+  let startIso = "";
+  if (Array.isArray(messages)) {
     for (let i = messages.length - 1; i >= 0; i--) {
       if (messages[i].role === "user" && !messages[i]._optimistic && messages[i].created_at) { startIso = messages[i].created_at; break; }
     }
   }
+  if (!startIso) startIso = liveTurn?.started_at || "";
   const elapsed = startIso ? formatDuration(startIso, new Date().toISOString()) : "";
   const hasPendingQ = questionsById instanceof Map && Array.from(questionsById.values()).some((q) => (q.status || "pending") === "pending");
   const modePrefix = session.params?.plan_mode

@@ -340,7 +340,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     }
 
     const isBusy = state.activeSession.status === "running" || state.activeSession.status === "awaiting_approval";
-    const turnElapsedByMsgId = computeTurnDurationsByMsgId(state.messages, isBusy);
+    const turnElapsedByMsgId = computeTurnDurationsByMsgId(state.messages, isBusy, state.toolRunsById, state.lastTurnCompletedAt);
     let lastUserMsgId = "";
     for (let i = state.messages.length - 1; i >= 0; i--) {
       if (state.messages[i].role === "user" && !state.messages[i]._optimistic) { lastUserMsgId = state.messages[i].id; break; }

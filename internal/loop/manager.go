@@ -435,7 +435,7 @@ func (m *Manager) StartTurn(ctx context.Context, sessionID string, req TurnReque
 
 	maxSteps := 0
 	autoTitle := m.maybeAutoCaptionSession(ctx, sess, userMsg.Seq, req)
-	snapshotSeq := m.publishTurnStarted(sessionID, run, userMsg.Seq, autoTitle)
+	snapshotSeq := m.publishTurnStarted(sessionID, run, &userMsg, parts, autoTitle)
 
 	info := TurnInfo{
 		TurnID:       run.turnID,
@@ -597,11 +597,24 @@ func (m *Manager) buildUserParts(ctx context.Context, sessionID string, req Turn
 	return parts, nil
 }
 
-func (m *Manager) publishTurnStarted(sessionID string, run *activeRun, userMsgSeq int, sessionTitle string) uint64 {
+func (m *Manager) publishTurnStarted(
+	sessionID string,
+	run *activeRun,
+	userMsg *store.Message,
+	userParts []store.MessagePart,
+	sessionTitle string,
+) uint64 {
+	userMsgSeq := 0
+	if userMsg != nil {
+		userMsgSeq = userMsg.Seq
+	}
 	payloadMap := map[string]any{
 		"turn_id":          run.turnID,
 		"user_message_seq": userMsgSeq,
 		"step":             1,
+	}
+	if userMsg != nil && userMsg.ID != "" {
+		payloadMap["user_message"] = ToMessageDTO(*userMsg, userParts)
 	}
 	if sessionTitle != "" {
 		payloadMap["title"] = sessionTitle
@@ -641,7 +654,7 @@ func (m *Manager) ContinuePaused(ctx context.Context, sessionID string, extraSte
 		return TurnInfo{}, err
 	}
 
-	snapshotSeq := m.publishTurnStarted(sessionID, run, 0, "")
+	snapshotSeq := m.publishTurnStarted(sessionID, run, nil, nil, "")
 	m.wg.Go(func() {
 		m.executeTurn(turnCtx, run, "continue paused session", extraSteps)
 	})

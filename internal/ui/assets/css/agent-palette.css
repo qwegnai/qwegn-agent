@@ -133,6 +133,18 @@
   &:hover { opacity: 1; }
 }
 
+.agent-project-folder {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: #7f899c;
+  &.is-open { color: #aeb8ca; }
+}
+
+.agent-project-toggle:hover .agent-project-folder {
+  color: #d6dde9;
+}
+
 .agent-project-actions {
   display: inline-flex;
   align-items: center;

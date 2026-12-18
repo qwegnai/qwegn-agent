@@ -43,9 +43,7 @@ export function createAgentStore() {
     modeUpdating: false,
     restartBannerDismissed: false,
     sidecarWarning: null,
-    warnings: [],
-    turnError: null,
-    recentWorkspaces: [],
+    warnings: [], turnError: null, lastTurnCompletedAt: "", recentWorkspaces: [],
   };
 
   const listeners = new Set();
@@ -78,7 +76,7 @@ export function createAgentStore() {
       activeSessionId: null, activeSession: null, messages: [],
       toolRunsById: new Map(), approvalsById: new Map(), questionsById: new Map(), plan: null, queue: [], subagents: [], agentEdges: [], compactions: [],
       liveTurn: null, liveToolOutputs: new Map(), watermarkSeq: 0, ringOldestSeq: 0,
-      compacting: false, restartBannerDismissed: false, warnings: [], turnError: null,
+      compacting: false, restartBannerDismissed: false, warnings: [], turnError: null, lastTurnCompletedAt: "",
     });
   }
 
@@ -99,8 +97,7 @@ export function createAgentStore() {
     state.liveToolOutputs = new Map();
     state.watermarkSeq = Number(detail.snapshot_seq) || 0;
     state.ringOldestSeq = Number(detail.ring_oldest_seq) || 0;
-    state.compacting = false;
-    state.turnError = null;
+    state.compacting = false; state.turnError = null; state.lastTurnCompletedAt = "";
     if (prevId !== detail.session.id) {
       state.restartBannerDismissed = false;
       state.warnings = [];
@@ -201,13 +198,15 @@ export function createAgentStore() {
         return "applied";
 
       case "turn.started":
+        state.lastTurnCompletedAt = "";
+        if (data.user_message?.id) applyMessageCreatedSse(state, { message: data.user_message });
         state.liveTurn = {
           turn_id: data.turn_id,
           step: data.step || 1,
           reasoning: "",
           content: "",
           active_tool_run_ids: [],
-          started_at: data.ts || new Date().toISOString(),
+          started_at: data.user_message?.created_at || data.ts || new Date().toISOString(),
         };
         state.turnError = null;
         if (state.activeSession) {
@@ -348,6 +347,7 @@ export function createAgentStore() {
 
       case "turn.completed":
         state.liveTurn = null;
+        state.lastTurnCompletedAt = data.ts || new Date().toISOString();
         if (state.activeSession) {
           const isPaused = data.finish_reason === "max_steps" || data.finish_reason === "repeated_tool_errors" || data.finish_reason === "autopilot_timeout" || data.finish_reason === "autopilot_escalated" || data.finish_reason === "autopilot_compaction_limit";
           state.activeSession = {
@@ -364,6 +364,7 @@ export function createAgentStore() {
 
       case "turn.stopped":
         state.liveTurn = null;
+        state.lastTurnCompletedAt = data.ts || new Date().toISOString();
         if (state.activeSession) {
           state.activeSession = { ...state.activeSession, status: "idle" };
           upsertSessionSummary(state.activeSession, true);

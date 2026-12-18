@@ -123,6 +123,22 @@ export function formatTokens(count, bridge = null) {
 }
 
 /**
+ * Formats a non-negative duration in milliseconds cleanly.
+ * @param {number} ms
+ * @returns {string}
+ */
+export function formatDurationMs(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
+  const totalSec = Math.round(ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins >= 60) return `${Math.floor(mins / 60)}h ${mins % 60}m ${secs}s`;
+  return `${mins}m ${secs}s`;
+}
+
+/**
  * Formats elapsed duration between two ISO timestamps.
  * @param {string | null | undefined} startIso
  * @param {string | null | undefined} endIso
@@ -130,13 +146,7 @@ export function formatTokens(count, bridge = null) {
  */
 export function formatDuration(startIso, endIso) {
   if (!startIso || !endIso) return "";
-  const ms = Date.parse(endIso) - Date.parse(startIso);
-  if (!Number.isFinite(ms) || ms < 0) return "";
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
-  const mins = Math.floor(ms / 60_000);
-  const secs = Math.round((ms % 60_000) / 1000);
-  return `${mins}m ${secs}s`;
+  return formatDurationMs(Date.parse(endIso) - Date.parse(startIso));
 }
 
 /**
@@ -209,7 +219,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 /**
  * Builds a small CSP-safe monochrome 14x14 SVG icon.
- * @param {"copy" | "check" | "undo" | "globe" | "paperclip" | "slash" | "at" | "autopilot" | "plan"} name
+ * @param {"copy" | "check" | "undo" | "globe" | "paperclip" | "slash" | "at" | "autopilot" | "plan" | "folder" | "folder-open"} name
  * @returns {SVGSVGElement}
  */
 export function iconSvg(name) {
@@ -244,6 +254,10 @@ export function iconSvg(name) {
     add("path", { d: "M13 2 3 14h8l-1 8 10-12h-8l1-8z" });
   } else if (name === "plan") {
     add("path", { d: "M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01" });
+  } else if (name === "folder") {
+    add("path", { d: "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" });
+  } else if (name === "folder-open") {
+    add("path", { d: "m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" });
   } else {
     add("rect", { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" });
     add("path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" });

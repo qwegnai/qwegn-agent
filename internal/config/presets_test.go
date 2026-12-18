@@ -25,6 +25,28 @@ func TestPresetsResolution(t *testing.T) {
 		}
 	}
 
+	for _, p := range all {
+		if strings.TrimSpace(p.Description) == "" {
+			t.Errorf("preset %q must have non-empty Description", p.ID)
+		}
+		if p.ID == "custom" {
+			continue
+		}
+		if strings.TrimSpace(p.Prompt) == "" {
+			t.Errorf("preset %q must have non-empty Prompt", p.ID)
+		}
+		if len(p.Prompt) > 4096 {
+			t.Errorf("preset %q prompt length %d exceeds 4096-byte Radix KV budget", p.ID, len(p.Prompt))
+		}
+	}
+
+	codingPrompt := ResolveSystemPrompt("coding-agent", "")
+	for _, tok := range []string{"edit_file", "run_shell", "load_skill"} {
+		if !strings.Contains(codingPrompt, tok) {
+			t.Errorf("coding-agent prompt should guide usage of %q", tok)
+		}
+	}
+
 	// Built-in preset base
 	got := ResolveSystemPrompt("debugger", "")
 	if !strings.Contains(got, "Systematic Debugger") {

@@ -374,6 +374,9 @@ func TestPauseRailsAndContinuePaused(t *testing.T) {
 		t.Fatalf("patch max steps: %v", err)
 	}
 
+	evCh, _, _, unsub := h.mgr.Subscribe(t.Context(), h.sess.ID, nil)
+	defer unsub()
+
 	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "loop"}); err != nil {
 		t.Fatalf("StartTurn: %v", err)
 	}
@@ -388,6 +391,30 @@ func TestPauseRailsAndContinuePaused(t *testing.T) {
 	resumed := waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
 	if resumed.PauseReason != store.PauseReasonNone {
 		t.Fatalf("expected cleared pause_reason, got %q", resumed.PauseReason)
+	}
+
+	var turnStartPayloads []map[string]any
+drainLoop:
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.Type == "turn.started" {
+				var p map[string]any
+				_ = json.Unmarshal(ev.Payload, &p)
+				turnStartPayloads = append(turnStartPayloads, p)
+			}
+		default:
+			break drainLoop
+		}
+	}
+	if len(turnStartPayloads) != 2 {
+		t.Fatalf("expected 2 turn.started events, got %d", len(turnStartPayloads))
+	}
+	if _, hasUM := turnStartPayloads[0]["user_message"]; !hasUM {
+		t.Fatalf("expected initial turn.started to include user_message, got %v", turnStartPayloads[0])
+	}
+	if _, hasUM := turnStartPayloads[1]["user_message"]; hasUM {
+		t.Fatalf("expected ContinuePaused turn.started to omit user_message, got %v", turnStartPayloads[1])
 	}
 }
 
