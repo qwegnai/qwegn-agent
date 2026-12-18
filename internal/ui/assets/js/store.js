@@ -467,6 +467,7 @@ export function createAgentStore() {
     setSidebarCollapsed(collapsed) { state.sidebarCollapsed = Boolean(collapsed); emit("sidebar"); },
     setModeUpdating(updating) { state.modeUpdating = Boolean(updating); emit("mode"); },
     dismissRestartBanner() { state.restartBannerDismissed = true; emit("context"); },
+    dismissWarning(warning) { const next = state.warnings.filter((w) => w !== warning); if (next.length !== state.warnings.length) { state.warnings = next; emit("warning"); } },
     addOptimisticUserMessage(tempId, content, attachments = [], contextRefs = []) {
       const parts = [];
       const payload = Array.isArray(contextRefs) && contextRefs.length > 0 ? { context_refs: contextRefs } : null;

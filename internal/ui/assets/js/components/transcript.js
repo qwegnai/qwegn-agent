@@ -382,7 +382,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       }
     }
     mountQuestionCards(nodes, state, renderQuestionCard, { rootEl: callbacks.rootEl, api, store, bridge, onSyncSession: callbacks.onSyncSession }, approvalCardCleanups, announcedQuestions);
-    for (const w of state.warnings) nodes.push(renderInlineWarning(w, warningOpenKeys));
+    for (const w of state.warnings) nodes.push(renderInlineWarning(w, warningOpenKeys, () => store.dismissWarning(w)));
     if (state.turnError) nodes.push(h("div", { className: "agent-inline-error", role: "alert" }, h("span", { "aria-hidden": "true", text: "✕" }), ` ${state.turnError.code}: ${state.turnError.message}`));
     replaceContent(historyHostEl, nodes);
   }

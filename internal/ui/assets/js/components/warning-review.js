@@ -9,13 +9,25 @@ import { createCopyIconButton, h } from "../dom.js";
  * Renders one inline warning banner or an expandable review panel for INJECTION_SCREENED.
  * @param {{ code: string, message: string, details?: any, ts?: string }} w
  * @param {Set<string>} openKeys
+ * @param {((w: any) => void)=} onDismiss
  * @returns {HTMLElement}
  */
-export function renderInlineWarning(w, openKeys) {
+export function renderInlineWarning(w, openKeys, onDismiss) {
   const details = w?.details && typeof w.details === "object" ? w.details : null;
   const chunks = Array.isArray(details?.filtered_chunks) ? details.filtered_chunks : [];
   if (w?.code !== "INJECTION_SCREENED" && chunks.length === 0) {
-    return h("div", { className: "agent-inline-warning", role: "status" }, h("span", { "aria-hidden": "true", text: "⚠" }), ` ${w.code}: ${w.message}`);
+    return h(
+      "button",
+      {
+        type: "button",
+        className: "agent-inline-warning is-dismissible",
+        title: "Click to dismiss",
+        "aria-label": `Dismiss warning: ${w.code}: ${w.message}`,
+        on: { click: () => onDismiss?.(w) },
+      },
+      h("span", { className: "agent-warning-body" }, h("span", { "aria-hidden": "true", text: "⚠" }), ` ${w.code}: ${w.message}`),
+      h("span", { className: "agent-warning-dismiss", "aria-hidden": "true", text: "×" })
+    );
   }
 
   const key = `${w.code}:${details?.tool_run_id || w.ts || ""}`;
@@ -70,7 +82,21 @@ export function renderInlineWarning(w, openKeys) {
       "summary",
       { className: "agent-warning-summary" },
       h("span", { className: "agent-warning-summary-left" }, h("span", { "aria-hidden": "true", text: "⚠" }), h("span", { text: summaryLabel })),
-      h("span", { className: "agent-warning-review-cue", text: "Review filtered ▸" })
+      h(
+        "span",
+        { className: "agent-warning-summary-right" },
+        h("span", { className: "agent-warning-review-cue", text: "Review filtered ▸" }),
+        typeof onDismiss === "function"
+          ? h("button", {
+              type: "button",
+              className: "agent-warning-dismiss-btn",
+              title: "Dismiss warning",
+              "aria-label": `Dismiss warning: ${summaryLabel}`,
+              text: "×",
+              on: { click: (ev) => { ev.preventDefault(); ev.stopPropagation(); onDismiss(w); } },
+            })
+          : null
+      )
     ),
     h("div", { className: "agent-filtered-panel" }, bodyNodes)
   );

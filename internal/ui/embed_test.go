@@ -299,3 +299,36 @@ func TestHandlerServesHardenedAssets(t *testing.T) {
 		})
 	}
 }
+
+func TestInlineWarningsSupportClickDismiss(t *testing.T) {
+	t.Parallel()
+
+	fsys := ui.Assets()
+	storeBytes, err := fs.ReadFile(fsys, "js/store.js")
+	if err != nil {
+		t.Fatalf("read js/store.js: %v", err)
+	}
+	storeText := string(storeBytes)
+	if !strings.Contains(storeText, "dismissWarning(warning)") || !strings.Contains(storeText, `emit("warning")`) {
+		t.Errorf("js/store.js must export dismissWarning(warning) and emit \"warning\"")
+	}
+
+	transcriptBytes, err := fs.ReadFile(fsys, "js/components/transcript.js")
+	if err != nil {
+		t.Fatalf("read js/components/transcript.js: %v", err)
+	}
+	if !strings.Contains(string(transcriptBytes), "store.dismissWarning(w)") {
+		t.Errorf("js/components/transcript.js must pass store.dismissWarning(w) to renderInlineWarning")
+	}
+
+	warnBytes, err := fs.ReadFile(fsys, "js/components/warning-review.js")
+	if err != nil {
+		t.Fatalf("read js/components/warning-review.js: %v", err)
+	}
+	warnText := string(warnBytes)
+	for _, want := range []string{"is-dismissible", "onDismiss?.(w)", "agent-warning-dismiss-btn"} {
+		if !strings.Contains(warnText, want) {
+			t.Errorf("js/components/warning-review.js missing %q", want)
+		}
+	}
+}
