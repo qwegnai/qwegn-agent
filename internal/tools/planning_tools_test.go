@@ -148,6 +148,55 @@ func TestAskUserToolValidationAndCallback(t *testing.T) {
 	if _, err := reg.Execute(t.Context(), env, "ask_user", json.RawMessage(`{"question":"   "}`)); !errors.Is(err, ErrInvalidArgs) {
 		t.Fatalf("expected ErrInvalidArgs for blank question, got %v", err)
 	}
+
+	// Recommended options are stably promoted to index 0 (A) without mutating option strings.
+	_, err = reg.Execute(t.Context(), env, "ask_user", json.RawMessage(`{
+		"question": "Which option?",
+		"options": [
+			"Skip (not recommended)",
+			"Follow the recommended guide",
+			"Run full suite (Recommended)",
+			"Run unit tests"
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("ask_user sort recommended: %v", err)
+	}
+	wantSorted := []string{
+		"Run full suite (Recommended)",
+		"Skip (not recommended)",
+		"Follow the recommended guide",
+		"Run unit tests",
+	}
+	if len(seen.Options) != len(wantSorted) {
+		t.Fatalf("sorted options len = %d, want %d: %+v", len(seen.Options), len(wantSorted), seen.Options)
+	}
+	for i, want := range wantSorted {
+		if seen.Options[i] != want {
+			t.Errorf("seen.Options[%d] = %q, want %q", i, seen.Options[i], want)
+		}
+	}
+
+	for _, tc := range []struct {
+		opt  string
+		want bool
+	}{
+		{"(Recommended) Safe default", true},
+		{"Safe default (recommended, fastest)", true},
+		{"[Recommended] Safe default", true},
+		{"Safe default [recommended]", true},
+		{"Recommended: Safe default", true},
+		{"Recommended — Safe default", true},
+		{"Recommended - Safe default", true},
+		{"Skip (not recommended)", false},
+		{"Not recommended: wipe", false},
+		{"Follow the recommended guide", false},
+		{"Recommended-action", false},
+	} {
+		if got := isRecommendedOption(tc.opt); got != tc.want {
+			t.Errorf("isRecommendedOption(%q) = %v, want %v", tc.opt, got, tc.want)
+		}
+	}
 }
 
 func TestSearchMCPToolsAndRerankScreening(t *testing.T) {

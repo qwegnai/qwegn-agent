@@ -4,10 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/qwegnai/qwegn-agent/internal/engine"
+)
+
+var (
+	recommendedPrefixRe = regexp.MustCompile(`(?i)^\s*(?:\(\s*recommended\b[^)]*\)|\[\s*recommended\b[^\]]*\]|recommended(?:\s*:\s*|\s+[-–—]\s+))\s*`)
+	recommendedSuffixRe = regexp.MustCompile(`(?i)\s*(?:\(\s*recommended\b[^)]*\)|\[\s*recommended\b[^\]]*\])\s*$`)
 )
 
 const (
@@ -27,8 +34,8 @@ func askUserToolDef() engine.ToolDef {
 		Type: "function",
 		Function: engine.ToolFunction{
 			Name:        "ask_user",
-			Description: "Pause and ask the user a structured question with optional quick-pick choices before continuing.",
-			Parameters:  json.RawMessage(`{"type":"object","required":["question"],"properties":{"question":{"type":"string","description":"Concise question to show the user"},"options":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Optional quick-pick choices"},"allow_freeform":{"type":"boolean","description":"Whether the user may type a custom text reply (default true)"}},"additionalProperties":false}`),
+			Description: "Pause and ask the user a structured question with optional quick-pick choices. Put the recommended choice first (prefixed with '(Recommended)'); the UI labels choices A, B, C... and appends freeform text entry last under the next letter.",
+			Parameters:  json.RawMessage(`{"type":"object","required":["question"],"properties":{"question":{"type":"string","description":"Concise question to show the user"},"options":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Optional quick-pick choices without letter prefixes or an 'Other'/custom-text choice. Put the recommended choice first prefixed with '(Recommended)'."},"allow_freeform":{"type":"boolean","description":"Whether the user may type a custom text reply as the last lettered entry (default true)"}},"additionalProperties":false}`),
 		},
 	}
 }
@@ -114,5 +121,21 @@ func normalizeAskOptions(raw []string) ([]string, error) {
 			options = append(options, opt)
 		}
 	}
+	slices.SortStableFunc(options, func(a, b string) int {
+		aRec := isRecommendedOption(a)
+		bRec := isRecommendedOption(b)
+		switch {
+		case aRec == bRec:
+			return 0
+		case aRec:
+			return -1
+		default:
+			return 1
+		}
+	})
 	return options, nil
+}
+
+func isRecommendedOption(opt string) bool {
+	return recommendedPrefixRe.MatchString(opt) || recommendedSuffixRe.MatchString(opt)
 }
