@@ -427,7 +427,7 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   opacity: 0.65;
   transition: opacity 0.14s ease;
   &.is-always-visible { opacity: 0.92; }
-  &.is-assistant-actions { margin-top: 6px; margin-inline-end: 0; }
+  &.is-assistant-actions { align-self: flex-start; margin-top: 6px; margin-inline-end: 0; }
 }
 
 .agent-user-turn-wrap:hover .agent-msg-actions,

@@ -5,11 +5,11 @@
 
 import { createCopyIconButton, formatDuration, h, iconSvg, isValidSha256, replaceContent } from "../dom.js";
 import { announce, safeSetRenderedHtml } from "../platform.js";
-import { computeTurnDurationsByMsgId } from "../store-live.js";
+import { computeTurnDurationsByMsgId, findFinalAssistantMsgIds } from "../store-live.js";
 import { isApprovalPending } from "./approval-dock.js";
 import { isCompactReadTool, renderToolBurstGroup, renderToolCard } from "./tool-card.js";
 
-export { computeTurnDurationsByMsgId };
+export { computeTurnDurationsByMsgId, findFinalAssistantMsgIds };
 
 const DATA_MEDIA_RE = /^data:(image\/(?:png|jpeg|webp|gif)|video\/(?:mp4|webm));base64,/i;
 const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "video/mp4", "video/webm"]);
@@ -393,7 +393,7 @@ export function mountQuestionCards(nodes, state, renderCard, ctx, cleanups, anno
 }
 
 export function buildMessageActionsFooter(msg, opts) {
-  const { isUser, isLastUser, isBusy, msgText, turnElapsed, onUndoLastTurn, rootEl, bridge } = opts;
+  const { isUser, isLastUser, isBusy, canCopy = true, msgText, turnElapsed, onUndoLastTurn, rootEl, bridge } = opts;
   const onCopied = (ok) => {
     announce(rootEl, ok ? "Copied to clipboard" : "Clipboard copy failed");
     if (!ok) bridge?.showToast?.("Clipboard unavailable.", true);
@@ -430,8 +430,9 @@ export function buildMessageActionsFooter(msg, opts) {
     if (buttons.length === 0) return null;
     return h("div", { className: `agent-msg-actions is-user-actions${isLastUser ? " is-always-visible" : ""}` }, buttons);
   }
-  if (msg.role === "assistant" && (msgText || turnElapsed)) {
-    if (msgText) buttons.push(createCopyIconButton({ getText: () => msgText, label: "Copy response", onCopied }));
+  const showCopy = Boolean(canCopy && msgText);
+  if (msg.role === "assistant" && (showCopy || turnElapsed)) {
+    if (showCopy) buttons.push(createCopyIconButton({ getText: () => msgText, label: "Copy response", onCopied }));
     if (turnElapsed) buttons.push(h("span", { className: "agent-turn-elapsed mono", title: "Time spent executing request", text: turnElapsed }));
     return h("div", { className: "agent-msg-actions is-assistant-actions is-always-visible" }, buttons);
   }

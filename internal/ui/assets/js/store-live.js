@@ -216,6 +216,25 @@ export function computeTurnDurationsByMsgId(messages, isActiveTurn, toolRunsById
   return out;
 }
 
+export function findFinalAssistantMsgIds(messages, isBusy = false) {
+  const out = new Set();
+  let lastFinal = null;
+  const flush = () => {
+    if (lastFinal?.id) out.add(lastFinal.id);
+    lastFinal = null;
+  };
+  for (const m of messages || []) {
+    if (m.role === "user") {
+      flush();
+    } else if (m.role === "assistant") {
+      const hasToolCalls = (m.parts || []).some((p) => p.kind === "tool_call");
+      lastFinal = hasToolCalls ? null : m;
+    }
+  }
+  if (!isBusy) flush();
+  return out;
+}
+
 export function syncActiveSessionFromSettings(state, settings, upsertSessionSummary) {
   if (!state.activeSession || !settings?.ergonomic) return false;
   const isAp = Boolean(state.activeSession.params?.autopilot || state.activeSession.params?.goal_mode);

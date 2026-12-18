@@ -332,3 +332,46 @@ func TestInlineWarningsSupportClickDismiss(t *testing.T) {
 		}
 	}
 }
+
+func TestAssistantActionsGatedAndAligned(t *testing.T) {
+	t.Parallel()
+
+	fsys := ui.Assets()
+	cssBytes, err := fs.ReadFile(fsys, "css/agent-compact.css")
+	if err != nil {
+		t.Fatalf("read css/agent-compact.css: %v", err)
+	}
+	if !strings.Contains(string(cssBytes), "&.is-assistant-actions { align-self: flex-start;") {
+		t.Errorf("css/agent-compact.css must set align-self: flex-start on &.is-assistant-actions")
+	}
+
+	storeLiveBytes, err := fs.ReadFile(fsys, "js/store-live.js")
+	if err != nil {
+		t.Fatalf("read js/store-live.js: %v", err)
+	}
+	if !strings.Contains(string(storeLiveBytes), "export function findFinalAssistantMsgIds(") {
+		t.Errorf("js/store-live.js must export findFinalAssistantMsgIds(")
+	}
+
+	transcriptBytes, err := fs.ReadFile(fsys, "js/components/transcript.js")
+	if err != nil {
+		t.Fatalf("read js/components/transcript.js: %v", err)
+	}
+	transcriptText := string(transcriptBytes)
+	for _, want := range []string{"findFinalAssistantMsgIds(", "canCopy: isUser || isFinalAssistant"} {
+		if !strings.Contains(transcriptText, want) {
+			t.Errorf("js/components/transcript.js missing %q", want)
+		}
+	}
+
+	renderBytes, err := fs.ReadFile(fsys, "js/components/transcript-render.js")
+	if err != nil {
+		t.Fatalf("read js/components/transcript-render.js: %v", err)
+	}
+	renderText := string(renderBytes)
+	for _, want := range []string{"export { computeTurnDurationsByMsgId, findFinalAssistantMsgIds };", "canCopy = true", "const showCopy = Boolean(canCopy && msgText);"} {
+		if !strings.Contains(renderText, want) {
+			t.Errorf("js/components/transcript-render.js missing %q", want)
+		}
+	}
+}

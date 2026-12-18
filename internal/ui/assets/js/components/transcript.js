@@ -19,8 +19,8 @@ import { renderToolCard } from "./tool-card.js";
 import { renderInlineWarning } from "./warning-review.js";
 import {
   buildMessageActionsFooter, collectMediaAttachments, computeTurnDurationsByMsgId, createLiveTurnArticle,
-  executeUndoLastTurn, formatTurnStatusText, handleSlashCommand, mountQuestionCards, patchLiveToolOutputs,
-  patchUndoBusyGuardsDOM, renderEmptyConversationStage, renderMarkdownInto, renderMessagePartsGrouped,
+  executeUndoLastTurn, findFinalAssistantMsgIds, formatTurnStatusText, handleSlashCommand, mountQuestionCards,
+  patchLiveToolOutputs, patchUndoBusyGuardsDOM, renderEmptyConversationStage, renderMarkdownInto, renderMessagePartsGrouped,
 } from "./transcript-render.js";
 
 const SCROLL_LATCH_PX = 48;
@@ -326,6 +326,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
 
     const isBusy = state.activeSession.status === "running" || state.activeSession.status === "awaiting_approval";
     const turnElapsedByMsgId = computeTurnDurationsByMsgId(state.messages, isBusy, state.toolRunsById, state.lastTurnCompletedAt);
+    const finalAssistantIds = findFinalAssistantMsgIds(state.messages, isBusy);
     let lastUserMsgId = "";
     for (let i = state.messages.length - 1; i >= 0; i--) {
       if (state.messages[i].role === "user" && !state.messages[i]._optimistic) { lastUserMsgId = state.messages[i].id; break; }
@@ -357,14 +358,15 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       else if (msg.compaction_state === "dropped") head.push(h("span", { className: "agent-compacted-badge", text: "Compacted · archived" }));
       if (msg._optimistic) head.push(h("span", { className: "agent-pending-badge", text: "Sending…" }));
 
+      const isFinalAssistant = msg.role === "assistant" && finalAssistantIds.has(msg.id);
       const msgText = (msg.parts || []).filter((p) => p.kind === "text" && p.text_body).map((p) => p.text_body).join("\n\n");
-      if (msg.role === "assistant" && msgText && typeof bridge?.openDecisionsWithPrefill === "function") {
+      if (isFinalAssistant && msgText && typeof bridge?.openDecisionsWithPrefill === "function") {
         head.push(h("button", { type: "button", className: "btn btn-sm agent-decisions-btn", text: "Decisions →", on: { click: () => bridge.openDecisionsWithPrefill(msgText, []) } }));
       }
 
       const parts = renderMessagePartsGrouped(msg, state, renderDeps, mountedRunIds, mountedApprovalIds);
       const footer = msg._optimistic ? null : buildMessageActionsFooter(msg, {
-        isUser, isLastUser: isUser && msg.id === lastUserMsgId, isBusy, msgText,
+        isUser, isLastUser: isUser && msg.id === lastUserMsgId, isBusy, canCopy: isUser || isFinalAssistant, msgText,
         turnElapsed: turnElapsedByMsgId.get(msg.id) || "",
         onUndoLastTurn: () => triggerUndoLastTurn(false), rootEl: callbacks.rootEl, bridge,
       });
