@@ -148,7 +148,9 @@
 .agent-project-actions {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 2px;
+  width: 50px;
   flex-shrink: 0;
 }
 
@@ -157,13 +159,20 @@
   background: transparent;
   border: 1px solid transparent;
   border-radius: 4px;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
+  min-block-size: 24px;
   color: var(--agent-ink-muted, #8b94a5);
   cursor: pointer;
   flex-shrink: 0;
-  opacity: 0.65;
+  opacity: 0;
+  transition: opacity 120ms ease;
   &:hover, &:focus-visible { opacity: 1; background: rgba(248, 113, 113, 0.14); color: #f87171; }
+}
+.agent-project-row:hover .agent-project-del,
+.agent-project-row:focus-within .agent-project-del { opacity: 1; }
+@media (pointer: coarse) {
+  .agent-project-del { opacity: 0.75; }
 }
 
 .agent-confirm-delete-dialog[open] {
@@ -231,7 +240,9 @@
 .agent-composer-status-strip {
   display: flex;
   align-items: center;
-  padding: 6px 14px 2px;
+  justify-content: center;
+  width: 100%;
+  padding: 6px 14px 8px;
   background: rgba(255, 255, 255, 0.015);
   border-block-start: 1px solid var(--border, rgba(255, 255, 255, 0.08));
 }
@@ -358,7 +369,7 @@
 .agent-mcp-count.is-disabled { color: #8b94a5; }
 .agent-mcp-add-btn {
   appearance: none; background: none; border: 1px solid transparent; border-radius: 5px;
-  width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; min-inline-size: 24px; min-block-size: 24px; display: inline-flex; align-items: center; justify-content: center;
   padding: 0; color: #8b94a5; font-size: 14px; line-height: 1; cursor: pointer; flex-shrink: 0;
   &:hover { color: #d8dee9; }
 }

@@ -109,7 +109,7 @@
 .agent-body-grid {
   display: grid;
   grid-template-columns: 272px minmax(0, 1fr);
-  gap: 12px;
+  gap: var(--gap-card, 16px);
   align-items: stretch;
   flex: 1 1 auto;
   min-block-size: 0;
@@ -289,6 +289,7 @@
 .agent-workspace-form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .agent-ws-input { flex: 1 1 220px; min-inline-size: 160px; }
 .agent-field-error { margin: 0; font-size: 11.5px; color: var(--error, #f87171); }
+.agent-ws-busy-note { margin: 0; font-size: 11.5px; color: var(--agent-ink-muted); }
 
 .agent-vault-auth-banner,
 .agent-restart-banner,

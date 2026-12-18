@@ -204,10 +204,10 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
 
 .agent-project-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 6px;
-  padding: 5px 6px;
+  padding: 6px;
   border-radius: 6px;
 
   &:hover { background: rgba(255, 255, 255, 0.04); }
@@ -218,7 +218,7 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   background: none;
   border: none;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   min-width: 0;
   flex: 1;
@@ -238,7 +238,7 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
 }
 
 .agent-project-name {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: #cdd4e0;
   white-space: nowrap;
@@ -250,6 +250,7 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  margin-inline-start: auto;
   padding: 0 5px;
   height: 16px;
   border-radius: 4px;
@@ -265,7 +266,7 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   flex-shrink: 0;
 }
 
-.agent-project-cwd { font-size: 10.5px; color: var(--agent-ink-muted, #8b94a5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-project-cwd { font-size: 11px; color: var(--agent-ink-muted, #8b94a5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
 .agent-session-glyph { inline-size: 14px; flex: 0 0 14px; text-align: center; font-size: 11px; line-height: 1.5; &.is-running { color: var(--accent, #67c8ff); } &.is-awaiting_approval, &.is-paused { color: var(--agent-warn-ink); } &.is-error { color: var(--error, #f87171); } &.is-idle { color: var(--active, #34d399); } }
 .agent-session-copy { min-inline-size: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
 
@@ -274,8 +275,9 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   background: transparent;
   border: 1px solid transparent;
   border-radius: 4px;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
+  min-block-size: 24px;
   color: #8b94a5;
   cursor: pointer;
   flex-shrink: 0;
@@ -295,10 +297,10 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
 .agent-mcp-panel { display: flex; flex-direction: column; border-top: 1px solid rgba(255, 255, 255, 0.1); padding-top: 8px; margin-top: 6px; max-height: 250px; flex-shrink: 0; }
 .agent-mcp-panel.is-collapsed .agent-mcp-header-row { padding-bottom: 0; }
 .agent-mcp-header-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 2px 6px; flex-shrink: 0; }
-.agent-mcp-header { appearance: none; background: none; border: none; flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 0; color: #8b94a5; font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.05em; cursor: pointer; text-align: left; }
+.agent-mcp-header { appearance: none; background: none; border: none; flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 0; color: #8b94a5; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; cursor: pointer; text-align: left; }
 .agent-mcp-header:hover, .agent-mcp-refresh-btn:hover:not(:disabled) { color: #d8dee9; }
 .agent-mcp-header .agent-mcp-summary-pill { margin-left: auto; }
-.agent-mcp-refresh-btn { appearance: none; background: none; border: 1px solid transparent; border-radius: 5px; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; padding: 0; color: #8b94a5; font-size: 13px; line-height: 1; cursor: pointer; flex-shrink: 0; }
+.agent-mcp-refresh-btn { appearance: none; background: none; border: 1px solid transparent; border-radius: 5px; width: 24px; height: 24px; min-inline-size: 24px; min-block-size: 24px; display: inline-flex; align-items: center; justify-content: center; padding: 0; color: #8b94a5; font-size: 13px; line-height: 1; cursor: pointer; flex-shrink: 0; }
 .agent-mcp-refresh-btn:disabled { opacity: 0.65; cursor: default; }
 .agent-mcp-refresh-btn.is-reloading { animation: agent-mcp-spin 0.9s linear infinite; color: #7dd3fc; }
 @keyframes agent-mcp-spin { to { transform: rotate(360deg); } }
@@ -416,11 +418,16 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
 .agent-msg-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  opacity: 0.45;
+  gap: 2px;
+  padding: 2px 4px;
+  margin-inline-end: 4px;
+  border-radius: 999px;
+  background: var(--bg-elevated, #0e1014);
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  opacity: 0.65;
   transition: opacity 0.14s ease;
-  &.is-always-visible { opacity: 0.88; }
-  &.is-assistant-actions { margin-top: 6px; }
+  &.is-always-visible { opacity: 0.92; }
+  &.is-assistant-actions { margin-top: 6px; margin-inline-end: 0; }
 }
 
 .agent-user-turn-wrap:hover .agent-msg-actions,
@@ -434,10 +441,11 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
+  min-block-size: 24px;
   padding: 0;
-  border-radius: 6px;
+  border-radius: 999px;
   border: 1px solid transparent;
   background: transparent;
   color: #8b94a5;

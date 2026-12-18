@@ -120,9 +120,10 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     h("div", { className: "agent-workspace-picker-btns" }, browseBtn, mkdirBtn, applyBtn, mountVaultBtn)
   );
 
-  const busyHintEl = h("span", {
+  const busyHintEl = h("p", {
     id: "agent-ws-busy-hint",
-    className: "sr-only",
+    className: "agent-ws-busy-note",
+    hidden: true,
     text: "Stop the active turn before changing workspace.",
   });
 
@@ -417,8 +418,11 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     browseBtn.disabled = isBusy;
     mkdirBtn.disabled = isBusy;
     applyBtn.setAttribute("aria-disabled", isBusy ? "true" : "false");
-    if (isBusy && session) {
+    const showBusyNote = Boolean(isBusy && session);
+    busyHintEl.hidden = !showBusyNote;
+    if (showBusyNote) {
       applyBtn.setAttribute("aria-describedby", "agent-ws-busy-hint");
+      applyBtn.removeAttribute("title");
     } else {
       applyBtn.removeAttribute("aria-describedby");
     }

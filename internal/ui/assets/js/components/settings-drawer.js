@@ -27,7 +27,7 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
   const discardBtn = h("button", { id: "agent-settings-discard-btn", type: "button", className: "btn btn-danger btn-sm", "aria-describedby": "agent-settings-dirty-msg", text: "Discard" });
   const keepBtn = h("button", { id: "agent-settings-keep-btn", type: "button", className: "btn btn-sm", "aria-describedby": "agent-settings-dirty-msg", text: "Keep Editing" });
   const dirtyBarEl = h("div", { id: "agent-settings-dirty-bar", className: "agent-dirty-confirm", dataset: { visible: "false" }, inert: true }, dirtyMsgEl, discardBtn, keepBtn);
-  const saveBtn = h("button", { id: "agent-settings-save-btn", type: "submit", className: "btn btn-primary btn-sm", text: "Save Settings" });
+  const saveBtn = h("button", { id: "agent-settings-save-btn", type: "submit", className: "btn btn-primary btn-sm", text: "Save Agent Settings" });
 
   function announceLocal(msg, politeness = "polite") {
     liveEl.setAttribute("aria-live", politeness);
@@ -311,7 +311,7 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
     } finally {
       saving = false;
       saveBtn.removeAttribute("aria-disabled");
-      saveBtn.textContent = "Save Settings";
+      saveBtn.textContent = "Save Agent Settings";
     }
   };
   formEl.addEventListener("submit", onSubmit);
