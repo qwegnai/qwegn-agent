@@ -16,6 +16,7 @@ import { renderQuestionCard } from "./question-card.js";
 import { createQueueTray } from "./queue-tray.js";
 import { createSessionPanels } from "./session-panels.js";
 import { renderToolCard } from "./tool-card.js";
+import { renderInlineWarning } from "./warning-review.js";
 import {
   buildMessageActionsFooter, collectMediaAttachments, computeTurnDurationsByMsgId, createLiveTurnArticle,
   executeUndoLastTurn, formatTurnStatusText, handleSlashCommand, mountQuestionCards, patchLiveToolOutputs,
@@ -49,6 +50,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   const reasoningOpenById = new Set();
   const toolDetailsOpenById = new Set();
   const burstOpenKeys = new Set();
+  const warningOpenKeys = new Set();
   const lastToolStatusById = new Map();
   const isAutoCollapseTools = () => { try { return window.localStorage?.getItem("qwg.agent.autoCollapseSucceededTools") !== "false"; } catch (_) { return true; } };
 
@@ -380,7 +382,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       }
     }
     mountQuestionCards(nodes, state, renderQuestionCard, { rootEl: callbacks.rootEl, api, store, bridge, onSyncSession: callbacks.onSyncSession }, approvalCardCleanups, announcedQuestions);
-    for (const w of state.warnings) nodes.push(h("div", { className: "agent-inline-warning", role: "status" }, h("span", { "aria-hidden": "true", text: "⚠" }), ` ${w.code}: ${w.message}`));
+    for (const w of state.warnings) nodes.push(renderInlineWarning(w, warningOpenKeys));
     if (state.turnError) nodes.push(h("div", { className: "agent-inline-error", role: "alert" }, h("span", { "aria-hidden": "true", text: "✕" }), ` ${state.turnError.code}: ${state.turnError.message}`));
     replaceContent(historyHostEl, nodes);
   }
@@ -443,7 +445,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       syncDraftSession(state);
       updateComposerState(state);
       sessionPanels.update(state, reason);
-      if (reason === "init" || reason === "hydrate" || reason === "session" || reason === "queue") queueTray.update(state);
+      if (reason === "init" || reason === "hydrate" || reason === "session" || reason === "queue" || reason === "turn" || reason === "turn-end") queueTray.update(state);
       if (HISTORY_REASONS.has(reason) || reason === "projects" || reason === "catalog") {
         renderHistory(state);
         patchLiveTurnInPlace(state);

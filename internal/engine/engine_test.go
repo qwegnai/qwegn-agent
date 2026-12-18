@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -428,4 +429,149 @@ func TestSelectSkillsWire(t *testing.T) {
 	if !res.NeedsSkill || len(res.Selected) != 1 || res.Selected[0] != "metal-shaders" {
 		t.Fatalf("unexpected SelectSkills response: %+v", res)
 	}
+}
+
+func TestGuardBatch_NativeAndFallbackCaching(t *testing.T) {
+	t.Parallel()
+
+	t.Run("native batch endpoint succeeds in one request", func(t *testing.T) {
+		t.Parallel()
+		var batchCalls, singleCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ContentLength <= 0 || len(r.TransferEncoding) > 0 {
+				http.Error(w, "chunked not allowed", http.StatusNotImplemented)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/cognitive/guard/batch":
+				batchCalls.Add(1)
+				var req engine.GuardBatchRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				allow := "allow"
+				items := make([]engine.GuardResponse, len(req.Items))
+				for i, it := range req.Items {
+					if strings.Contains(it.Command, "rm -rf") {
+						items[i] = engine.GuardResponse{Decision: "deny", Confidence: 1.0, RedLineTriggered: true, Reason: "red line"}
+					} else {
+						items[i] = engine.GuardResponse{Decision: "allow", Confidence: 0.9, ModelDecision: &allow, Reason: it.Command}
+					}
+				}
+				_ = json.NewEncoder(w).Encode(engine.GuardBatchResponse{Items: items, LatencyMS: 5.0})
+			case "/v1/cognitive/guard":
+				singleCalls.Add(1)
+				http.NotFound(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client, err := engine.NewClient(srv.URL, "", engine.WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		res, err := client.GuardBatch(t.Context(), []engine.GuardRequest{
+			{Command: "git status"},
+			{Command: "rm -rf /"},
+			{Command: "git diff"},
+		})
+		if err != nil {
+			t.Fatalf("GuardBatch: %v", err)
+		}
+		if len(res) != 3 || res[0].Reason != "git status" || res[1].Decision != "deny" || res[2].Reason != "git diff" {
+			t.Fatalf("unexpected batch response: %+v", res)
+		}
+		if batchCalls.Load() != 1 || singleCalls.Load() != 0 {
+			t.Fatalf("calls batch=%d single=%d, want 1/0", batchCalls.Load(), singleCalls.Load())
+		}
+	})
+
+	t.Run("404 caches unsupported flag and falls back to concurrent single guard", func(t *testing.T) {
+		t.Parallel()
+		var batchCalls, singleCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/cognitive/guard/batch":
+				batchCalls.Add(1)
+				http.NotFound(w, r)
+			case "/v1/cognitive/guard":
+				singleCalls.Add(1)
+				var req engine.GuardRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				allow := "allow"
+				_ = json.NewEncoder(w).Encode(engine.GuardResponse{
+					Decision:      "allow",
+					Confidence:    0.92,
+					ModelDecision: &allow,
+					Reason:        req.Command,
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client, err := engine.NewClient(srv.URL, "", engine.WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		reqs := []engine.GuardRequest{{Command: "ls"}, {Command: "pwd"}}
+		first, err := client.GuardBatch(t.Context(), reqs)
+		if err != nil {
+			t.Fatalf("first GuardBatch: %v", err)
+		}
+		if len(first) != 2 || first[0].Reason != "ls" || first[1].Reason != "pwd" {
+			t.Fatalf("unexpected first fallback response: %+v", first)
+		}
+		second, err := client.GuardBatch(t.Context(), reqs)
+		if err != nil {
+			t.Fatalf("second GuardBatch: %v", err)
+		}
+		if len(second) != 2 || second[0].Reason != "ls" || second[1].Reason != "pwd" {
+			t.Fatalf("unexpected second fallback response: %+v", second)
+		}
+		if batchCalls.Load() != 1 || singleCalls.Load() != 4 {
+			t.Fatalf("calls batch=%d single=%d, want 1/4", batchCalls.Load(), singleCalls.Load())
+		}
+	})
+
+	t.Run("500 error fails fast without retrying single guard", func(t *testing.T) {
+		t.Parallel()
+		var batchCalls, singleCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/cognitive/guard/batch" {
+				batchCalls.Add(1)
+				http.Error(w, `{"error":{"message":"boom"}}`, http.StatusInternalServerError)
+				return
+			}
+			singleCalls.Add(1)
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		client, err := engine.NewClient(srv.URL, "", engine.WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		if _, err := client.GuardBatch(t.Context(), []engine.GuardRequest{{Command: "ls"}, {Command: "pwd"}}); err == nil {
+			t.Fatal("expected error on HTTP 500")
+		}
+		if batchCalls.Load() != 1 || singleCalls.Load() != 0 {
+			t.Fatalf("calls batch=%d single=%d, want 1/0", batchCalls.Load(), singleCalls.Load())
+		}
+	})
 }

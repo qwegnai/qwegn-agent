@@ -70,6 +70,7 @@ type EvalResult struct {
 	GuardReason           string
 	GuardRedLine          bool
 	GuardDegraded         bool
+	ConcurrencySafe       bool // True when a dynamic invocation (e.g. AST-simple read-only run_shell) may run in parallel.
 }
 
 // Option configures an Evaluator.
@@ -313,6 +314,16 @@ func buildDownloadTargets(destPath, rawURL, host string) []string {
 }
 
 func (e *Evaluator) evaluateOtherTool(ctx context.Context, mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
+	if res, handled := evaluateOtherToolStatic(settings, req); handled {
+		return res
+	}
+	if isExternalMCPTool(req.ToolName) && e.decisionStatus != nil && !e.isDecisionLoaded(ctx) {
+		return externalMCPDecisionUnloadedResult(req.ToolName)
+	}
+	return finishOtherMutatingTool(mode, req)
+}
+
+func evaluateOtherToolStatic(settings config.Settings, req EvalRequest) (EvalResult, bool) {
 	if hit := matchToolRuleSet(settings.Locked.ToolRules.Deny, req.ToolName, nil); hit != "" {
 		return EvalResult{
 			Decision:          DecisionDeny,
@@ -320,10 +331,10 @@ func (e *Evaluator) evaluateOtherTool(ctx context.Context, mode config.ApprovalM
 			ErrorCode:         "POLICY_DENIED",
 			CanApproveSession: false,
 			GuardVerdict:      "skipped",
-		}
+		}, true
 	}
 	if denied, blocked := checkBrowserURLPolicy(settings, req.ToolName, req.ArgsJSON, req.TargetURL); blocked {
-		return denied
+		return denied, true
 	}
 	if hit := matchToolRuleSet(settings.Locked.ToolRules.Ask, req.ToolName, nil); hit != "" {
 		return EvalResult{
@@ -331,26 +342,31 @@ func (e *Evaluator) evaluateOtherTool(ctx context.Context, mode config.ApprovalM
 			Reason:            fmt.Sprintf("tool %q matched ask rule %q", req.ToolName, hit),
 			CanApproveSession: false,
 			GuardVerdict:      "skipped",
-		}
+		}, true
 	}
 	if !req.Mutating {
 		return EvalResult{
 			Decision:     DecisionAllow,
 			Reason:       "non-mutating tool allowed",
 			GuardVerdict: "skipped",
-		}
+		}, true
 	}
-	if isExternalMCPTool(req.ToolName) && e.decisionStatus != nil && !e.isDecisionLoaded(ctx) {
-		return EvalResult{
-			Decision:              DecisionAsk,
-			Reason:                fmt.Sprintf("external MCP tool %q runs outside Seatbelt and requires approval while the Decision Model is not loaded", req.ToolName),
-			CanApproveSession:     false,
-			SandboxFallbackCode:   SandboxFallbackNoDecision,
-			SandboxFallbackReason: "Decision Model is not loaded; external MCP actuation requires interactive approval.",
-			GuardVerdict:          "confirm",
-			GuardDegraded:         true,
-		}
+	return EvalResult{}, false
+}
+
+func externalMCPDecisionUnloadedResult(toolName string) EvalResult {
+	return EvalResult{
+		Decision:              DecisionAsk,
+		Reason:                fmt.Sprintf("external MCP tool %q runs outside Seatbelt and requires approval while the Decision Model is not loaded", toolName),
+		CanApproveSession:     false,
+		SandboxFallbackCode:   SandboxFallbackNoDecision,
+		SandboxFallbackReason: "Decision Model is not loaded; external MCP actuation requires interactive approval.",
+		GuardVerdict:          "confirm",
+		GuardDegraded:         true,
 	}
+}
+
+func finishOtherMutatingTool(mode config.ApprovalMode, req EvalRequest) EvalResult {
 	if mode == config.ModeAuto {
 		return EvalResult{Decision: DecisionAllow, Reason: "auto mode", GuardVerdict: "skipped"}
 	}
@@ -627,11 +643,13 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 		return denied, nil
 	}
 
+	concurrencySafe := parsed.Simple && IsReadOnlyShellCommand(parsed)
 	wantsUnsandboxed := !settings.Ergonomic.SandboxEnabled
 	diskBlockedUnsandboxed := wantsUnsandboxed && !settings.Locked.AllowUnsandboxedExec
 	explicitAsk := matchShellRuleSet(settings.Locked.ToolRules.Ask, req.Command, parsed)
 	if !wantsUnsandboxed && mode == config.ModeSandboxAuto && explicitAsk == "" && parsed.Simple {
 		if allowed, ok := checkShellFastAllow(settings.Locked.ToolRules.Allow, req.SessionAllowRules, parsed.Canonical); ok {
+			allowed.ConcurrencySafe = concurrencySafe
 			return allowed, nil
 		}
 	}
@@ -642,6 +660,7 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 	if res.Decision != DecisionDeny {
 		applySandboxGateToResult(&res, wantsUnsandboxed, diskBlockedUnsandboxed, rail)
 	}
+	res.ConcurrencySafe = concurrencySafe
 	return res, nil
 }
 
@@ -823,6 +842,10 @@ func (e *Evaluator) callGuardWithRail(ctx context.Context, command, realHome str
 		}
 	}
 
+	return guardResponseToEvalResult(resp)
+}
+
+func guardResponseToEvalResult(resp engine.GuardResponse) EvalResult {
 	degraded := resp.IsDegraded()
 	verdict := strings.ToLower(strings.TrimSpace(resp.Decision))
 	switch verdict {

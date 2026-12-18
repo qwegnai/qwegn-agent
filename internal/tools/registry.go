@@ -19,6 +19,7 @@ type Tool interface {
 	ServerName() string
 	Definition() engine.ToolDef
 	Mutating() bool
+	ConcurrencySafe(args json.RawMessage) bool
 	Execute(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error)
 }
 
@@ -45,10 +46,11 @@ type Registry struct {
 }
 
 type builtinTool struct {
-	name     string
-	mutating bool
-	def      engine.ToolDef
-	fn       func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error)
+	name            string
+	mutating        bool
+	concurrencySafe bool
+	def             engine.ToolDef
+	fn              func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error)
 }
 
 func (b *builtinTool) Name() string               { return b.name }
@@ -56,6 +58,10 @@ func (b *builtinTool) Source() store.ToolSource   { return store.ToolSourceBuilt
 func (b *builtinTool) ServerName() string         { return "builtin" }
 func (b *builtinTool) Definition() engine.ToolDef { return b.def }
 func (b *builtinTool) Mutating() bool             { return b.mutating }
+func (b *builtinTool) ConcurrencySafe(_ json.RawMessage) bool {
+	return b.concurrencySafe
+}
+
 func (b *builtinTool) Execute(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
 	return b.fn(ctx, env, args)
 }
@@ -64,18 +70,20 @@ func (b *builtinTool) Execute(ctx context.Context, env ExecEnv, args json.RawMes
 func NewRegistry(deps RegistryDeps) (*Registry, error) {
 	list := []Tool{
 		&builtinTool{
-			name:     "read_file",
-			mutating: false,
-			def:      readFileToolDef(),
+			name:            "read_file",
+			mutating:        false,
+			concurrencySafe: true,
+			def:             readFileToolDef(),
 			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
 				return executeReadFile(ctx, env, deps.Blobs, args)
 			},
 		},
 		&builtinTool{
-			name:     "search_files",
-			mutating: false,
-			def:      searchFilesToolDef(),
-			fn:       executeSearchFiles,
+			name:            "search_files",
+			mutating:        false,
+			concurrencySafe: true,
+			def:             searchFilesToolDef(),
+			fn:              executeSearchFiles,
 		},
 		&builtinTool{
 			name:     "edit_file",
@@ -156,17 +164,19 @@ func NewRegistry(deps RegistryDeps) (*Registry, error) {
 func buildWebTools(rt *webRuntime) []Tool {
 	return []Tool{
 		&builtinTool{
-			name:     "web_search",
-			mutating: false,
-			def:      webSearchToolDef(),
+			name:            "web_search",
+			mutating:        false,
+			concurrencySafe: true,
+			def:             webSearchToolDef(),
 			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
 				return executeWebSearch(ctx, env, rt, args)
 			},
 		},
 		&builtinTool{
-			name:     "web_fetch",
-			mutating: false,
-			def:      webFetchToolDef(),
+			name:            "web_fetch",
+			mutating:        false,
+			concurrencySafe: true,
+			def:             webFetchToolDef(),
 			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
 				return executeWebFetch(ctx, env, rt, args)
 			},
@@ -248,24 +258,44 @@ func (r *Registry) Get(name string) (Tool, bool) {
 
 // Execute runs the named tool, screens untrusted external outputs, and applies the two-tier output budget.
 func (r *Registry) Execute(ctx context.Context, env ExecEnv, name string, args json.RawMessage) (BudgetedOutput, error) {
-	tool, ok := r.Get(name)
-	if !ok {
-		return BudgetedOutput{}, fmt.Errorf("%w: %s", ErrUnknownTool, name)
+	out, execErr := r.ExecuteRaw(ctx, env, name, args)
+	if errorsIsUnknownTool(execErr) {
+		return BudgetedOutput{}, execErr
 	}
-
-	out, execErr := tool.Execute(ctx, env, args)
 	raw := out.Raw
 	screened := false
+	var filteredChunks []FilteredInjectionChunk
 	if out.FromExternal && r.screener != nil && len(raw) > 0 {
-		raw, screened = screenExternalOutput(ctx, r.screener, name, env.UserGoal, raw)
+		raw, screened, filteredChunks = screenExternalOutputDetailed(ctx, r.screener, name, env.UserGoal, raw)
 	}
+	result, budgetErr := r.budgetToolOutput(ctx, out, raw, screened, filteredChunks)
+	if budgetErr != nil {
+		return BudgetedOutput{}, budgetErr
+	}
+	return result, execErr
+}
 
+// ExecuteRaw runs the named tool without screening or output budgeting so callers can batch-screen parallel outputs.
+func (r *Registry) ExecuteRaw(ctx context.Context, env ExecEnv, name string, args json.RawMessage) (Output, error) {
+	tool, ok := r.Get(name)
+	if !ok {
+		return Output{}, fmt.Errorf("%w: %s", ErrUnknownTool, name)
+	}
+	return tool.Execute(ctx, env, args)
+}
+
+func (r *Registry) budgetToolOutput(
+	ctx context.Context,
+	out Output,
+	raw []byte,
+	screened bool,
+	filteredChunks []FilteredInjectionChunk,
+) (BudgetedOutput, error) {
 	inline, excerpt, blobID, truncated, budgetErr := BudgetOutput(ctx, raw, r.blobs)
 	if budgetErr != nil {
 		return BudgetedOutput{}, budgetErr
 	}
-
-	result := BudgetedOutput{
+	return BudgetedOutput{
 		OutputInline:      inline,
 		OutputBlobID:      blobID,
 		OutputBytes:       int64(len(raw)),
@@ -275,9 +305,9 @@ func (r *Registry) Execute(ctx context.Context, env ExecEnv, name string, args j
 		ErrorCode:         out.ErrorCode,
 		Edit:              out.Edit,
 		InjectionScreened: screened,
+		FilteredChunks:    filteredChunks,
 		VaultDenied:       out.VaultDenied,
-	}
-	return result, execErr
+	}, nil
 }
 
 func readFileToolDef() engine.ToolDef {

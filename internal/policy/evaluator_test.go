@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
@@ -452,6 +453,157 @@ func TestEvaluator_WebAndDownloadTools(t *testing.T) {
 					t.Errorf("mode=%s tool=%s got (%+v, %v), want DecisionAllow", mode, tool, res, err)
 				}
 			}
+		}
+	})
+}
+
+type stubBatchGuard struct {
+	batchCalls  atomic.Int32
+	singleCalls atomic.Int32
+	resp        engine.GuardResponse
+}
+
+func (g *stubBatchGuard) Guard(_ context.Context, _ engine.GuardRequest) (engine.GuardResponse, error) {
+	g.singleCalls.Add(1)
+	return g.resp, nil
+}
+
+func (g *stubBatchGuard) GuardBatch(_ context.Context, reqs []engine.GuardRequest) ([]engine.GuardResponse, error) {
+	g.batchCalls.Add(1)
+	out := make([]engine.GuardResponse, len(reqs))
+	for i := range reqs {
+		out[i] = g.resp
+	}
+	return out, nil
+}
+
+type syncSingleGuard struct {
+	calls atomic.Int32
+	resp  engine.GuardResponse
+}
+
+func (g *syncSingleGuard) Guard(_ context.Context, _ engine.GuardRequest) (engine.GuardResponse, error) {
+	g.calls.Add(1)
+	return g.resp, nil
+}
+
+type countingDecisionStatus struct {
+	calls  atomic.Int32
+	loaded bool
+}
+
+func (c *countingDecisionStatus) DecisionStatus(_ context.Context) (engine.DecisionStatus, error) {
+	c.calls.Add(1)
+	return engine.DecisionStatus{Loaded: c.loaded}, nil
+}
+
+func TestEvaluateBatch_BatchGuardAndUnloadedFallback(t *testing.T) {
+	t.Parallel()
+
+	allow := "allow"
+	s := config.DefaultSettings("/tmp/settings.json")
+	s.Locked.ToolRules.Allow = nil
+
+	t.Run("batch guard called once for multiple run_shell calls", func(t *testing.T) {
+		t.Parallel()
+		bg := &stubBatchGuard{resp: engine.GuardResponse{Decision: "allow", Confidence: 0.95, ModelDecision: &allow}}
+		ds := &countingDecisionStatus{loaded: true}
+		eval, err := NewEvaluator(stubSettings{s: s}, bg, WithDecisionStatus(ds))
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		res, err := eval.EvaluateBatch(t.Context(), []EvalRequest{
+			{Mode: config.ModeSandboxAuto, ToolName: "read_file", Mutating: false},
+			{Mode: config.ModeSandboxAuto, ToolName: "run_shell", Mutating: true, Command: "git status"},
+			{Mode: config.ModeSandboxAuto, ToolName: "run_shell", Mutating: true, Command: "git diff"},
+			{Mode: config.ModeSandboxAuto, ToolName: "run_shell", Mutating: true, Command: "go test ./..."},
+		})
+		if err != nil {
+			t.Fatalf("EvaluateBatch: %v", err)
+		}
+		if len(res) != 4 {
+			t.Fatalf("len(res) = %d, want 4", len(res))
+		}
+		if bg.batchCalls.Load() != 1 || bg.singleCalls.Load() != 0 {
+			t.Fatalf("guard calls batch=%d single=%d, want 1/0", bg.batchCalls.Load(), bg.singleCalls.Load())
+		}
+		if ds.calls.Load() != 1 {
+			t.Fatalf("DecisionStatus calls = %d, want 1", ds.calls.Load())
+		}
+		if !res[1].ConcurrencySafe || !res[2].ConcurrencySafe || res[3].ConcurrencySafe {
+			t.Fatalf("unexpected ConcurrencySafe flags: %v, %v, %v", res[1].ConcurrencySafe, res[2].ConcurrencySafe, res[3].ConcurrencySafe)
+		}
+		for i := range 4 {
+			if res[i].Decision != DecisionAllow {
+				t.Errorf("res[%d].Decision = %v, want DecisionAllow", i, res[i].Decision)
+			}
+		}
+	})
+
+	t.Run("single guard client fans out concurrently", func(t *testing.T) {
+		t.Parallel()
+		sg := &syncSingleGuard{resp: engine.GuardResponse{Decision: "allow", Confidence: 0.91, ModelDecision: &allow}}
+		eval, err := NewEvaluator(stubSettings{s: s}, sg)
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		res, err := eval.EvaluateBatch(t.Context(), []EvalRequest{
+			{Mode: config.ModeSandboxAuto, ToolName: "run_shell", Mutating: true, Command: "ls"},
+			{Mode: config.ModeSandboxAuto, ToolName: "run_shell", Mutating: true, Command: "pwd"},
+		})
+		if err != nil {
+			t.Fatalf("EvaluateBatch: %v", err)
+		}
+		if sg.calls.Load() != 2 {
+			t.Fatalf("single guard calls = %d, want 2", sg.calls.Load())
+		}
+		if res[0].Decision != DecisionAllow || res[1].Decision != DecisionAllow || !res[0].ConcurrencySafe || !res[1].ConcurrencySafe {
+			t.Fatalf("unexpected fanout results: %+v", res)
+		}
+	})
+
+	t.Run("unloaded decision model skips guard and applies fail-closed fallbacks", func(t *testing.T) {
+		t.Parallel()
+		bg := &stubBatchGuard{resp: engine.GuardResponse{Decision: "allow", Confidence: 0.99, ModelDecision: &allow}}
+		ds := &countingDecisionStatus{loaded: false}
+		eval, err := NewEvaluator(stubSettings{s: s}, bg, WithDecisionStatus(ds))
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		res, err := eval.EvaluateBatch(t.Context(), []EvalRequest{
+			{Mode: config.ModeSandboxAuto, ToolName: "read_file", Mutating: false},
+			{Mode: config.ModeSandboxAuto, ToolName: "call_mcp_tool", Mutating: true},
+			{Mode: config.ModeSandboxAuto, ToolName: "run_shell", Mutating: true, Command: "git status"},
+			{Mode: config.ModeSandboxAuto, Autopilot: true, ToolName: "run_shell", Mutating: true, Command: "echo ok"},
+			{Mode: config.ModeSandboxAuto, Autopilot: true, ToolName: "run_shell", Mutating: true, Command: "git push origin main"},
+			{Mode: config.ModeSandboxAuto, Autopilot: true, ToolName: "run_shell", Mutating: true, Command: "/usr/bin/sudo ls"},
+		})
+		if err != nil {
+			t.Fatalf("EvaluateBatch: %v", err)
+		}
+		if ds.calls.Load() != 1 {
+			t.Fatalf("DecisionStatus calls = %d, want 1", ds.calls.Load())
+		}
+		if bg.batchCalls.Load() != 0 || bg.singleCalls.Load() != 0 {
+			t.Fatalf("expected 0 guard calls when unloaded, got batch=%d single=%d", bg.batchCalls.Load(), bg.singleCalls.Load())
+		}
+		if res[0].Decision != DecisionAllow {
+			t.Errorf("read_file got %v, want Allow", res[0].Decision)
+		}
+		if res[1].Decision != DecisionAsk || res[1].SandboxFallbackCode != SandboxFallbackNoDecision {
+			t.Errorf("external MCP got %+v, want Ask + SandboxFallbackNoDecision", res[1])
+		}
+		if res[2].Decision != DecisionAsk || !res[2].GuardDegraded {
+			t.Errorf("non-autopilot run_shell got %+v, want Ask + GuardDegraded", res[2])
+		}
+		if res[3].Decision != DecisionAllow || !res[3].GuardDegraded {
+			t.Errorf("autopilot ordinary Seatbelt run_shell got %+v, want Allow + GuardDegraded", res[3])
+		}
+		if res[4].Decision != DecisionAsk {
+			t.Errorf("autopilot git push got %+v, want Ask", res[4])
+		}
+		if res[5].Decision != DecisionDeny || !res[5].GuardRedLine {
+			t.Errorf("autopilot /usr/bin/sudo got %+v, want Deny + GuardRedLine", res[5])
 		}
 	})
 }

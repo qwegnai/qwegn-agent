@@ -114,3 +114,74 @@ func TestMatchShellGlob(t *testing.T) {
 		t.Errorf("exact rule must not match extra flags")
 	}
 }
+
+func TestIsReadOnlyShellCommand(t *testing.T) {
+	t.Parallel()
+
+	readOnly := []string{
+		"ls -la",
+		"cat README.md",
+		"head -n 20 go.mod",
+		"tail -n 10 go.mod",
+		"wc -l internal/loop/turn.go",
+		"pwd",
+		"rg foo internal/",
+		"grep -rn bar .",
+		"git status",
+		"git --no-pager -C sub diff",
+		"git log -n 5 --oneline",
+		"git branch --show-current",
+		"git branch -a -v",
+		"git tag -l",
+		"git remote -v",
+		"go version",
+		"go doc fmt.Println",
+		"go list ./...",
+		"go env GOPATH",
+	}
+	for _, cmd := range readOnly {
+		t.Run("safe/"+cmd, func(t *testing.T) {
+			t.Parallel()
+			parsed, err := ParseShellCommand(cmd)
+			if err != nil {
+				t.Fatalf("ParseShellCommand(%q): %v", cmd, err)
+			}
+			if !IsReadOnlyShellCommand(parsed) {
+				t.Errorf("expected IsReadOnlyShellCommand(%q) == true", cmd)
+			}
+		})
+	}
+
+	unsafe := []string{
+		"git status | cat",
+		"ls > out.txt",
+		"ls && pwd",
+		"git commit -m hi",
+		"git branch -D feature",
+		"git tag v1.0",
+		"git remote add origin https://example.com",
+		"git -c core.fsmonitor=evil status",
+		"go test ./...",
+		"go build ./...",
+		"go env -w GOPROXY=off",
+		"go env -u GOPROXY",
+		"find . -exec rm {} +",
+		"awk '{print $1}' foo",
+		"sed -i 's/a/b/' foo",
+		"rm foo",
+		"rm -rf /",
+		"cat ~/.ssh/id_rsa",
+	}
+	for _, cmd := range unsafe {
+		t.Run("unsafe/"+cmd, func(t *testing.T) {
+			t.Parallel()
+			parsed, err := ParseShellCommand(cmd)
+			if err != nil {
+				t.Fatalf("ParseShellCommand(%q): %v", cmd, err)
+			}
+			if IsReadOnlyShellCommand(parsed) {
+				t.Errorf("expected IsReadOnlyShellCommand(%q) == false", cmd)
+			}
+		})
+	}
+}

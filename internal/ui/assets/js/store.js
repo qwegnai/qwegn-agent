@@ -160,7 +160,7 @@ export function createAgentStore() {
     }
     state.warnings = [
       ...state.warnings.slice(-(MAX_WARNINGS - 1)),
-      { code, message: data.message || code, ts: data.ts || new Date().toISOString() },
+      { code, message: data.message || code, details: data.details || null, ts: data.ts || new Date().toISOString() },
     ];
     emit("warning");
   }

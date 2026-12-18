@@ -28,9 +28,10 @@ func searchMCPToolsDef() engine.ToolDef {
 
 func newSearchMCPTool(searcher MCPSearcher) Tool {
 	return &builtinTool{
-		name:     "search_mcp_tools",
-		mutating: false,
-		def:      searchMCPToolsDef(),
+		name:            "search_mcp_tools",
+		mutating:        false,
+		concurrencySafe: true,
+		def:             searchMCPToolsDef(),
 		fn: func(ctx context.Context, _ ExecEnv, args json.RawMessage) (Output, error) {
 			return executeSearchMCPTools(ctx, searcher, args)
 		},

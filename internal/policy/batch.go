@@ -1,0 +1,331 @@
+package policy
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
+	"github.com/qwegnai/qwegn-agent/internal/engine"
+)
+
+const maxPolicyGuardConcurrency = 4
+
+// BatchGuardClient is optionally implemented by GuardClient backends supporting batched guard screening.
+type BatchGuardClient interface {
+	GuardBatch(ctx context.Context, reqs []engine.GuardRequest) ([]engine.GuardResponse, error)
+}
+
+type pendingShellEval struct {
+	index            int
+	req              EvalRequest
+	mode             config.ApprovalMode
+	realHome         string
+	parsed           ParsedShell
+	explicitAsk      string
+	wantsUnsandboxed bool
+	diskBlocked      bool
+	rail             float64
+	concurrencySafe  bool
+}
+
+type pendingExtMCPEval struct {
+	index int
+	req   EvalRequest
+	mode  config.ApprovalMode
+}
+
+type batchEvalState struct {
+	settings      config.Settings
+	results       []EvalResult
+	shellPending  []pendingShellEval
+	extMCPPending []pendingExtMCPEval
+}
+
+// EvaluateBatch authorizes multiple tool invocations, probing Decision Model readiness once
+// and batch-screening any run_shell calls that require qwg_guard.
+func (e *Evaluator) EvaluateBatch(ctx context.Context, reqs []EvalRequest) ([]EvalResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	if len(reqs) == 1 {
+		res, err := e.Evaluate(ctx, reqs[0])
+		if err != nil {
+			return nil, err
+		}
+		return []EvalResult{res}, nil
+	}
+
+	state := &batchEvalState{
+		settings: e.settings.Get(),
+		results:  make([]EvalResult, len(reqs)),
+	}
+	for i, req := range reqs {
+		if err := e.classifyBatchItem(state, i, req); err != nil {
+			return nil, err
+		}
+	}
+
+	decisionChecked := false
+	decisionLoaded := false
+	if e.decisionStatus != nil && (len(state.extMCPPending) > 0 || len(state.shellPending) > 0) {
+		decisionChecked = true
+		decisionLoaded = e.isDecisionLoaded(ctx)
+	}
+
+	resolvePendingExtMCP(state, decisionChecked, decisionLoaded)
+	e.resolvePendingShells(ctx, state, decisionChecked, decisionLoaded)
+	return state.results, nil
+}
+
+func (e *Evaluator) resolveEffectiveMode(settings config.Settings, mode config.ApprovalMode) config.ApprovalMode {
+	if !mode.Valid() {
+		mode = settings.Ergonomic.DefaultApprovalMode
+	}
+	if mode == config.ModeAuto && !settings.Locked.AllowAutoMode {
+		return config.ModeAsk
+	}
+	return mode
+}
+
+func (e *Evaluator) classifyBatchItem(state *batchEvalState, idx int, req EvalRequest) error {
+	mode := e.resolveEffectiveMode(state.settings, req.Mode)
+	if res, handled := evaluatePreModeReadOnly(mode, state.settings, req); handled {
+		state.results[idx] = res
+		return nil
+	}
+	if mode == config.ModeReadOnly {
+		state.results[idx] = EvalResult{
+			Decision:     DecisionDeny,
+			Reason:       fmt.Sprintf("tool %q denied in read-only mode", req.ToolName),
+			ErrorCode:    "READ_ONLY_MODE",
+			GuardVerdict: "skipped",
+		}
+		return nil
+	}
+
+	switch req.ToolName {
+	case "edit_file":
+		state.results[idx] = e.evaluateEditFile(mode, state.settings, req)
+	case "download_file":
+		state.results[idx] = evaluateDownloadFile(mode, state.settings, req)
+	case "qwg_vault_mount":
+		state.results[idx] = e.evaluateVaultMount(mode, state.settings, req)
+	case "run_shell":
+		return e.classifyBatchShell(state, idx, mode, req)
+	default:
+		classifyBatchOther(state, idx, mode, req)
+	}
+	return nil
+}
+
+func classifyBatchOther(state *batchEvalState, idx int, mode config.ApprovalMode, req EvalRequest) {
+	if res, handled := evaluateOtherToolStatic(state.settings, req); handled {
+		state.results[idx] = res
+		return
+	}
+	if isExternalMCPTool(req.ToolName) {
+		state.extMCPPending = append(state.extMCPPending, pendingExtMCPEval{
+			index: idx,
+			req:   req,
+			mode:  mode,
+		})
+		return
+	}
+	state.results[idx] = finishOtherMutatingTool(mode, req)
+}
+
+func (e *Evaluator) classifyBatchShell(state *batchEvalState, idx int, mode config.ApprovalMode, req EvalRequest) error {
+	if strings.TrimSpace(req.Command) == "" {
+		state.results[idx] = EvalResult{
+			Decision:     DecisionDeny,
+			Reason:       "empty shell command",
+			ErrorCode:    "POLICY_DENIED",
+			GuardVerdict: "deny",
+		}
+		return nil
+	}
+	realHome := req.RealHomeDir
+	if realHome == "" {
+		realHome, _ = os.UserHomeDir()
+	}
+
+	parsed, err := ParseShellCommandWithHome(req.Command, realHome)
+	if err != nil {
+		return err
+	}
+	if denied, ok := checkShellStaticDenies(state.settings.Locked.ToolRules.Deny, req.Command, parsed); ok {
+		state.results[idx] = denied
+		return nil
+	}
+
+	concurrencySafe := parsed.Simple && IsReadOnlyShellCommand(parsed)
+	wantsUnsandboxed := !state.settings.Ergonomic.SandboxEnabled
+	diskBlocked := wantsUnsandboxed && !state.settings.Locked.AllowUnsandboxedExec
+	explicitAsk := matchShellRuleSet(state.settings.Locked.ToolRules.Ask, req.Command, parsed)
+	if !wantsUnsandboxed && mode == config.ModeSandboxAuto && explicitAsk == "" && parsed.Simple {
+		if allowed, ok := checkShellFastAllow(state.settings.Locked.ToolRules.Allow, req.SessionAllowRules, parsed.Canonical); ok {
+			allowed.ConcurrencySafe = concurrencySafe
+			state.results[idx] = allowed
+			return nil
+		}
+	}
+
+	state.shellPending = append(state.shellPending, pendingShellEval{
+		index:            idx,
+		req:              req,
+		mode:             mode,
+		realHome:         realHome,
+		parsed:           parsed,
+		explicitAsk:      explicitAsk,
+		wantsUnsandboxed: wantsUnsandboxed,
+		diskBlocked:      diskBlocked,
+		rail:             e.effectiveShellRail(wantsUnsandboxed, diskBlocked),
+		concurrencySafe:  concurrencySafe,
+	})
+	return nil
+}
+
+func resolvePendingExtMCP(state *batchEvalState, decisionChecked, decisionLoaded bool) {
+	for _, p := range state.extMCPPending {
+		if decisionChecked && !decisionLoaded {
+			state.results[p.index] = externalMCPDecisionUnloadedResult(p.req.ToolName)
+			continue
+		}
+		state.results[p.index] = finishOtherMutatingTool(p.mode, p.req)
+	}
+}
+
+func (e *Evaluator) resolvePendingShells(ctx context.Context, state *batchEvalState, decisionChecked, decisionLoaded bool) {
+	pending := state.shellPending
+	if len(pending) == 0 {
+		return
+	}
+
+	if decisionChecked && !decisionLoaded {
+		for _, p := range pending {
+			state.results[p.index] = e.finalizeUnloadedShell(p)
+		}
+		return
+	}
+	if e.guard == nil {
+		for _, p := range pending {
+			guardRes := EvalResult{
+				GuardVerdict:  "confirm",
+				GuardReason:   "guard client not configured; fail-closed confirm",
+				GuardDegraded: true,
+			}
+			state.results[p.index] = e.finalizePendingShell(p, guardRes)
+		}
+		return
+	}
+
+	guardReqs := make([]engine.GuardRequest, len(pending))
+	for i, p := range pending {
+		guardReqs[i] = engine.GuardRequest{
+			Command:       p.req.Command,
+			ActingRail:    p.rail,
+			ExtraRedLines: DefaultExtraRedLines(p.realHome),
+		}
+	}
+	guardResults := e.callGuardBatch(ctx, guardReqs)
+	for i, p := range pending {
+		state.results[p.index] = e.finalizePendingShell(p, guardResults[i])
+	}
+}
+
+func (e *Evaluator) finalizeUnloadedShell(p pendingShellEval) EvalResult {
+	if hit := MatchExtraRedLine(p.req.Command, p.realHome); hit != "" {
+		return EvalResult{
+			Decision:          DecisionDeny,
+			Reason:            fmt.Sprintf("shell command blocked by hard red-line: %s", hit),
+			ErrorCode:         "GUARD_DENIED",
+			CanApproveSession: false,
+			GuardVerdict:      "deny",
+			GuardReason:       hit,
+			GuardRedLine:      true,
+		}
+	}
+	guardRes := EvalResult{
+		GuardVerdict:  "confirm",
+		GuardReason:   "decision model not loaded; failing closed to local policy",
+		GuardDegraded: true,
+	}
+	return e.finalizePendingShell(p, guardRes)
+}
+
+func (e *Evaluator) finalizePendingShell(p pendingShellEval, guardRes EvalResult) EvalResult {
+	res := e.finalizeShellDecision(p.mode, p.req.Autopilot, p.explicitAsk, p.req.Command, p.parsed, p.req.SessionAllowRules, guardRes, p.rail)
+	if res.Decision != DecisionDeny {
+		applySandboxGateToResult(&res, p.wantsUnsandboxed, p.diskBlocked, p.rail)
+	}
+	res.ConcurrencySafe = p.concurrencySafe
+	return res
+}
+
+func (e *Evaluator) callGuardBatch(ctx context.Context, reqs []engine.GuardRequest) []EvalResult {
+	if bg, ok := e.guard.(BatchGuardClient); ok {
+		resps, err := bg.GuardBatch(ctx, reqs)
+		if err == nil && len(resps) == len(reqs) {
+			out := make([]EvalResult, len(resps))
+			for i, r := range resps {
+				out[i] = guardResponseToEvalResult(r)
+			}
+			return out
+		}
+		if err != nil {
+			out := make([]EvalResult, len(reqs))
+			for i := range reqs {
+				out[i] = EvalResult{
+					GuardVerdict:  "confirm",
+					GuardReason:   fmt.Sprintf("qwg_guard unavailable (%v); fail-closed confirm", err),
+					GuardDegraded: true,
+				}
+			}
+			return out
+		}
+	}
+
+	return e.fanOutSingleGuard(ctx, reqs)
+}
+
+func (e *Evaluator) fanOutSingleGuard(ctx context.Context, reqs []engine.GuardRequest) []EvalResult {
+	out := make([]EvalResult, len(reqs))
+	sem := make(chan struct{}, maxPolicyGuardConcurrency)
+	var wg sync.WaitGroup
+
+	for i, req := range reqs {
+		wg.Add(1)
+		go func(idx int, r engine.GuardRequest) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				out[idx] = EvalResult{
+					GuardVerdict:  "confirm",
+					GuardReason:   fmt.Sprintf("qwg_guard cancelled (%v); fail-closed confirm", ctx.Err()),
+					GuardDegraded: true,
+				}
+				return
+			}
+			resp, err := e.guard.Guard(ctx, r)
+			if err != nil {
+				out[idx] = EvalResult{
+					GuardVerdict:  "confirm",
+					GuardReason:   fmt.Sprintf("qwg_guard unavailable (%v); fail-closed confirm", err),
+					GuardDegraded: true,
+				}
+				return
+			}
+			out[idx] = guardResponseToEvalResult(resp)
+		}(i, req)
+	}
+	wg.Wait()
+	return out
+}

@@ -212,6 +212,9 @@ func (m *Manager) runStepTools(
 	toolCalls []engine.ToolCall,
 	consecToolErrors *int,
 ) (paused, stopped bool) {
+	if len(toolCalls) > 1 {
+		return m.runStepToolsMulti(ctx, run, sess, assistantMsgID, userGoal, maxSteps, budget, maxConsecErrors, toolCalls, consecToolErrors)
+	}
 	for _, tc := range toolCalls {
 		if ctx.Err() != nil {
 			return false, true

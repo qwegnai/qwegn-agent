@@ -3,18 +3,35 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
-const defaultSkillSelectTimeout = 3 * time.Second
+const (
+	defaultSkillSelectTimeout = 3 * time.Second
+	maxGuardBatchConcurrency  = 4
+	maxGuardBatchTimeout      = 15 * time.Second
+)
 
 // GuardRequest matches live QWHttpServer+Cognitive.swift POST /v1/cognitive/guard.
 type GuardRequest struct {
 	Command       string   `json:"command"`
 	ActingRail    float64  `json:"acting_rail,omitempty"`
 	ExtraRedLines []string `json:"extra_red_lines,omitempty"`
+}
+
+// GuardBatchRequest carries multiple guard checks for POST /v1/cognitive/guard/batch.
+type GuardBatchRequest struct {
+	Items []GuardRequest `json:"items"`
+}
+
+// GuardBatchResponse returns ordered guard decisions for a batch request.
+type GuardBatchResponse struct {
+	Items     []GuardResponse `json:"items"`
+	LatencyMS float64         `json:"latency_ms"`
 }
 
 // GuardResponse mirrors live QWGuardResult wire JSON (no fallback_used key today; tolerated if added).
@@ -116,6 +133,128 @@ func (c *Client) Guard(ctx context.Context, req GuardRequest) (GuardResponse, er
 	var out GuardResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/cognitive/guard", "", "", req, &out); err != nil {
 		return GuardResponse{}, err
+	}
+	return out, nil
+}
+
+// GuardBatch evaluates multiple guard requests via POST /v1/cognitive/guard/batch,
+// caching 404/405/501 unavailability and falling back to bounded concurrent POST /v1/cognitive/guard calls.
+func (c *Client) GuardBatch(ctx context.Context, reqs []GuardRequest) ([]GuardResponse, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	if len(reqs) == 1 {
+		resp, err := c.Guard(ctx, reqs[0])
+		if err != nil {
+			return nil, err
+		}
+		return []GuardResponse{resp}, nil
+	}
+
+	normalized := make([]GuardRequest, len(reqs))
+	copy(normalized, reqs)
+	for i := range normalized {
+		if normalized[i].ActingRail <= 0 {
+			normalized[i].ActingRail = 0.70
+		}
+	}
+
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := min(max(defaultGuardTimeout, time.Duration(len(normalized))*2*time.Second), maxGuardBatchTimeout)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	if !c.guardBatchUnsupported.Load() {
+		items, fallback, err := c.tryGuardBatchHTTP(ctx, normalized)
+		if err != nil {
+			return nil, err
+		}
+		if !fallback {
+			return items, nil
+		}
+	}
+	return c.guardConcurrentFallback(ctx, normalized)
+}
+
+func (c *Client) tryGuardBatchHTTP(ctx context.Context, normalized []GuardRequest) (items []GuardResponse, fallback bool, err error) {
+	var out GuardBatchResponse
+	err = c.doJSON(ctx, http.MethodPost, "/v1/cognitive/guard/batch", "", "", GuardBatchRequest{Items: normalized}, &out)
+	if err == nil {
+		if len(out.Items) == len(normalized) {
+			return out.Items, false, nil
+		}
+		return nil, true, nil
+	}
+	if isGuardBatchUnsupportedErr(err) {
+		c.guardBatchUnsupported.Store(true)
+		return nil, true, nil
+	}
+	return nil, false, err
+}
+
+func isGuardBatchUnsupportedErr(err error) bool {
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) guardConcurrentFallback(ctx context.Context, reqs []GuardRequest) ([]GuardResponse, error) {
+	out := make([]GuardResponse, len(reqs))
+	errs := make([]error, len(reqs))
+	sem := make(chan struct{}, maxGuardBatchConcurrency)
+	var wg sync.WaitGroup
+
+	for i, req := range reqs {
+		wg.Add(1)
+		go func(idx int, r GuardRequest) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				errs[idx] = ctx.Err()
+				return
+			}
+			resp, err := c.Guard(ctx, r)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			out[idx] = resp
+		}(i, req)
+	}
+	wg.Wait()
+
+	var (
+		failCount int
+		firstErr  error
+	)
+	trueVal := true
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		failCount++
+		if firstErr == nil {
+			firstErr = err
+		}
+		out[i] = GuardResponse{
+			Decision:     "confirm",
+			Reason:       fmt.Sprintf("qwg_guard unavailable (%v); fail-closed confirm", err),
+			FallbackUsed: &trueVal,
+		}
+	}
+	if failCount == len(reqs) {
+		return nil, firstErr
 	}
 	return out, nil
 }

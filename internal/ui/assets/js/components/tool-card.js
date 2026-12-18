@@ -5,6 +5,7 @@
 
 import { capPreviewText, createCopyIconButton, formatBytes, formatDuration, h, isValidSha256, shortSha } from "../dom.js";
 import { announce, requestCloseDialog } from "../platform.js";
+import { jumpToFilteredWarning } from "./warning-review.js";
 
 const SLICE_LIMIT = 1048576;
 
@@ -468,6 +469,9 @@ export function renderToolCard(run, opts) {
   if (targetSummary) leftNodes.push(h("span", { className: "agent-pill-preview mono", text: targetSummary }));
 
   const rightNodes = [];
+  if (rawOutput.includes("[QUARANTINED: prompt injection filtered")) {
+    rightNodes.push(h("button", { type: "button", className: "agent-filtered-cue", title: "Click to inspect filtered prompt-injection content", text: "⚠ Filtered", on: { click: (ev) => { ev.preventDefault(); ev.stopPropagation(); jumpToFilteredWarning(ev.currentTarget, run.id); } } }));
+  }
   if (duration) rightNodes.push(h("span", { className: "agent-pill-dur mono", text: duration }));
   if (status === "running") rightNodes.push(h("span", { className: "agent-pill-dur", text: "running" }));
   rightNodes.push(h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: "▸" }));

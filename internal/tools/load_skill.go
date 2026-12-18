@@ -28,10 +28,11 @@ func LoadSkillToolDef() engine.ToolDef {
 
 func newLoadSkillTool() Tool {
 	return &builtinTool{
-		name:     "load_skill",
-		mutating: false,
-		def:      LoadSkillToolDef(),
-		fn:       executeLoadSkill,
+		name:            "load_skill",
+		mutating:        false,
+		concurrencySafe: true,
+		def:             LoadSkillToolDef(),
+		fn:              executeLoadSkill,
 	}
 }
 

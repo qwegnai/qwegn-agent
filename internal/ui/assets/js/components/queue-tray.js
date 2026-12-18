@@ -3,7 +3,7 @@
  * Supports promoting a queued follow-up to Steer (next tool boundary), editing in-place, or deleting.
  */
 
-import { h, replaceContent } from "../dom.js";
+import { h, iconSvg, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
 
 /**
@@ -16,9 +16,11 @@ export function createQueueTray({ api, store, bridge, rootEl, onEditItem }) {
   const listEl = h("div", { className: "agent-queue-list" });
   const trayEl = h("div", { id: "agent-queue-tray", className: "agent-queue-tray", hidden: true }, headEl, listEl);
 
-  async function mutate(fn, errMsg) {
-    try { await fn(); }
-    catch (err) {
+  async function mutate(sessId, fn, errMsg) {
+    try {
+      const resp = await fn();
+      if (resp?.queue) store.applySseEvent("queue.updated", { session_id: sessId, queue: resp.queue });
+    } catch (err) {
       const msg = err?.message || errMsg;
       bridge?.showToast?.(msg, true);
       announce(rootEl, msg, "assertive");
@@ -44,7 +46,7 @@ export function createQueueTray({ api, store, bridge, rootEl, onEditItem }) {
         const isSteer = item.mode === "steer";
         const pill = h("span", {
           className: `agent-queue-pill mono ${isSteer ? "is-steer" : "is-queue"}`,
-          text: isSteer ? "⚡ Steer next" : "Queued",
+          text: isSteer ? "↑ Steer next" : "Queued",
         });
         const text = h("span", { className: "agent-queue-text", text: item.content || "[context attached]", title: item.content || "" });
 
@@ -52,11 +54,11 @@ export function createQueueTray({ api, store, bridge, rootEl, onEditItem }) {
         if (!isSteer) {
           btns.push(h("button", {
             type: "button",
-            className: "agent-icon-btn",
-            "aria-label": "Steer after current tool",
-            title: "Steer right after current tool finishes",
-            on: { click: () => mutate(() => api.updateQueuedMessage(sessId, item.id, { mode: "steer" }), "Failed to steer message.") },
-          }, "⚡"));
+            className: "agent-icon-btn agent-queue-send-btn",
+            "aria-label": "Send immediately",
+            title: "Send immediately (steer after current tool)",
+            on: { click: () => mutate(sessId, () => api.updateQueuedMessage(sessId, item.id, { mode: "steer" }), "Failed to send immediately.") },
+          }, iconSvg("arrow-up")));
         }
         btns.push(
           h("button", {
@@ -65,19 +67,20 @@ export function createQueueTray({ api, store, bridge, rootEl, onEditItem }) {
             "aria-label": "Edit queued message",
             title: "Move back into composer to edit",
             on: {
-              click: () => mutate(async () => {
-                await api.deleteQueuedMessage(sessId, item.id);
+              click: () => mutate(sessId, async () => {
+                const resp = await api.deleteQueuedMessage(sessId, item.id);
                 onEditItem?.(item);
+                return resp;
               }, "Failed to edit queued message."),
             },
           }, "✎"),
           h("button", {
             type: "button",
-            className: "agent-icon-btn",
+            className: "agent-icon-btn agent-queue-del-btn",
             "aria-label": "Delete queued message",
-            title: "Remove from queue",
-            on: { click: () => mutate(() => api.deleteQueuedMessage(sessId, item.id), "Failed to remove queued message.") },
-          }, "×")
+            title: "Delete from queue",
+            on: { click: () => mutate(sessId, () => api.deleteQueuedMessage(sessId, item.id), "Failed to remove queued message.") },
+          }, iconSvg("trash"))
         );
 
         return h("div", { className: "agent-queue-item", dataset: { itemId: item.id } }, pill, text, h("div", { className: "agent-queue-actions" }, btns));

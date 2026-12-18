@@ -8,6 +8,7 @@ import (
 	"maps"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/qwegnai/qwegn-agent/internal/engine"
 	"github.com/qwegnai/qwegn-agent/internal/mcp"
@@ -15,8 +16,10 @@ import (
 )
 
 const (
-	screenChunkMaxChars = 12_000
-	quarantinedMarker   = "[QUARANTINED: prompt injection filtered by qwg rerank-screen]"
+	screenChunkMaxChars       = 12_000
+	quarantinedMarker         = "[QUARANTINED: prompt injection filtered by qwg rerank-screen]"
+	maxFilteredInjectionItems = 16
+	maxFilteredExcerptRunes   = 2000
 )
 
 // MCPCaller is the narrow MCP client contract used by the curated Qwegn MCP tool adapters.
@@ -49,6 +52,9 @@ func (t *curatedMCPTool) Definition() engine.ToolDef {
 	return t.def
 }
 func (t *curatedMCPTool) Mutating() bool { return t.mutating }
+func (t *curatedMCPTool) ConcurrencySafe(_ json.RawMessage) bool {
+	return !t.mutating
+}
 
 func (t *curatedMCPTool) Execute(ctx context.Context, env ExecEnv, rawArgs json.RawMessage) (Output, error) {
 	if err := ctx.Err(); err != nil {
@@ -285,8 +291,13 @@ func formatEpisodicMerged(sessionID string, shards []string, hits []episodicHit,
 }
 
 func screenExternalOutput(ctx context.Context, screener ScreenClient, toolName, goal string, raw []byte) ([]byte, bool) {
+	out, screened, _ := screenExternalOutputDetailed(ctx, screener, toolName, goal, raw)
+	return out, screened
+}
+
+func screenExternalOutputDetailed(ctx context.Context, screener ScreenClient, toolName, goal string, raw []byte) ([]byte, bool, []FilteredInjectionChunk) {
 	if screener == nil || len(raw) == 0 {
-		return raw, false
+		return raw, false, nil
 	}
 	chunks := chunkTextByChars(string(raw), screenChunkMaxChars)
 	passages := make([]engine.ScreenPassage, 0, len(chunks))
@@ -305,30 +316,58 @@ func screenExternalOutput(ctx context.Context, screener ScreenClient, toolName, 
 		TopK:               len(passages),
 	})
 	if err != nil {
-		return raw, false
+		return raw, false, nil
 	}
 
 	// Live Qwegn QWCognitiveRails omits dropped/injected items from resp.Items (counting them in DroppedCount).
 	// Fail closed on err == nil: only chunks explicitly returned with Kept == true pass through unquarantined.
 	keptByID := make(map[string]bool, len(resp.Items))
+	itemByID := make(map[string]engine.RerankScreenItem, len(resp.Items))
 	for _, item := range resp.Items {
+		itemByID[item.ID] = item
 		if item.Kept {
 			keptByID[item.ID] = true
 		}
 	}
 
 	screened := false
+	var filtered []FilteredInjectionChunk
 	outChunks := make([]string, len(chunks))
 	for i, ch := range chunks {
 		id := fmt.Sprintf("chunk_%d", i)
 		if keptByID[id] {
 			outChunks[i] = ch
-		} else {
-			outChunks[i] = quarantinedMarker
-			screened = true
+			continue
+		}
+		outChunks[i] = quarantinedMarker
+		screened = true
+		if len(filtered) < maxFilteredInjectionItems {
+			item := itemByID[id]
+			reason := ""
+			if item.DroppedReason != nil {
+				reason = strings.TrimSpace(*item.DroppedReason)
+			}
+			if reason == "" {
+				reason = "prompt_injection"
+			}
+			filtered = append(filtered, FilteredInjectionChunk{
+				ChunkIndex: i,
+				Score:      item.Injection,
+				Reason:     reason,
+				Excerpt:    capInjectionExcerpt(ch, maxFilteredExcerptRunes),
+			})
 		}
 	}
-	return []byte(strings.Join(outChunks, "\n")), screened
+	return []byte(strings.Join(outChunks, "\n")), screened, filtered
+}
+
+func capInjectionExcerpt(s string, maxRunes int) string {
+	trimmed := strings.TrimSpace(s)
+	if utf8.RuneCountInString(trimmed) <= maxRunes {
+		return trimmed
+	}
+	runes := []rune(trimmed)
+	return string(runes[:maxRunes]) + "…"
 }
 
 func chunkTextByChars(s string, maxChars int) []string {
@@ -389,6 +428,9 @@ func (t *genericMCPBridgeTool) Source() store.ToolSource   { return store.ToolSo
 func (t *genericMCPBridgeTool) ServerName() string         { return "mcp" }
 func (t *genericMCPBridgeTool) Definition() engine.ToolDef { return t.def }
 func (t *genericMCPBridgeTool) Mutating() bool             { return true }
+func (t *genericMCPBridgeTool) ConcurrencySafe(_ json.RawMessage) bool {
+	return false
+}
 
 func (t *genericMCPBridgeTool) Execute(ctx context.Context, env ExecEnv, rawArgs json.RawMessage) (Output, error) {
 	if t.caller == nil {
@@ -434,6 +476,9 @@ func (t *dynamicMCPTool) Definition() engine.ToolDef {
 	return engine.ToolDef{Type: "function", Function: engine.ToolFunction{Name: t.fullName}}
 }
 func (t *dynamicMCPTool) Mutating() bool { return true }
+func (t *dynamicMCPTool) ConcurrencySafe(_ json.RawMessage) bool {
+	return false
+}
 
 func (t *dynamicMCPTool) Execute(ctx context.Context, env ExecEnv, rawArgs json.RawMessage) (Output, error) {
 	res, err := t.caller.CallTool(ctx, env.SessionID, env.RequestID, t.serverName+"/"+t.toolName, rawArgs)

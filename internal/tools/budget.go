@@ -204,6 +204,14 @@ type Output struct {
 	VaultDenied  bool
 }
 
+// FilteredInjectionChunk captures one quarantined passage removed by rerank-screen.
+type FilteredInjectionChunk struct {
+	ChunkIndex int     `json:"chunk_index"`
+	Score      float64 `json:"score,omitempty"`
+	Reason     string  `json:"reason,omitempty"`
+	Excerpt    string  `json:"excerpt"`
+}
+
 // BudgetedOutput holds bounded SQLite storage fields and <= 8 KiB LLM prompt excerpt.
 type BudgetedOutput struct {
 	OutputInline      string
@@ -215,6 +223,7 @@ type BudgetedOutput struct {
 	ErrorCode         string
 	Edit              *EditMeta
 	InjectionScreened bool
+	FilteredChunks    []FilteredInjectionChunk
 	VaultDenied       bool
 }
 

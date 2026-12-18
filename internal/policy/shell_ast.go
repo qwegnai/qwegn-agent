@@ -3,6 +3,7 @@ package policy
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -507,4 +508,92 @@ func bestEffortWord(word *syntax.Word) string {
 		}
 	}
 	return sb.String()
+}
+
+// IsReadOnlyShellCommand reports whether a strictly simple POSIX shell command is safe to
+// execute concurrently with other read-only tools. It fails closed on compound constructs,
+// unknown programs, or non-read-only subcommands/flags.
+func IsReadOnlyShellCommand(parsed ParsedShell) bool {
+	if !parsed.Simple || parsed.RedLineHit != "" || len(parsed.Args) == 0 {
+		return false
+	}
+	switch strings.ToLower(parsed.Program) {
+	case "ls", "cat", "head", "tail", "wc", "pwd", "stat", "file", "which",
+		"echo", "printf", "uname", "date", "whoami", "id", "realpath", "dirname",
+		"basename", "diff", "cmp", "shasum", "sha256sum", "md5", "md5sum",
+		"rg", "grep", "egrep", "fgrep", "tree", "du", "df":
+		return true
+	case "git":
+		return isReadOnlyGitArgs(parsed.Args[1:])
+	case "go":
+		return isReadOnlyGoArgs(parsed.Args[1:])
+	default:
+		return false
+	}
+}
+
+func isReadOnlyGitArgs(args []string) bool {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--no-pager" {
+			i++
+			continue
+		}
+		if a == "-C" && i+1 < len(args) {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return false
+		}
+		break
+	}
+	if i >= len(args) {
+		return false
+	}
+	sub := strings.ToLower(args[i])
+	rest := args[i+1:]
+	switch sub {
+	case "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree",
+		"blame", "shortlog", "describe", "merge-base", "grep", "cat-file",
+		"rev-list", "name-rev":
+		return true
+	case "branch":
+		return allArgsIn(rest, "--show-current", "--list", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose")
+	case "tag":
+		return allArgsIn(rest, "-l", "--list")
+	case "remote":
+		return allArgsIn(rest, "-v", "--verbose")
+	default:
+		return false
+	}
+}
+
+func allArgsIn(args []string, allowed ...string) bool {
+	for _, a := range args {
+		if !slices.Contains(allowed, a) {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlyGoArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch strings.ToLower(args[0]) {
+	case "version", "doc", "list":
+		return true
+	case "env":
+		for _, a := range args[1:] {
+			if a == "-w" || strings.HasPrefix(a, "-w=") || a == "-u" || strings.HasPrefix(a, "-u=") {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }

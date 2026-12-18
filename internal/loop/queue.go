@@ -136,6 +136,7 @@ func (m *Manager) UpdateQueuedMessage(
 	m.queueMu.Unlock()
 
 	m.emitQueueUpdated(sessionID, snap)
+	m.maybeStartNextQueuedTurn(sessionID)
 	return out, nil
 }
 

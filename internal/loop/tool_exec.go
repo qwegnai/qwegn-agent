@@ -40,45 +40,77 @@ func (m *Manager) executeOneToolCall(
 
 	evalReq := m.buildPolicyEvalRequest(ctx, sess, tool, tc)
 	evalRes, err := m.policy.Evaluate(ctx, evalReq)
-	if err != nil {
-		errText := fmt.Sprintf("policy evaluation failed: %v", err)
+	toolErrored, _ := m.executePreparedToolCall(ctx, run, sess, assistantMsgID, userGoal, maxSteps, budget, tc, tool, known, evalReq, evalRes, err)
+	return toolErrored
+}
+
+func (m *Manager) executePreparedToolCall(
+	ctx context.Context,
+	run *activeRun,
+	sess store.Session,
+	assistantMsgID, userGoal string,
+	maxSteps, budget int,
+	tc engine.ToolCall,
+	tool tools.Tool,
+	known bool,
+	evalReq policy.EvalRequest,
+	evalRes policy.EvalResult,
+	evalErr error,
+) (toolErrored, triggeredApproval bool) {
+	if !known {
+		errText := fmt.Sprintf("unknown tool %q", tc.Function.Name)
+		m.appendToolResultMessage(ctx, sess.ID, tc.ID, tc.Function.Name, "", "", errText, true)
+		m.recordAutopilotToolOutcome(run, tc, nil, "UNKNOWN_TOOL", true, errText)
+		return true, false
+	}
+	if evalErr != nil {
+		errText := fmt.Sprintf("policy evaluation failed: %v", evalErr)
 		m.appendToolResultMessage(ctx, sess.ID, tc.ID, tc.Function.Name, "", "", errText, true)
 		m.recordAutopilotToolOutcome(run, tc, nil, "POLICY_ERROR", true, errText)
-		return true
+		return true, false
 	}
-	if evalRes.SandboxFallbackCode != "" {
-		m.emitWarning(sess.ID, evalRes.SandboxFallbackCode, evalRes.SandboxFallbackReason, map[string]any{
-			"tool_name": tc.Function.Name,
-		})
-	} else if evalRes.GuardDegraded && (!evalReq.Autopilot || evalRes.Decision != policy.DecisionAllow) {
-		m.emitWarning(sess.ID, "SIDECAR_DEGRADED", "Decision sidecar degraded; failing closed to interactive confirmation.", map[string]any{
-			"tool_name": tc.Function.Name,
-			"reason":    evalRes.GuardReason,
-		})
-	}
+	m.emitPolicyEvalWarnings(sess.ID, tc.Function.Name, evalReq, evalRes)
 
 	toolRun := buildInitialToolRun(sess.ID, assistantMsgID, tc, tool, evalRes)
-	toolRun, err = m.store.CreateToolRun(ctx, toolRun)
+	toolRun, err := m.store.CreateToolRun(ctx, toolRun)
 	if err != nil {
 		errText := fmt.Sprintf("failed to record tool run: %v", err)
 		m.appendToolResultMessage(ctx, sess.ID, tc.ID, tc.Function.Name, "", "", errText, true)
-		return true
+		return true, false
 	}
 
 	if evalRes.Decision == policy.DecisionDeny {
-		return m.finalizeDeniedToolRun(ctx, run, sess.ID, toolRun, evalRes.ErrorCode, evalRes.Reason)
+		return m.finalizeDeniedToolRun(ctx, run, sess.ID, toolRun, evalRes.ErrorCode, evalRes.Reason), false
 	}
 	if evalRes.Decision == policy.DecisionAsk {
+		triggeredApproval = true
 		if ok, cont := m.handlePendingToolApproval(ctx, run, sess, toolRun, evalRes, maxSteps, budget); !ok {
-			return cont
+			return cont, triggeredApproval
 		}
 	}
 
-	return m.runAuthorizedTool(ctx, run, sess, tool, toolRun, tc, userGoal, maxSteps, budget, evalRes.AllowUnsandboxed)
+	return m.runAuthorizedTool(ctx, run, sess, tool, toolRun, tc, userGoal, maxSteps, budget, evalRes.AllowUnsandboxed), triggeredApproval
+}
+
+func (m *Manager) emitPolicyEvalWarnings(sessID, toolName string, evalReq policy.EvalRequest, evalRes policy.EvalResult) {
+	if evalRes.SandboxFallbackCode != "" {
+		m.emitWarning(sessID, evalRes.SandboxFallbackCode, evalRes.SandboxFallbackReason, map[string]any{
+			"tool_name": toolName,
+		})
+	} else if evalRes.GuardDegraded && (!evalReq.Autopilot || evalRes.Decision != policy.DecisionAllow) {
+		m.emitWarning(sessID, "SIDECAR_DEGRADED", "Decision sidecar degraded; failing closed to interactive confirmation.", map[string]any{
+			"tool_name": toolName,
+			"reason":    evalRes.GuardReason,
+		})
+	}
 }
 
 func (m *Manager) buildPolicyEvalRequest(ctx context.Context, sess store.Session, tool tools.Tool, tc engine.ToolCall) policy.EvalRequest {
 	rules, _ := m.store.ListSessionAllowRules(ctx, sess.ID)
+	return m.buildPolicyEvalRequestWithRules(sess, tool, tc, rules)
+}
+
+func (m *Manager) buildPolicyEvalRequestWithRules(sess store.Session, tool tools.Tool, tc engine.ToolCall, rules []store.SessionAllowRule) policy.EvalRequest {
 	allowPatterns := make([]string, 0, len(rules))
 	for _, r := range rules {
 		if r.ToolName == tc.Function.Name {
@@ -313,7 +345,25 @@ func (m *Manager) runAuthorizedTool(
 
 	settings := m.settings.Get()
 	throttler := newOutputThrottler(m.hub, sess.ID, run.turnID, toolRun.ID, m.nowFn)
-	env := tools.ExecEnv{
+	env := m.buildToolExecEnv(run, sess, toolRun, jail, settings, userGoal, maxSteps, budget, allowUnsandboxed, throttler)
+
+	budgeted, execErr := m.tools.Execute(ctx, env, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
+	throttler.Flush()
+	return m.applyToolExecutionResult(ctx, run, sess, toolRun, tc, budgeted, execErr)
+}
+
+func (m *Manager) buildToolExecEnv(
+	run *activeRun,
+	sess store.Session,
+	toolRun store.ToolRun,
+	jail *sandbox.WorkspaceJail,
+	settings config.Settings,
+	userGoal string,
+	maxSteps, budget int,
+	allowUnsandboxed bool,
+	throttler *outputThrottler,
+) tools.ExecEnv {
+	return tools.ExecEnv{
 		SessionID:               sess.ID,
 		QwgSessionIDs:           EpisodicShardIDs(sess.ID, sess.QwgSessionID),
 		RequestID:               "req_" + store.NewID(),
@@ -357,10 +407,6 @@ func (m *Manager) runAuthorizedTool(
 			return m.subagents.handleDelegateTask(callCtx, run, sess, req)
 		},
 	}
-
-	budgeted, execErr := m.tools.Execute(ctx, env, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
-	throttler.Flush()
-	return m.applyToolExecutionResult(ctx, run, sess, toolRun, tc, budgeted, execErr)
 }
 
 func (m *Manager) applyToolExecutionResult(
@@ -421,8 +467,10 @@ func applyBudgetedFieldsToToolRun(toolRun *store.ToolRun, budgeted tools.Budgete
 func (m *Manager) emitToolWarnings(sess store.Session, toolRun store.ToolRun, budgeted tools.BudgetedOutput) {
 	if budgeted.InjectionScreened {
 		m.emitWarning(sess.ID, "INJECTION_SCREENED", "Prompt-injection content was filtered from tool output.", map[string]any{
-			"tool_run_id": toolRun.ID,
-			"tool_name":   toolRun.ToolName,
+			"tool_run_id":     toolRun.ID,
+			"tool_name":       toolRun.ToolName,
+			"filtered_count":  len(budgeted.FilteredChunks),
+			"filtered_chunks": budgeted.FilteredChunks,
 		})
 	}
 	if budgeted.VaultDenied {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
@@ -47,10 +48,11 @@ func (e *APIError) Error() string {
 
 // Client communicates with a loopback qwg serve instance over HTTP/SSE.
 type Client struct {
-	baseURL      string
-	apiKey       string
-	httpClient   *http.Client
-	streamClient *http.Client
+	baseURL               string
+	apiKey                string
+	httpClient            *http.Client
+	streamClient          *http.Client
+	guardBatchUnsupported atomic.Bool
 }
 
 // Option customizes Client construction.

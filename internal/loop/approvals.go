@@ -168,14 +168,14 @@ func (m *Manager) SessionSnapshot(ctx context.Context, sessionID string) (Sessio
 	}, nil
 }
 
-func (m *Manager) workspaceLock(workspacePath string) *sync.Mutex {
+func (m *Manager) workspaceLock(workspacePath string) *sync.RWMutex {
 	key := filepath.Clean(workspacePath)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if mu, ok := m.wsLocks[key]; ok {
 		return mu
 	}
-	mu := &sync.Mutex{}
+	mu := &sync.RWMutex{}
 	m.wsLocks[key] = mu
 	return mu
 }

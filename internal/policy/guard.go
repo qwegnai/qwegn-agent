@@ -48,3 +48,14 @@ func DefaultExtraRedLines(realHomeDir string) []string {
 	}
 	return lines
 }
+
+// MatchExtraRedLine returns the first case-insensitive DefaultExtraRedLines match found in command.
+func MatchExtraRedLine(command, realHomeDir string) string {
+	low := strings.ToLower(command)
+	for _, needle := range DefaultExtraRedLines(realHomeDir) {
+		if needle != "" && strings.Contains(low, strings.ToLower(needle)) {
+			return needle
+		}
+	}
+	return ""
+}

@@ -319,7 +319,7 @@ type Manager struct {
 	activeRuns    map[string]*activeRun
 	busySessions  map[string]struct{}
 	pendingMeta   map[string]pendingApprovalMeta
-	wsLocks       map[string]*sync.Mutex
+	wsLocks       map[string]*sync.RWMutex
 	idem          *idempotencyCache
 	queueMu       sync.Mutex
 	queueLaunchMu sync.Mutex
@@ -391,7 +391,7 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error) {
 		activeRuns:   make(map[string]*activeRun),
 		busySessions: make(map[string]struct{}),
 		pendingMeta:  make(map[string]pendingApprovalMeta),
-		wsLocks:      make(map[string]*sync.Mutex),
+		wsLocks:      make(map[string]*sync.RWMutex),
 		queues:       make(map[string][]*QueuedMessage),
 	}
 	m.subagents = newSubagentCoordinator(m)
