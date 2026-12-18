@@ -29,16 +29,16 @@ const WEB_PROVIDER_OPTIONS = [
 ];
 
 const RUNTIME_SPECS = [
-  { key: "max_steps_per_turn", id: "agent-set-max-steps", errId: "agent-err-max-steps", label: "Max Steps / Turn (1–100)", tag: "input", attrs: { type: "number", className: "input mono select-sm", min: "1", max: "100", step: "1" }, def: 25, min: 1, max: 100, int: true },
-  { key: "max_consecutive_tool_errors", id: "agent-set-max-errors", errId: "agent-err-max-errors", label: "Max Consecutive Tool Errors (1–10)", tag: "input", attrs: { type: "number", className: "input mono select-sm", min: "1", max: "10", step: "1" }, def: 3, min: 1, max: 10, int: true },
-  { key: "compaction_threshold_ratio", id: "agent-set-compact-pct", errId: "agent-err-compact-pct", label: "Compaction Threshold (% 50–90)", tag: "input", attrs: { type: "number", className: "input mono select-sm", min: "50", max: "90", step: "1" }, def: 75, min: 50, max: 90, int: true, ratio: true },
-  { key: "tool_timeout_seconds", id: "agent-set-timeout", errId: "agent-err-timeout", label: "Tool Timeout (seconds 5–600)", tag: "input", attrs: { type: "number", className: "input mono select-sm", min: "5", max: "600", step: "1" }, def: 60, min: 5, max: 600, int: true },
-  { key: "scratch_ttl_days", id: "agent-set-scratch-ttl", errId: "agent-err-scratch-ttl", label: "Scratch TTL (days 1–90)", tag: "input", attrs: { type: "number", className: "input mono select-sm", min: "1", max: "90", step: "1" }, def: 7, min: 1, max: 90, int: true },
+  { key: "max_steps_per_turn", id: "agent-set-max-steps", errId: "agent-err-max-steps", label: "Max Steps / Turn (1–100)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "1", max: "100", step: "1" }, def: 25, min: 1, max: 100, int: true },
+  { key: "max_consecutive_tool_errors", id: "agent-set-max-errors", errId: "agent-err-max-errors", label: "Max Consecutive Tool Errors (1–10)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "1", max: "10", step: "1" }, def: 3, min: 1, max: 10, int: true },
+  { key: "compaction_threshold_ratio", id: "agent-set-compact-pct", errId: "agent-err-compact-pct", label: "Compaction Threshold (% 50–90)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "50", max: "90", step: "1" }, def: 75, min: 50, max: 90, int: true, ratio: true },
+  { key: "tool_timeout_seconds", id: "agent-set-timeout", errId: "agent-err-timeout", label: "Tool Timeout (seconds 5–600)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "5", max: "600", step: "1" }, def: 60, min: 5, max: 600, int: true },
+  { key: "scratch_ttl_days", id: "agent-set-scratch-ttl", errId: "agent-err-scratch-ttl", label: "Scratch TTL (days 1–90)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "1", max: "90", step: "1" }, def: 7, min: 1, max: 90, int: true },
 ];
 
 const MODEL_SPECS = [
-  { key: "default_reasoning_effort", id: "agent-set-effort", errId: "agent-err-effort", label: "Default Reasoning Effort", tag: "select", attrs: { className: "select select-sm" }, def: "inherit" },
-  { key: "default_temperature", id: "agent-set-temp", errId: "agent-err-temp", label: "Default Temperature (0.0–2.0)", tag: "input", attrs: { type: "number", className: "input mono select-sm", min: "0", max: "2", step: "0.05", placeholder: "Engine default (empty)" }, def: null, nullableFloat: true, min: 0, max: 2 },
+  { key: "default_reasoning_effort", id: "agent-set-effort", errId: "agent-err-effort", label: "Default Reasoning Effort", tag: "select", inline: true, attrs: { className: "select select-sm" }, def: "inherit" },
+  { key: "default_temperature", id: "agent-set-temp", errId: "agent-err-temp", label: "Default Temperature (0.0–2.0)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "0", max: "2", step: "0.05", placeholder: "Default" }, def: null, nullableFloat: true, min: 0, max: 2 },
   { key: "default_system_prompt", id: "agent-set-prompt", errId: "agent-err-prompt", label: "Default System Prompt (<= 32 KiB)", tag: "textarea", attrs: { rows: "4", className: "input agent-textarea", placeholder: "Optional default system prompt for new Agent sessions…" }, def: "", maxBytes: MAX_PROMPT_BYTES },
 ];
 
@@ -53,12 +53,15 @@ function createSwitchInput(id, describedBy = null) {
   return input;
 }
 
-function createSegmentedRadios(name, options) {
+function createSegmentedRadios(name, options, labelledById) {
   const inputs = options.map(([id, value, label]) => {
     const input = h("input", { id, type: "radio", name, value, className: "agent-sr-radio" });
     return { input, labelEl: h("label", { for: id, className: "agent-segmented-opt" }, input, h("span", { text: label })) };
   });
-  return { inputs: inputs.map((x) => x.input), groupEl: h("div", { className: "agent-segmented" }, inputs.map((x) => x.labelEl)) };
+  return {
+    inputs: inputs.map((x) => x.input),
+    groupEl: h("div", { className: "agent-segmented", role: "radiogroup", "aria-labelledby": labelledById }, inputs.map((x) => x.labelEl)),
+  };
 }
 
 function createTipPair(btnId, tipId, ariaLabel, tipText) {
@@ -107,11 +110,11 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
   const queueSeg = createSegmentedRadios("default_queue_mode", [
     ["agent-queue-opt-queue", "queue", "Queue"],
     ["agent-queue-opt-steer", "steer", "Send Immediately"],
-  ]);
+  ], "agent-queue-mode-label");
   const sendKeySeg = createSegmentedRadios("composer_send_key", [
     ["agent-send-opt-enter", "enter", "Enter"],
     ["agent-send-opt-cmd", "cmd_enter", "Cmd+Enter"],
-  ]);
+  ], "agent-send-key-label");
   const queueTip = createTipPair(
     "agent-queue-info-btn",
     "agent-queue-tip",
@@ -196,7 +199,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
       const input = h(spec.tag, { id: spec.id, ...spec.attrs }, children);
       const err = h("span", { id: spec.errId, className: "agent-field-error", hidden: true });
       fields.set(spec.key, { spec, input, err });
-      return h("div", { className: "agent-field-row" }, h("label", { for: spec.id, className: "agent-field-label", text: spec.label }), input, err);
+      return h("div", { className: spec.inline ? "agent-field-row is-inline" : "agent-field-row" }, h("label", { for: spec.id, className: "agent-field-label", text: spec.label }), input, err);
     });
   }
 
@@ -216,8 +219,8 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
       "fieldset",
       { className: "agent-settings-group" },
       h("legend", { text: "Input Box" }),
-      h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title" }, "Queued messages ", queueTip.btn, queueTip.tip), h("span", { className: "agent-setting-row-desc", text: "Choose when follow-up messages are sent." })), queueSeg.groupEl),
-      h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Send message" }), h("span", { className: "agent-setting-row-desc", text: "Choose which key submits in the composer." })), sendKeySeg.groupEl)
+      h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title" }, h("span", { id: "agent-queue-mode-label", text: "Queued messages" }), queueTip.btn, queueTip.tip), h("span", { className: "agent-setting-row-desc", text: "Choose when follow-up messages are sent." })), queueSeg.groupEl),
+      h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("span", { id: "agent-send-key-label", className: "agent-setting-row-title", text: "Send message" }), h("span", { className: "agent-setting-row-desc", text: "Choose which key submits in the composer." })), sendKeySeg.groupEl)
     ),
     h(
       "fieldset",
@@ -225,7 +228,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
       h("legend", { text: "Permissions & Sandbox" }),
       autoNoteEl,
       h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("label", { for: "agent-set-approval-mode", className: "agent-setting-row-title", text: "This computer" }), h("span", { className: "agent-setting-row-desc", text: "Default action posture for new local chats." })), modeSelect),
-      h("label", { for: "agent-set-sandbox-enabled", className: "agent-switch-row" }, h("span", { text: "Enforce Seatbelt Sandbox" }), sandboxSwitch),
+      h("label", { for: "agent-set-sandbox-enabled", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Enforce Seatbelt Sandbox" }), h("span", { className: "agent-setting-row-desc", text: "Isolate shell commands inside macOS Seatbelt." })), sandboxSwitch),
       sandboxBannerWrap,
       h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("label", { for: "agent-set-remote-mode", className: "agent-setting-row-title", text: "Remote" }), h("span", { id: "agent-remote-note", className: "agent-setting-row-desc", text: "Blocked (403 REMOTE_FORBIDDEN); local loopback/UDS only." })), remoteSelect),
       advancedDetails
@@ -234,7 +237,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
       "fieldset",
       { className: "agent-settings-group" },
       h("legend", { className: "agent-legend-inline" }, "Environment & Runtime"),
-      h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title" }, "Environment variables ", envCountBadge), h("span", { className: "agent-setting-row-desc", text: "Global values injected into commands (masked on read)." })), h("div", { className: "agent-tool-actions" }, manageEnvBtn, addEnvBtn)),
+      h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title" }, "Environment variables ", envCountBadge), h("span", { className: "agent-setting-row-desc", text: "Global values injected into commands (masked on read)." })), h("div", { className: "agent-row-actions" }, manageEnvBtn, addEnvBtn)),
       envSummaryEl,
       ...runtimeRows
     ),
@@ -243,7 +246,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
       { className: "agent-settings-group" },
       h("legend", { className: "agent-legend-inline" }, "Model & Context ", webTip.btn, webTip.tip),
       webLockedNoteEl,
-      h("label", { for: "agent-set-default-web", className: "agent-switch-row" }, h("span", { text: "Enable Web Tools by Default for New Chats" }), defaultWebInput),
+      h("label", { for: "agent-set-default-web", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Enable Web Tools by Default" }), h("span", { className: "agent-setting-row-desc", text: "Pre-enable web search and fetch for new chats." })), defaultWebInput),
       h("div", { className: "agent-field-row" }, h("label", { for: "agent-set-web-provider", className: "agent-field-label", text: "Web Search Provider" }), webProviderSelect),
       ...modelRows
     ),

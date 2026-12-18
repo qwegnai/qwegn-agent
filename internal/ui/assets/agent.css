@@ -22,7 +22,7 @@
 
   & button,
   & select,
-  & input,
+  & input:not([type="checkbox"], [type="radio"]),
   & textarea { min-block-size: var(--agent-target-min); }
 
   & [aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }

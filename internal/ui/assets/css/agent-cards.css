@@ -258,36 +258,45 @@ dialog.agent-drawer-dialog:modal {
   border-block: 0;
   border-inline-end: 0;
   overflow-y: auto;
+  scroll-padding-bottom: 72px;
   background: var(--bg-elevated, #0e1014);
   color: var(--ink, #f5f7fa);
 }
 
-.agent-drawer-sheet { display: flex; flex-direction: column; gap: 12px; padding: 16px; min-block-size: 100%; }
+.agent-drawer-sheet { display: flex; flex-direction: column; gap: 12px; padding: 16px 16px 0; min-block-size: 100%; box-sizing: border-box; }
 
 .agent-drawer-head,
-.agent-settings-path-row,
 .agent-locked-head,
 .agent-drawer-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 
 .agent-settings-path-row {
   margin: 0;
-  padding: 6px 8px;
+  padding: 6px 8px 6px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 8px;
   border-radius: var(--radius-sm, 6px);
   background: var(--bg-card, #14171d);
-  border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
   font-size: 11.5px;
+
+  & > code { flex: 1 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
 
 .agent-settings-group {
-  margin: 0 0 12px;
-  padding: 10px 12px;
-  border-radius: var(--radius-sm, 6px);
-  border: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.24));
+  margin: 0;
+  min-inline-size: 0;
+  padding: 12px;
+  border-radius: var(--radius-md, 8px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.015);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 
-  & legend { padding-inline: 4px; font-size: 12px; font-weight: 700; color: var(--ink, #f5f7fa); }
+  & legend { padding-inline: 6px; font-size: 11.5px; font-weight: 700; letter-spacing: 0.01em; color: var(--ink, #f5f7fa); }
 }
 
 .agent-locked-note {
@@ -312,13 +321,20 @@ dialog.agent-drawer-dialog:modal {
 .agent-textarea { inline-size: 100%; resize: vertical; font-size: 12px; }
 
 .agent-info-btn {
-  min-inline-size: var(--agent-target-min, 24px);
-  min-block-size: var(--agent-target-min, 24px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  inline-size: var(--agent-target-min, 24px);
+  block-size: var(--agent-target-min, 24px);
+  padding: 0;
   border-radius: 999px;
   border: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.24));
   background: var(--bg-card, #14171d);
   color: var(--ink, #f5f7fa);
+  font-size: 11px;
   font-weight: 700;
+  line-height: 1;
   cursor: pointer;
 }
 
@@ -345,12 +361,12 @@ dialog.agent-drawer-dialog:modal {
   color: var(--agent-warn-ink, #fbbf24);
   font-size: 12px;
 
-  &[data-visible="false"] { visibility: hidden; opacity: 0; }
-  &[data-visible="true"] { visibility: visible; opacity: 1; }
+  &[data-visible="false"] { display: none; }
+  &[data-visible="true"] { display: flex; }
 }
 
-.agent-copy-wrap { display: inline-flex; align-items: center; gap: 6px; }
-.agent-copy-tip { font-size: 11px; color: var(--active, #34d399); }
+.agent-copy-wrap { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.agent-copy-tip { font-size: 11px; color: var(--active, #34d399); &:empty { display: none; } }
 
 /* Tooltips & Explicit Per-Pair Anchor Positioning (Safari 26 Safe) */
 .agent-tooltip {
