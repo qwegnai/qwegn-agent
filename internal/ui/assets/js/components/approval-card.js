@@ -52,18 +52,20 @@ export function renderApprovalCard(approval, ctx) {
   );
 
   const verdict = approval.guard_verdict || "skipped";
-  const confText =
-    typeof approval.guard_confidence === "number" && Number.isFinite(approval.guard_confidence)
-      ? approval.guard_confidence.toFixed(2)
-      : "—";
-  const guardGlyph = verdict === "deny" ? "✕" : verdict === "confirm" ? "⚠" : "✓";
+  const hasConf = typeof approval.guard_confidence === "number" && Number.isFinite(approval.guard_confidence);
+  const guardText = hasConf
+    ? ` Guard: ${verdict} · ${approval.guard_confidence.toFixed(2)}`
+    : verdict === "skipped"
+      ? " Guard: not evaluated"
+      : ` Guard: ${verdict}`;
+  const guardGlyph = verdict === "deny" ? "✕" : verdict === "confirm" ? "⚠" : !hasConf && verdict === "skipped" ? "○" : "✓";
 
   const guardBadges = [
     h(
       "span",
       { className: `agent-guard-badge is-${verdict}` },
       h("span", { "aria-hidden": "true", text: guardGlyph }),
-      ` Guard: ${verdict} · ${confText}`
+      guardText
     ),
   ];
 

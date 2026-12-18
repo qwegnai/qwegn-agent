@@ -7,6 +7,7 @@
   border: none;
   padding: 2px 0;
   box-shadow: none;
+  &.is-continuation { margin-top: -6px; }
 }
 
 .agent-msg.is-user {
@@ -105,7 +106,7 @@ summary.agent-compact-pill-summary {
 
 .agent-pill-preview {
   font-size: 11.5px;
-  color: #7c8598;
+  color: var(--agent-ink-muted, #8b94a5);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -118,9 +119,10 @@ summary.agent-compact-pill-summary {
   gap: 7px;
   flex-shrink: 0;
   font-size: 11px;
-  color: #7c8598;
+  color: var(--agent-ink-muted, #8b94a5);
   font-variant-numeric: tabular-nums;
 }
+#agent-root .agent-pill-dur, #agent-root .agent-turn-elapsed { color: var(--agent-ink-muted, #8b94a5); font-size: 11px; font-weight: 400; }
 
 .agent-pill-chev {
   display: inline-block;
@@ -263,13 +265,9 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   flex-shrink: 0;
 }
 
-.agent-project-cwd {
-  font-size: 10.5px;
-  color: #6f788a;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
+.agent-project-cwd { font-size: 10.5px; color: var(--agent-ink-muted, #8b94a5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-session-glyph { inline-size: 14px; flex: 0 0 14px; text-align: center; font-size: 11px; line-height: 1.5; &.is-running { color: var(--accent, #67c8ff); } &.is-awaiting_approval, &.is-paused { color: var(--agent-warn-ink); } &.is-error { color: var(--error, #f87171); } &.is-idle { color: var(--active, #34d399); } }
+.agent-session-copy { min-inline-size: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
 
 .agent-project-add-chat {
   appearance: none;
@@ -365,7 +363,7 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
 }
 
 .agent-mcp-name { font-size: 12px; font-weight: 600; color: #e2e8f0; }
-.agent-mcp-origin { font-size: 10px; color: #6f788a; }
+.agent-mcp-origin { font-size: 10.5px; color: var(--agent-ink-muted, #8b94a5); }
 
 .agent-mcp-right {
   display: inline-flex;
@@ -461,12 +459,7 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   padding: 4px 8px 0;
 }
 
-.agent-turn-elapsed {
-  font-size: 11px;
-  color: #7c8598;
-  padding-inline: 4px;
-  user-select: none;
-}
+.agent-turn-elapsed { color: var(--agent-ink-muted, #8b94a5); padding-inline: 4px; user-select: none; }
 
 .agent-mcp-presets {
   margin-top: 6px;

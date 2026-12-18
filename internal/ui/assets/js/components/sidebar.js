@@ -41,7 +41,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
   let remoteFilterActive = false;
   let newProjFormOpen = false;
   let creatingProject = false;
-  const collapsedProjects = new Set();
+  const userToggledProjects = new Map();
 
   const newBtn = h("button", {
     id: "agent-new-session-btn",
@@ -278,15 +278,17 @@ export function createSidebar(container, store, api, bridge, callbacks) {
         "aria-current": isActive ? "page" : null,
         on: { click: () => callbacks.onSelectSession(session.id) },
       },
-      h("span", { className: "agent-session-title", text: titleText }),
+      h("span", {
+        className: `agent-session-glyph is-${session.status || "idle"}`,
+        title: badge.label,
+        "aria-hidden": "true",
+        text: badge.glyph,
+      }),
       h(
         "span",
-        { className: "agent-session-meta mono" },
-        h("span", {
-          className: `agent-session-status is-${session.status || "idle"}`,
-          text: `${badge.glyph} ${badge.label}`,
-        }),
-        ` · ${formatRelativeTime(session.updated_at)}`
+        { className: "agent-session-copy" },
+        h("span", { className: "agent-session-title", title: titleText, text: titleText }),
+        h("span", { className: "agent-session-meta mono", text: `${badge.label} · ${formatRelativeTime(session.updated_at)}` })
       )
     );
 
@@ -338,10 +340,19 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     }
 
     const groupNodes = [];
+    const totalGroups = projects.length + (quickChats.length > 0 || projects.length === 0 ? 1 : 0);
+    const activeProjectId = state.activeSession?.project_id || state.activeProjectId || "";
+    const resolveCollapsed = (gid, hasActive) => {
+      if (q) return false;
+      if (userToggledProjects.has(gid)) return userToggledProjects.get(gid);
+      return !hasActive && totalGroups > 1;
+    };
+
     for (const proj of projects) {
       const chats = byProject.get(proj.id) || [];
       if (q && chats.length === 0 && !proj.name.toLowerCase().includes(q)) continue;
-      const isCollapsed = q ? false : collapsedProjects.has(proj.id) || (proj.collapsed && !collapsedProjects.has(`open:${proj.id}`));
+      const hasActive = proj.id === activeProjectId || chats.some((s) => s.id === state.activeSessionId);
+      const isCollapsed = resolveCollapsed(proj.id, hasActive);
       const branchPill = proj.git_branch
         ? h("span", { className: "agent-project-branch-pill", title: `Git branch: ${proj.git_branch}`, text: `⎇ ${proj.git_branch}` })
         : null;
@@ -362,13 +373,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
                 "aria-expanded": isCollapsed ? "false" : "true",
                 on: {
                   click: () => {
-                    if (isCollapsed) {
-                      collapsedProjects.delete(proj.id);
-                      collapsedProjects.add(`open:${proj.id}`);
-                    } else {
-                      collapsedProjects.add(proj.id);
-                      collapsedProjects.delete(`open:${proj.id}`);
-                    }
+                    userToggledProjects.set(proj.id, !isCollapsed);
                     renderSessionList(store.getState());
                   },
                 },
@@ -418,7 +423,8 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     }
 
     if (quickChats.length > 0 || projects.length === 0) {
-      const quickCollapsed = q ? false : collapsedProjects.has("__quick__");
+      const quickActive = (!activeProjectId && Boolean(state.activeSessionId)) || quickChats.some((s) => s.id === state.activeSessionId);
+      const quickCollapsed = resolveCollapsed("__quick__", quickActive);
       groupNodes.push(
         h(
           "li",
@@ -434,8 +440,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
                 "aria-expanded": quickCollapsed ? "false" : "true",
                 on: {
                   click: () => {
-                    if (quickCollapsed) collapsedProjects.delete("__quick__");
-                    else collapsedProjects.add("__quick__");
+                    userToggledProjects.set("__quick__", !quickCollapsed);
                     renderSessionList(store.getState());
                   },
                 },

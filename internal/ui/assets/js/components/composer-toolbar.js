@@ -306,9 +306,11 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
       "aria-label": "Composer tools",
       "aria-controls": inputId || "agent-composer-input",
     },
-    h("div", { className: "agent-toolbar-group", role: "group", "aria-label": "Insert context" }, slashBtn, mentionBtn, attachBtn),
+    h("div", { className: "agent-toolbar-group is-inputs", role: "group", "aria-label": "Insert context" }, slashBtn, mentionBtn, attachBtn),
     h("span", { className: "agent-toolbar-sep", role: "separator", "aria-orientation": "vertical" }),
-    h("div", { className: "agent-toolbar-group", role: "group", "aria-label": "Session capabilities" }, webBtn, planBtn, autopilotBtn, presetBtn)
+    h("div", { className: "agent-toolbar-group agent-mode-segment", role: "group", "aria-label": "Session capabilities" }, webBtn, planBtn, autopilotBtn),
+    h("span", { className: "agent-toolbar-sep", role: "separator", "aria-orientation": "vertical" }),
+    presetBtn
   );
 
   const items = [slashBtn, mentionBtn, attachBtn, webBtn, planBtn, autopilotBtn, presetBtn];

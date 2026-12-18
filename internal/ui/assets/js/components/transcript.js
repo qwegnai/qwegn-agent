@@ -7,6 +7,7 @@
 import { formatBytes, h, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
 import { renderApprovalCard } from "./approval-card.js";
+import { createComposerDock, isApprovalPending } from "./approval-dock.js";
 import { submitComposerOrQueue } from "./composer-actions.js";
 import { createComposerDraftStore, DEFAULT_COMPOSER_PLACEHOLDER } from "./composer-drafts.js";
 import { createComposerPalettes } from "./composer-palette.js";
@@ -48,6 +49,8 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   const reasoningOpenById = new Set();
   const toolDetailsOpenById = new Set();
   const burstOpenKeys = new Set();
+  const lastToolStatusById = new Map();
+  const isAutoCollapseTools = () => { try { return window.localStorage?.getItem("qwg.agent.autoCollapseSucceededTools") !== "false"; } catch (_) { return true; } };
 
   const announcedQuestions = new Set();
   const sessionPanels = createSessionPanels({ store, api, bridge, rootEl: callbacks.rootEl });
@@ -55,20 +58,18 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   const historyHostEl = h("div", { className: "agent-history-host" });
   const liveHostEl = h("div", { className: "agent-live-host" });
   const transcriptEl = h("div", { id: "agent-transcript", className: "agent-transcript", "aria-live": "off" }, emptyStageEl, historyHostEl, liveHostEl);
-
-  const jumpApprovalBtn = h("button", { id: "agent-jump-approval-btn", type: "button", className: "btn btn-primary btn-sm agent-jump-approval-btn", hidden: true }, h("span", { "aria-hidden": "true", text: "⚠" }), " Jump to Pending Approval");
   const scrollBottomBtn = h("button", { id: "agent-scroll-bottom-btn", type: "button", className: "btn btn-sm chat-scroll-bottom-btn", "aria-label": "Jump to latest messages", hidden: true, text: "↓ Latest" });
-  const transcriptWrapEl = h("div", { className: "agent-transcript-wrap" }, ...sessionPanels.elements, transcriptEl, jumpApprovalBtn, scrollBottomBtn);
+  const transcriptWrapEl = h("div", { className: "agent-transcript-wrap" }, ...sessionPanels.elements, transcriptEl, scrollBottomBtn);
 
   const attachmentsStripEl = h("div", { id: "agent-attachments-strip", className: "chat-attachments-strip", hidden: true });
   const contextChipsEl = h("div", { id: "agent-context-chips", className: "chat-attachments-strip", hidden: true });
   const visionWarnEl = h("p", { id: "agent-vision-warn", className: "agent-vision-warn", role: "status", hidden: true, text: "Loaded model does not report vision support; image/video attachments may be ignored." });
   const composerInput = h("textarea", { id: "agent-composer-input", name: "content", rows: "3", className: "input chat-composer-input", placeholder: DEFAULT_COMPOSER_PLACEHOLDER });
   const fileInput = h("input", { id: "agent-file-input", type: "file", accept: "image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm", multiple: true, hidden: true });
-  const composerStatusEl = h("span", { id: "agent-composer-status", className: "panel-sub mono", text: "Ready" });
   const effortSelect = h("select", { id: "agent-effort-select", name: "reasoning_effort", className: "select select-sm" }, EFFORT_CHOICES.map(([v, t]) => h("option", { value: v, text: t })));
   const stopBtn = h("button", { id: "agent-stop-btn", type: "button", className: "btn btn-danger btn-sm", hidden: true, text: "Stop" });
   const sendBtn = h("button", { id: "agent-send-btn", type: "submit", className: "btn btn-primary btn-sm", text: "Send" });
+  const composerDock = createComposerDock({ rootEl: callbacks.rootEl, api, store, bridge, onSyncSession: callbacks.onSyncSession });
 
   let palettes = null;
   let togglingKey = "";
@@ -105,42 +106,23 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     queueTray.el, contextChipsEl, attachmentsStripEl, visionWarnEl,
     h("label", { for: "agent-composer-input", className: "sr-only", text: "Message Agent" }), composerInput,
     h("div", { className: "chat-composer-bar" },
-      h("div", { className: "chat-composer-left" }, toolbar.el, fileInput, composerStatusEl),
+      h("div", { className: "chat-composer-left" }, toolbar.el, fileInput),
       h("div", { className: "chat-composer-right" }, h("label", { for: "agent-effort-select", className: "chat-effort-label", text: "Effort" }), effortSelect, stopBtn, sendBtn)
     )
   );
-  const composerWrap = h("div", { className: "agent-composer-wrap" }, composerForm);
+  const composerWrap = h("div", { className: "agent-composer-wrap" }, composerDock.el, composerForm);
 
   container.replaceChildren(transcriptWrapEl, composerWrap);
 
-  let liveArticleEl = null, liveStreamingPillEl = null, liveReasoningDetails = null, liveReasoningBody = null, liveContentEl = null, elapsedTimerId = 0;
+  let liveArticleEl = null, liveContinuation = false, liveReasoningDetails = null, liveReasoningBody = null, liveContentEl = null, elapsedTimerId = 0;
 
   const isNearBottom = () => transcriptEl.scrollHeight - transcriptEl.scrollTop - transcriptEl.clientHeight <= SCROLL_LATCH_PX;
-  const scrollToBottom = () => {
-    transcriptEl.scrollTop = transcriptEl.scrollHeight;
-    autoFollowScroll = true;
-    scrollBottomBtn.hidden = true;
-  };
-
-  function updateStickyIndicators() {
-    scrollBottomBtn.hidden = autoFollowScroll || isNearBottom();
-    const pendingCard = transcriptEl.querySelector(".agent-approval-card.is-pending");
-    if (!pendingCard) { jumpApprovalBtn.hidden = true; return; }
-    const viewRect = transcriptEl.getBoundingClientRect();
-    const cardRect = pendingCard.getBoundingClientRect();
-    jumpApprovalBtn.hidden = cardRect.bottom > viewRect.top + 16 && cardRect.top < viewRect.bottom - 16;
-  }
+  const scrollToBottom = () => { transcriptEl.scrollTop = transcriptEl.scrollHeight; autoFollowScroll = true; scrollBottomBtn.hidden = true; };
+  const updateStickyIndicators = () => { scrollBottomBtn.hidden = autoFollowScroll || isNearBottom(); };
 
   listen(transcriptEl, "wheel", (ev) => { if (ev.deltaY < 0) { autoFollowScroll = false; updateStickyIndicators(); } }, { passive: true });
   listen(transcriptEl, "scroll", () => { if (isNearBottom()) autoFollowScroll = true; updateStickyIndicators(); }, { passive: true });
   listen(scrollBottomBtn, "click", () => { scrollToBottom(); updateStickyIndicators(); });
-  listen(jumpApprovalBtn, "click", () => {
-    const card = transcriptEl.querySelector(".agent-approval-card.is-pending");
-    if (!card) return;
-    card.scrollIntoView({ behavior: "auto", block: "center" });
-    card.querySelector(".agent-approval-title")?.focus();
-    updateStickyIndicators();
-  });
 
   function renderContextChips() {
     contextChipsEl.hidden = pendingContextRefs.length === 0;
@@ -206,7 +188,8 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     },
   });
 
-  listen(composerInput, "input", () => { palettes.handleInput(); persistActiveDraft(); });
+  listen(composerInput, "input", () => { palettes.handleInput(); persistActiveDraft(); updateComposerState(store.getState()); });
+  listen(window, "qwg:ui-pref", () => { renderHistory(store.getState()); });
 
   function updateVisionWarning(state) {
     const caps = state.dashboard?.model?.capabilities;
@@ -216,8 +199,9 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   function renderAttachmentsStrip() {
     updateVisionWarning(store.getState());
     attachmentsStripEl.hidden = pendingAttachments.length === 0;
-    if (pendingAttachments.length === 0) { attachmentsStripEl.replaceChildren(); return; }
+    if (pendingAttachments.length === 0) { attachmentsStripEl.replaceChildren(); updateComposerState(store.getState()); return; }
     replaceContent(attachmentsStripEl, pendingAttachments.map((att, idx) => h("span", { className: "agent-attachment-chip mono" }, `${att.name} (${formatBytes(att.size)})`, h("button", { type: "button", className: "agent-attachment-remove", "aria-label": `Remove attachment ${att.name}`, text: "×", on: { click: () => { pendingAttachments = pendingAttachments.filter((_, i) => i !== idx); persistActiveDraft(); renderAttachmentsStrip(); } } }))));
+    updateComposerState(store.getState());
   }
 
   async function addFiles(fileList) {
@@ -347,7 +331,14 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     const mountedRunIds = new Set();
     const mountedApprovalIds = new Set();
     const nodes = [];
+    const autoCollapse = isAutoCollapseTools();
+    for (const run of state.toolRunsById.values()) {
+      const prevSt = lastToolStatusById.get(run.id);
+      if (autoCollapse && run.status === "succeeded" && prevSt !== "succeeded") toolDetailsOpenById.delete(run.id);
+      lastToolStatusById.set(run.id, run.status);
+    }
 
+    let prevVisibleRole = "";
     for (const msg of state.messages) {
       if (msg.role === "tool") {
         const allLinked =
@@ -356,8 +347,10 @@ export function createTranscript(container, store, api, bridge, callbacks) {
         if (allLinked) continue;
       }
       const isUser = msg.role === "user";
+      const isContinuation = msg.role === "assistant" && prevVisibleRole === "assistant";
+      prevVisibleRole = msg.role;
       const roleLabel = isUser ? "You" : msg.role === "tool" ? "Tool" : "Agent";
-      const head = [h("span", { className: "agent-msg-role", text: roleLabel })];
+      const head = isContinuation ? [] : [h("span", { className: "agent-msg-role", text: roleLabel })];
       if (msg.compaction_state === "summarized") head.push(h("span", { className: "agent-compacted-badge", text: "Compacted · in summary" }));
       else if (msg.compaction_state === "dropped") head.push(h("span", { className: "agent-compacted-badge", text: "Compacted · archived" }));
       if (msg._optimistic) head.push(h("span", { className: "agent-pending-badge", text: "Sending…" }));
@@ -373,13 +366,14 @@ export function createTranscript(container, store, api, bridge, callbacks) {
         turnElapsed: turnElapsedByMsgId.get(msg.id) || "",
         onUndoLastTurn: () => triggerUndoLastTurn(false), rootEl: callbacks.rootEl, bridge,
       });
-      const article = h("article", { className: isUser ? "agent-msg is-user" : "agent-msg is-assistant", dataset: { messageId: msg.id, compaction: msg.compaction_state || "active" } }, h("div", { className: "agent-msg-head" }, head), h("div", { className: "agent-msg-body" }, parts), isUser ? null : footer);
+      const artCls = isUser ? "agent-msg is-user" : isContinuation ? "agent-msg is-assistant is-continuation" : "agent-msg is-assistant";
+      const article = h("article", { className: artCls, dataset: { messageId: msg.id, compaction: msg.compaction_state || "active" } }, head.length > 0 ? h("div", { className: "agent-msg-head" }, head) : null, h("div", { className: "agent-msg-body" }, parts), isUser ? null : footer);
       nodes.push(isUser ? h("div", { className: "agent-user-turn-wrap" }, article, footer) : article);
     }
 
     for (const run of state.toolRunsById.values()) if (!mountedRunIds.has(run.id)) nodes.push(buildToolCardNode(run, state));
     for (const appr of state.approvalsById.values()) {
-      if (!mountedApprovalIds.has(appr.id)) nodes.push(mountApprovalNode(appr));
+      if (!isApprovalPending(appr) && !mountedApprovalIds.has(appr.id)) nodes.push(mountApprovalNode(appr));
       if (appr.decision === "pending" && lastAnnouncedApprovalId !== appr.id) {
         lastAnnouncedApprovalId = appr.id;
         announce(callbacks.rootEl, `Approval required for ${appr.tool_name || "tool"}: ${appr.risk_summary || "review action"}`, "assertive");
@@ -394,53 +388,47 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   function patchLiveTurnInPlace(state) {
     const live = state.liveTurn;
     if (!live || (!live.reasoning && !live.content && state.activeSession?.status !== "running")) {
-      liveHostEl.replaceChildren();
-      liveArticleEl = null; liveStreamingPillEl = null;
-      return;
+      liveHostEl.replaceChildren(); liveArticleEl = null; return;
     }
-    if (!liveArticleEl) {
-      const built = createLiveTurnArticle(reasoningOpenById);
-      liveArticleEl = built.articleEl; liveStreamingPillEl = built.streamingPillEl;
-      liveReasoningDetails = built.reasoningDetails; liveReasoningBody = built.reasoningBody; liveContentEl = built.contentEl;
+    const lastNonTool = [...state.messages].reverse().find((m) => m.role !== "tool");
+    const wantContinuation = lastNonTool?.role === "assistant";
+    if (!liveArticleEl || liveContinuation !== wantContinuation) {
+      liveContinuation = wantContinuation;
+      const built = createLiveTurnArticle(reasoningOpenById, wantContinuation);
+      liveArticleEl = built.articleEl; liveReasoningDetails = built.reasoningDetails; liveReasoningBody = built.reasoningBody; liveContentEl = built.contentEl;
       liveHostEl.replaceChildren(liveArticleEl);
     }
     liveReasoningDetails.hidden = !live.reasoning;
     if (live.reasoning) liveReasoningBody.textContent = live.reasoning;
-    if (live.content) renderMarkdownInto(liveContentEl, live.content, bridge, true);
-    else liveContentEl.textContent = "";
+    if (live.content) renderMarkdownInto(liveContentEl, live.content, bridge, true); else liveContentEl.textContent = "";
     if (autoFollowScroll) scrollToBottom();
     updateStickyIndicators();
   }
 
-  function patchLiveToolOutputsInPlace(state) {
-    patchLiveToolOutputs(historyHostEl, state);
-    if (autoFollowScroll) scrollToBottom();
-  }
-
-  function patchUndoBusyGuards(state) {
-    patchUndoBusyGuardsDOM(historyHostEl, state);
-  }
+  const patchLiveToolOutputsInPlace = (state) => { patchLiveToolOutputs(historyHostEl, state); if (autoFollowScroll) scrollToBottom(); };
+  const patchUndoBusyGuards = (state) => patchUndoBusyGuardsDOM(historyHostEl, state);
 
   function syncLiveElapsed(state) {
     const info = formatTurnStatusText(state.activeSession, state.liveTurn, state.messages, state.questionsById);
     if (typeof info === "string") {
-      composerStatusEl.textContent = info;
+      composerDock.updateStatus(info, state.activeSession?.status);
       if (elapsedTimerId) { window.clearInterval(elapsedTimerId); elapsedTimerId = 0; }
       return;
     }
-    composerStatusEl.textContent = info.text;
-    if (liveStreamingPillEl) liveStreamingPillEl.textContent = info.elapsed ? `Streaming… · ${info.elapsed}` : "Streaming…";
+    composerDock.updateStatus(info, state.activeSession?.status);
     if (!elapsedTimerId) elapsedTimerId = window.setInterval(() => syncLiveElapsed(store.getState()), 250);
   }
 
   function updateComposerState(state) {
     const session = state.activeSession;
     const isActiveTurn = session?.status === "running" || session?.status === "awaiting_approval";
+    const hasInput = Boolean(composerInput.value.trim() || pendingAttachments.length > 0 || pendingContextRefs.length > 0);
+    composerDock.updateApprovals(state);
     stopBtn.hidden = !isActiveTurn;
     sendBtn.hidden = false;
     sendBtn.textContent = isActiveTurn ? "Queue" : "Send";
     sendBtn.title = isActiveTurn ? "Enter to queue · ⌘+Enter to steer after current tool" : "Send message";
-    sendBtn.disabled = !session || sendingSessionIds.has(session.id);
+    sendBtn.disabled = !session || sendingSessionIds.has(session.id) || !hasInput;
     effortSelect.disabled = !session;
     effortSelect.value = session?.params?.reasoning_effort || "inherit";
     toolbar.update({ session, settings: state.settings, presets: state.presets });
@@ -490,6 +478,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       palettes.destroy();
       toolbar.destroy();
       queueTray.destroy();
+      composerDock.destroy();
       for (const fn of listenerCleanups) fn();
       listenerCleanups.length = 0;
       container.replaceChildren();

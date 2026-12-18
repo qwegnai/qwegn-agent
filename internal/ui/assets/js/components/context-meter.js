@@ -273,6 +273,8 @@ export function createContextMeter(container, store, api, bridge, callbacks) {
       }
       continueBtn.setAttribute("aria-disabled", continuing ? "true" : "false");
     }
+
+    container.hidden = !session || (used === 0 && compactions.length === 0 && restartBannerEl.hidden && pausedBannerEl.hidden);
   }
 
   function destroy() {

@@ -183,6 +183,12 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
   const manageEnvBtn = h("button", { id: "agent-manage-env-btn", type: "button", className: "btn btn-sm", hidden: true, text: "Manage", on: { click: (ev) => onOpenSubview("env", ev.currentTarget) } });
 
   const defaultWebInput = createSwitchInput("agent-set-default-web");
+  const autoCollapseToolsInput = createSwitchInput("agent-set-autocollapse-tools");
+  try { autoCollapseToolsInput.checked = window.localStorage?.getItem("qwg.agent.autoCollapseSucceededTools") !== "false"; } catch (_) { autoCollapseToolsInput.checked = true; }
+  autoCollapseToolsInput.addEventListener("change", () => {
+    try { window.localStorage?.setItem("qwg.agent.autoCollapseSucceededTools", autoCollapseToolsInput.checked ? "true" : "false"); } catch (_) {}
+    window.dispatchEvent(new CustomEvent("qwg:ui-pref"));
+  });
   const webLockedNoteEl = h("p", { id: "agent-settings-web-locked-note", className: "agent-locked-note mono", hidden: true }, h("span", { "aria-hidden": "true", text: "🔒" }), " Locked off on disk via locked.allow_web_tools=false.");
   const webProviderSelect = h("select", { id: "agent-set-web-provider", className: "select select-sm" }, WEB_PROVIDER_OPTIONS.map(([v, t]) => h("option", { value: v, text: t })));
   const webTip = createTipPair(
@@ -214,7 +220,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
   );
 
   const groups = [
-    h("fieldset", { className: "agent-settings-group" }, h("legend", { text: "Workspace & Layout" }), h("div", { className: "agent-layout-cards" }, layoutCards.map((c) => c.card))),
+    h("fieldset", { className: "agent-settings-group" }, h("legend", { text: "Workspace & Layout" }), h("div", { className: "agent-layout-cards" }, layoutCards.map((c) => c.card)), h("label", { for: "agent-set-autocollapse-tools", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Auto-collapse succeeded tool calls" }), h("span", { className: "agent-setting-row-desc", text: "Keep completed tool calls compact; keep errors expanded." })), autoCollapseToolsInput)),
     h(
       "fieldset",
       { className: "agent-settings-group" },

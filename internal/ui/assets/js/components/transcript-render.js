@@ -6,6 +6,7 @@
 import { createCopyIconButton, formatDuration, h, iconSvg, isValidSha256, replaceContent } from "../dom.js";
 import { announce, safeSetRenderedHtml } from "../platform.js";
 import { computeTurnDurationsByMsgId } from "../store-live.js";
+import { isApprovalPending } from "./approval-dock.js";
 import { isCompactReadTool, renderToolBurstGroup, renderToolCard } from "./tool-card.js";
 
 export { computeTurnDurationsByMsgId };
@@ -274,7 +275,11 @@ export function renderMessagePart(msg, part, state, deps, mountedRunIds, mounted
     for (const appr of state.approvalsById.values()) {
       if (appr.tool_run_id === run.id && !mountedApprovalIds.has(appr.id)) {
         mountedApprovalIds.add(appr.id);
-        slot.appendChild(deps.mountApprovalNode(appr));
+        slot.appendChild(
+          isApprovalPending(appr)
+            ? h("div", { className: "agent-approval-pinned-note" }, h("span", { "aria-hidden": "true", text: "⚠" }), " Approval required — review above composer")
+            : deps.mountApprovalNode(appr)
+        );
       }
     }
     return slot;
@@ -454,7 +459,7 @@ export async function executeUndoLastTurn({ api, store, bridge, rootEl, composer
   }
 }
 
-export function createLiveTurnArticle(reasoningOpenById) {
+export function createLiveTurnArticle(reasoningOpenById, isContinuation = false) {
   const reasoningBody = h("pre", { className: "agent-reasoning-body mono" });
   const reasoningDetails = h(
     "details",
@@ -471,8 +476,9 @@ export function createLiveTurnArticle(reasoningOpenById) {
     ),
     reasoningBody
   );
-  const streamingPillEl = h("span", { className: "agent-streaming-pill", text: "Streaming…" });
+  const streamingPillEl = h("span", { className: "agent-streaming-pill", text: "Streaming" });
   const contentEl = h("div", { className: "agent-msg-text probe-markdown" });
-  const articleEl = h("article", { className: "agent-msg is-assistant is-streaming" }, h("div", { className: "agent-msg-head" }, h("span", { className: "agent-msg-role", text: "Agent" }), streamingPillEl), h("div", { className: "agent-msg-body" }, reasoningDetails, contentEl));
+  const headNodes = isContinuation ? [streamingPillEl] : [h("span", { className: "agent-msg-role", text: "Agent" }), streamingPillEl];
+  const articleEl = h("article", { className: isContinuation ? "agent-msg is-assistant is-streaming is-continuation" : "agent-msg is-assistant is-streaming" }, h("div", { className: "agent-msg-head" }, headNodes), h("div", { className: "agent-msg-body" }, reasoningDetails, contentEl));
   return { articleEl, streamingPillEl, reasoningDetails, reasoningBody, contentEl };
 }
