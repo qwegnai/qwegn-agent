@@ -35,19 +35,22 @@ var (
 	ErrProcessExited = errors.New("sandbox: background process has exited")
 )
 
-// BackgroundRequest configures a long-running background shell command inside Seatbelt.
+// BackgroundRequest configures a long-running background shell command (sandboxed by default).
 type BackgroundRequest struct {
-	SessionID             string
-	Command               string
-	Label                 string
-	WorkspaceRoot         string
-	ScratchEnvDir         string
-	AgentDataDir          string
-	RealHomeDir           string
-	EnvAllowlist          []string
-	SandboxExtraReadPaths []string
-	AllowLoopback         bool
-	OnChange              func(sessionID string)
+	SessionID              string
+	Command                string
+	Label                  string
+	WorkspaceRoot          string
+	ScratchEnvDir          string
+	AgentDataDir           string
+	RealHomeDir            string
+	EnvAllowlist           []string
+	EnvVars                map[string]string
+	SandboxExtraReadPaths  []string
+	SandboxExtraWritePaths []string
+	AllowLoopback          bool
+	Unsandboxed            bool // Only set by policy after live Decision Model approval.
+	OnChange               func(sessionID string)
 }
 
 // BackgroundProcessInfo captures immutable/live metadata for one session-owned background process.
@@ -138,12 +141,13 @@ func (pm *ProcessManager) Start(_ context.Context, req BackgroundRequest) (Backg
 		return BackgroundProcessInfo{}, errors.New("sandbox: background process requires session_id and command")
 	}
 	vp, err := validateProfileOptions(ProfileOptions{
-		WorkspaceRoot:         req.WorkspaceRoot,
-		ScratchEnvDir:         req.ScratchEnvDir,
-		AgentDataDir:          req.AgentDataDir,
-		RealHomeDir:           req.RealHomeDir,
-		SandboxExtraReadPaths: req.SandboxExtraReadPaths,
-		AllowLoopback:         req.AllowLoopback,
+		WorkspaceRoot:          req.WorkspaceRoot,
+		ScratchEnvDir:          req.ScratchEnvDir,
+		AgentDataDir:           req.AgentDataDir,
+		RealHomeDir:            req.RealHomeDir,
+		SandboxExtraReadPaths:  req.SandboxExtraReadPaths,
+		SandboxExtraWritePaths: req.SandboxExtraWritePaths,
+		AllowLoopback:          req.AllowLoopback,
 	})
 	if err != nil {
 		return BackgroundProcessInfo{}, err
@@ -370,10 +374,16 @@ func (pm *ProcessManager) launchManagedProcess(req BackgroundRequest, vp validat
 	}
 
 	procCtx, procCancel := context.WithCancel(context.Background())
-	// #nosec G204 -- fixed /usr/bin/sandbox-exec wrapping validated inline Seatbelt profile.
-	cmd := exec.CommandContext(procCtx, pm.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
+	var cmd *exec.Cmd
+	if req.Unsandboxed {
+		// #nosec G204 -- reachable only after live Decision Model approval with AST red-lines enforced.
+		cmd = exec.CommandContext(procCtx, "/bin/sh", "-c", "--", req.Command)
+	} else {
+		// #nosec G204 -- fixed /usr/bin/sandbox-exec wrapping validated inline Seatbelt profile.
+		cmd = exec.CommandContext(procCtx, pm.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
+	}
 	cmd.Dir = vp.workspace
-	cmd.Env = buildScrubbedEnv(vp.scratchEnv, vp.extraReads, req.EnvAllowlist)
+	cmd.Env = buildScrubbedEnv(vp.scratchEnv, vp.extraReads, req.EnvAllowlist, req.EnvVars)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Group termination is explicitly orchestrated by terminateGroup (-pgid).
 	cmd.Cancel = func() error { return nil }

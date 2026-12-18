@@ -165,8 +165,11 @@ type ExecEnv struct {
 	RealHomeDir             string // Canonical user $HOME (passed to Seatbelt sensitive denies).
 	Jail                    *sandbox.WorkspaceJail
 	EnvAllowlist            []string
+	EnvVars                 map[string]string
 	SandboxExtraReadPaths   []string
+	SandboxExtraWritePaths  []string
 	AllowBackgroundLoopback bool
+	AllowUnsandboxed        bool
 	Processes               ProcessController
 	WebToolsEnabled         bool
 	WebSearchProvider       string

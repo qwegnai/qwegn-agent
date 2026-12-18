@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/url"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 )
@@ -26,6 +28,11 @@ const (
 	DefaultEngineURL                      = "http://127.0.0.1:8080"
 	DefaultApprovalTTLSeconds             = 300
 	DefaultWebSearchProvider              = "auto"
+	DefaultInterfaceLayout                = "software_engineering"
+	DefaultQueueMode                      = "queue"
+	DefaultComposerSendKey                = "enter"
+	MaxShellEnvVars                       = 64
+	MaxShellEnvValueBytes                 = 8 * 1024
 	DefaultMaxDownloadBytes         int64 = 50 * 1024 * 1024
 	MaxAllowedDownloadBytes         int64 = 256 * 1024 * 1024
 	MaxSystemPromptBytes                  = 32 * 1024
@@ -71,17 +78,50 @@ func (m ApprovalMode) IsUIAllowed() bool {
 
 // ErgonomicSettings holds user-tunable settings modifiable via HTTP PATCH.
 type ErgonomicSettings struct {
-	DefaultApprovalMode      ApprovalMode `json:"default_approval_mode"`
-	MaxStepsPerTurn          int          `json:"max_steps_per_turn"`
-	MaxConsecutiveToolErrors int          `json:"max_consecutive_tool_errors"`
-	CompactionThresholdRatio float64      `json:"compaction_threshold_ratio"`
-	ToolTimeoutSeconds       int          `json:"tool_timeout_seconds"`
-	ScratchTTLDays           int          `json:"scratch_ttl_days"`
-	DefaultSystemPrompt      string       `json:"default_system_prompt"`
-	DefaultReasoningEffort   string       `json:"default_reasoning_effort"`
-	DefaultTemperature       *float64     `json:"default_temperature"`
-	DefaultWebTools          bool         `json:"default_web_tools"`
-	WebSearchProvider        string       `json:"web_search_provider"`
+	DefaultApprovalMode      ApprovalMode      `json:"default_approval_mode"`
+	MaxStepsPerTurn          int               `json:"max_steps_per_turn"`
+	MaxConsecutiveToolErrors int               `json:"max_consecutive_tool_errors"`
+	CompactionThresholdRatio float64           `json:"compaction_threshold_ratio"`
+	ToolTimeoutSeconds       int               `json:"tool_timeout_seconds"`
+	ScratchTTLDays           int               `json:"scratch_ttl_days"`
+	DefaultSystemPrompt      string            `json:"default_system_prompt"`
+	DefaultReasoningEffort   string            `json:"default_reasoning_effort"`
+	DefaultTemperature       *float64          `json:"default_temperature"`
+	DefaultWebTools          bool              `json:"default_web_tools"`
+	WebSearchProvider        string            `json:"web_search_provider"`
+	InterfaceLayout          string            `json:"interface_layout"`
+	DefaultQueueMode         string            `json:"default_queue_mode"`
+	ComposerSendKey          string            `json:"composer_send_key"`
+	SandboxEnabled           bool              `json:"sandbox_enabled"`
+	ShellEnvVars             map[string]string `json:"shell_env_vars"`
+}
+
+// MaskedShellEnvVar exposes metadata for a stored global env var without leaking its value.
+type MaskedShellEnvVar struct {
+	Key    string `json:"key"`
+	Set    bool   `json:"set"`
+	Length int    `json:"length"`
+}
+
+// MaskedShellEnvVars returns sorted key metadata for ShellEnvVars with zero plaintext values.
+func (e ErgonomicSettings) MaskedShellEnvVars() []MaskedShellEnvVar {
+	if len(e.ShellEnvVars) == 0 {
+		return []MaskedShellEnvVar{}
+	}
+	keys := make([]string, 0, len(e.ShellEnvVars))
+	for k := range e.ShellEnvVars {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]MaskedShellEnvVar, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, MaskedShellEnvVar{
+			Key:    k,
+			Set:    true,
+			Length: len(e.ShellEnvVars[k]),
+		})
+	}
+	return out
 }
 
 // ToolRules defines disk-locked shell policy glob lists.
@@ -95,16 +135,20 @@ type ToolRules struct {
 type LockedSettings struct {
 	EngineURL               string    `json:"engine_url"`
 	AllowAutoMode           bool      `json:"allow_auto_mode"`
+	AllowUnsandboxedExec    bool      `json:"allow_unsandboxed_exec"`
 	ShellEnvAllowlist       []string  `json:"shell_env_allowlist"`
 	ToolRules               ToolRules `json:"tool_rules"`
 	AllowedWorkspaceRoots   []string  `json:"allowed_workspace_roots"`
 	SandboxExtraReadPaths   []string  `json:"sandbox_extra_read_paths"`
+	SandboxExtraWritePaths  []string  `json:"sandbox_extra_write_paths"`
 	ApprovalTTLSeconds      int       `json:"approval_ttl_seconds"`
 	AllowWebTools           bool      `json:"allow_web_tools"`
 	AllowBackgroundLoopback bool      `json:"allow_loopback_background"`
 	WebSearchEndpoint       string    `json:"web_search_endpoint"`
 	WebDomainAllowlist      []string  `json:"web_domain_allowlist"`
 	WebDomainDenylist       []string  `json:"web_domain_denylist"`
+	BrowserURLAllowlist     []string  `json:"browser_url_allowlist"`
+	BrowserURLDenylist      []string  `json:"browser_url_denylist"`
 	MaxDownloadBytes        int64     `json:"max_download_bytes"`
 }
 
@@ -159,6 +203,12 @@ type SettingsPatch struct {
 	DefaultTemperature       Optional[float64] `json:"default_temperature"`
 	DefaultWebTools          *bool             `json:"default_web_tools,omitempty"`
 	WebSearchProvider        *string           `json:"web_search_provider,omitempty"`
+	InterfaceLayout          *string           `json:"interface_layout,omitempty"`
+	DefaultQueueMode         *string           `json:"default_queue_mode,omitempty"`
+	ComposerSendKey          *string           `json:"composer_send_key,omitempty"`
+	SandboxEnabled           *bool             `json:"sandbox_enabled,omitempty"`
+	ShellEnvVarsSet          map[string]string `json:"shell_env_vars_set,omitempty"`
+	ShellEnvVarsDelete       []string          `json:"shell_env_vars_delete,omitempty"`
 }
 
 // LockedKeys returns a defensive copy of the disk-locked setting key names.
@@ -166,16 +216,20 @@ func LockedKeys() []string {
 	return []string{
 		"engine_url",
 		"allow_auto_mode",
+		"allow_unsandboxed_exec",
 		"shell_env_allowlist",
 		"tool_rules",
 		"allowed_workspace_roots",
 		"sandbox_extra_read_paths",
+		"sandbox_extra_write_paths",
 		"approval_ttl_seconds",
 		"allow_web_tools",
 		"allow_loopback_background",
 		"web_search_endpoint",
 		"web_domain_allowlist",
 		"web_domain_denylist",
+		"browser_url_allowlist",
+		"browser_url_denylist",
 		"max_download_bytes",
 	}
 }
@@ -196,11 +250,17 @@ func DefaultSettings(settingsPath string) Settings {
 			DefaultTemperature:       nil,
 			DefaultWebTools:          false,
 			WebSearchProvider:        DefaultWebSearchProvider,
+			InterfaceLayout:          DefaultInterfaceLayout,
+			DefaultQueueMode:         DefaultQueueMode,
+			ComposerSendKey:          DefaultComposerSendKey,
+			SandboxEnabled:           true,
+			ShellEnvVars:             map[string]string{},
 		},
 		Locked: LockedSettings{
-			EngineURL:         DefaultEngineURL,
-			AllowAutoMode:     false,
-			ShellEnvAllowlist: []string{},
+			EngineURL:            DefaultEngineURL,
+			AllowAutoMode:        false,
+			AllowUnsandboxedExec: true,
+			ShellEnvAllowlist:    []string{},
 			ToolRules: ToolRules{
 				Deny:  []string{},
 				Ask:   []string{},
@@ -208,12 +268,15 @@ func DefaultSettings(settingsPath string) Settings {
 			},
 			AllowedWorkspaceRoots:   []string{},
 			SandboxExtraReadPaths:   []string{},
+			SandboxExtraWritePaths:  []string{},
 			ApprovalTTLSeconds:      DefaultApprovalTTLSeconds,
 			AllowWebTools:           true,
 			AllowBackgroundLoopback: false,
 			WebSearchEndpoint:       "",
 			WebDomainAllowlist:      []string{},
 			WebDomainDenylist:       []string{},
+			BrowserURLAllowlist:     []string{},
+			BrowserURLDenylist:      []string{},
 			MaxDownloadBytes:        DefaultMaxDownloadBytes,
 		},
 		LockedKeys:   LockedKeys(),
@@ -274,7 +337,43 @@ func ValidateErgonomic(e ErgonomicSettings, allowAutoOnDisk bool) error {
 	if !isValidWebSearchProvider(e.WebSearchProvider) {
 		return fmt.Errorf("%w: invalid web_search_provider %q", ErrInvalidSetting, e.WebSearchProvider)
 	}
+	if err := validateErgonomicUIAndEnv(e); err != nil {
+		return err
+	}
 	return validateOptionalTemperature(e.DefaultTemperature)
+}
+
+func validateErgonomicUIAndEnv(e ErgonomicSettings) error {
+	switch e.InterfaceLayout {
+	case "software_engineering", "knowledge_work":
+	default:
+		return fmt.Errorf("%w: invalid interface_layout %q", ErrInvalidSetting, e.InterfaceLayout)
+	}
+	switch e.DefaultQueueMode {
+	case "queue", "steer":
+	default:
+		return fmt.Errorf("%w: invalid default_queue_mode %q", ErrInvalidSetting, e.DefaultQueueMode)
+	}
+	switch e.ComposerSendKey {
+	case "enter", "cmd_enter":
+	default:
+		return fmt.Errorf("%w: invalid composer_send_key %q", ErrInvalidSetting, e.ComposerSendKey)
+	}
+	if len(e.ShellEnvVars) > MaxShellEnvVars {
+		return fmt.Errorf("%w: shell_env_vars exceeds limit of %d entries", ErrInvalidSetting, MaxShellEnvVars)
+	}
+	for k, v := range e.ShellEnvVars {
+		if !IsAllowedEnvKey(k) {
+			return fmt.Errorf("%w: shell_env_vars key %q is invalid or forbidden", ErrInvalidSetting, k)
+		}
+		if len(v) > MaxShellEnvValueBytes {
+			return fmt.Errorf("%w: shell_env_vars[%q] exceeds %d bytes", ErrInvalidSetting, k, MaxShellEnvValueBytes)
+		}
+		if strings.ContainsRune(v, '\x00') {
+			return fmt.Errorf("%w: shell_env_vars[%q] contains NUL byte", ErrInvalidSetting, k)
+		}
+	}
+	return nil
 }
 
 func validateErgonomicLimits(e ErgonomicSettings) error {
@@ -325,6 +424,11 @@ func ValidateLocked(l LockedSettings) error {
 			return err
 		}
 	}
+	for _, p := range l.SandboxExtraWritePaths {
+		if _, err := ValidateExtraWritePath(p); err != nil {
+			return err
+		}
+	}
 	return validateLockedWeb(l)
 }
 
@@ -344,8 +448,25 @@ func validateLockedWeb(l LockedSettings) error {
 			return fmt.Errorf("%w: web_domain_denylist: %w", ErrInvalidSetting, err)
 		}
 	}
+	if err := validateBrowserURLRules(l); err != nil {
+		return err
+	}
 	if l.MaxDownloadBytes != 0 && (l.MaxDownloadBytes < 1024 || l.MaxDownloadBytes > MaxAllowedDownloadBytes) {
 		return fmt.Errorf("%w: max_download_bytes must be 0 or 1024..%d", ErrInvalidSetting, MaxAllowedDownloadBytes)
+	}
+	return nil
+}
+
+func validateBrowserURLRules(l LockedSettings) error {
+	for _, rule := range l.BrowserURLAllowlist {
+		if err := validateURLOrDomainRule(rule); err != nil {
+			return fmt.Errorf("%w: browser_url_allowlist: %w", ErrInvalidSetting, err)
+		}
+	}
+	for _, rule := range l.BrowserURLDenylist {
+		if err := validateURLOrDomainRule(rule); err != nil {
+			return fmt.Errorf("%w: browser_url_denylist: %w", ErrInvalidSetting, err)
+		}
 	}
 	return nil
 }
@@ -379,6 +500,20 @@ func validateDomainRule(rule string) error {
 		return fmt.Errorf("invalid domain rule %q", rule)
 	}
 	return nil
+}
+
+func validateURLOrDomainRule(rule string) error {
+	trimmed := strings.TrimSpace(rule)
+	if trimmed == "" {
+		return errors.New("browser URL rule must not be empty")
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return fmt.Errorf("invalid browser URL rule %q", rule)
+	}
+	if strings.Contains(trimmed, "://") {
+		return validateHTTPURL(trimmed)
+	}
+	return validateDomainRule(trimmed)
 }
 
 // IsAllowedEnvKey checks that key matches ^[A-Z0-9_]+$ and is not a hard-blocked or sandbox-managed env var.
@@ -430,14 +565,22 @@ func cloneSettings(s Settings) Settings {
 		v := *s.Ergonomic.DefaultTemperature
 		out.Ergonomic.DefaultTemperature = &v
 	}
+	if len(s.Ergonomic.ShellEnvVars) == 0 {
+		out.Ergonomic.ShellEnvVars = map[string]string{}
+	} else {
+		out.Ergonomic.ShellEnvVars = maps.Clone(s.Ergonomic.ShellEnvVars)
+	}
 	out.Locked.ShellEnvAllowlist = nonNilClone(s.Locked.ShellEnvAllowlist)
 	out.Locked.ToolRules.Deny = nonNilClone(s.Locked.ToolRules.Deny)
 	out.Locked.ToolRules.Ask = nonNilClone(s.Locked.ToolRules.Ask)
 	out.Locked.ToolRules.Allow = nonNilClone(s.Locked.ToolRules.Allow)
 	out.Locked.AllowedWorkspaceRoots = nonNilClone(s.Locked.AllowedWorkspaceRoots)
 	out.Locked.SandboxExtraReadPaths = nonNilClone(s.Locked.SandboxExtraReadPaths)
+	out.Locked.SandboxExtraWritePaths = nonNilClone(s.Locked.SandboxExtraWritePaths)
 	out.Locked.WebDomainAllowlist = nonNilClone(s.Locked.WebDomainAllowlist)
 	out.Locked.WebDomainDenylist = nonNilClone(s.Locked.WebDomainDenylist)
+	out.Locked.BrowserURLAllowlist = nonNilClone(s.Locked.BrowserURLAllowlist)
+	out.Locked.BrowserURLDenylist = nonNilClone(s.Locked.BrowserURLDenylist)
 	out.LockedKeys = LockedKeys()
 	return out
 }

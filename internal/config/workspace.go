@@ -175,6 +175,46 @@ func ValidateExtraReadPath(rawPath string) (string, error) {
 	return canonical, nil
 }
 
+// ValidateExtraWritePath validates a disk-configured sandbox_extra_write_paths entry.
+// Stricter than ValidateExtraReadPath: also rejects protected OS/system directories.
+func ValidateExtraWritePath(rawPath string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n\")") {
+		return "", fmt.Errorf("%w: sandbox_extra_write_paths entry contains forbidden characters", ErrForbiddenWorkspace)
+	}
+	expanded, err := ExpandTilde(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrForbiddenWorkspace, err)
+	}
+	absPath, err := filepath.Abs(expanded)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrForbiddenWorkspace, err)
+	}
+	if isInsideAppBundle(absPath) {
+		return "", fmt.Errorf("%w: extra write path must not reside inside an app bundle", ErrForbiddenWorkspace)
+	}
+	canonical := filepath.Clean(absPath)
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		canonical = filepath.Clean(resolved)
+	}
+	if err := checkExtraWritePolicy(canonical); err != nil {
+		return "", err
+	}
+	return canonical, nil
+}
+
+func checkExtraWritePolicy(canonical string) error {
+	if err := checkExtraReadPolicy(canonical); err != nil {
+		return err
+	}
+	for _, prefix := range blockedSystemPrefixes() {
+		if IsPathContained(canonical, prefix) {
+			return fmt.Errorf("%w: extra write path %q is inside a protected system path", ErrForbiddenWorkspace, canonical)
+		}
+	}
+	return nil
+}
+
 func checkExtraReadPolicy(canonical string) error {
 	if strings.ContainsAny(canonical, "\x00\r\n\")") {
 		return fmt.Errorf("%w: canonical extra read path contains forbidden SBPL characters", ErrForbiddenWorkspace)

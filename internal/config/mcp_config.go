@@ -9,10 +9,18 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
 var mcpServerNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+var (
+	// ErrMCPServerReserved indicates an attempt to modify or remove the built-in qwegn server.
+	ErrMCPServerReserved = errors.New("config: built-in MCP server 'qwegn' cannot be modified")
+	// ErrMCPServerNotFound indicates a named external MCP server does not exist in agent-mcp.json.
+	ErrMCPServerNotFound = errors.New("config: external MCP server not found")
+)
 
 // MCPStatusKind enumerates live MCP connection states shown in the Agent sidebar and / palette.
 type MCPStatusKind string
@@ -22,6 +30,7 @@ const (
 	MCPStatusDegraded   MCPStatusKind = "degraded"
 	MCPStatusConnecting MCPStatusKind = "connecting"
 	MCPStatusOffline    MCPStatusKind = "offline"
+	MCPStatusDisabled   MCPStatusKind = "disabled"
 )
 
 // MCPToolSummary describes one tool exposed by an MCP server.
@@ -42,6 +51,8 @@ type MCPServerStatus struct {
 	Tools      []MCPToolSummary `json:"tools"`
 	TotalTools int              `json:"total_tools"`
 	LatencyMS  int64            `json:"latency_ms,omitempty"`
+	Enabled    bool             `json:"enabled"`
+	Removable  bool             `json:"removable"`
 }
 
 // ExternalMCPServerConfig describes one user-configured external MCP server in ~/.qwg/agent-mcp.json.
@@ -66,18 +77,26 @@ type rawMCPDiskFile struct {
 	MCPServers map[string]ExternalMCPServerConfig `json:"mcpServers"`
 }
 
-// LoadExternalMCPConfig reads optional external MCP server entries from <qwgHome>/agent-mcp.json.
-// Supports both {"servers": [...]} and {"mcpServers": {"name": {...}}} layouts.
-func LoadExternalMCPConfig(qwgHome string) ([]ExternalMCPServerConfig, error) {
+// ResolveMCPConfigPath returns the resolved <qwgHome>/agent-mcp.json path.
+func ResolveMCPConfigPath(qwgHome string) (string, error) {
 	home := strings.TrimSpace(qwgHome)
 	if home == "" {
 		userHome, err := os.UserHomeDir()
 		if err != nil {
-			return nil, nil //nolint:nilerr // unreadable home directory leaves external MCP list empty
+			return "", fmt.Errorf("config: resolve home dir: %w", err)
 		}
 		home = filepath.Join(userHome, ".qwg")
 	}
-	path := filepath.Join(home, "agent-mcp.json")
+	return filepath.Join(home, "agent-mcp.json"), nil
+}
+
+// LoadExternalMCPConfig reads optional external MCP server entries from <qwgHome>/agent-mcp.json.
+// Supports both {"servers": [...]} and {"mcpServers": {"name": {...}}} layouts.
+func LoadExternalMCPConfig(qwgHome string) ([]ExternalMCPServerConfig, error) {
+	path, err := ResolveMCPConfigPath(qwgHome)
+	if err != nil {
+		return nil, nil //nolint:nilerr // unreadable home directory leaves external MCP list empty
+	}
 	raw, err := os.ReadFile(path) //nolint:gosec // reading known config path under ~/.qwg
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -86,6 +105,160 @@ func LoadExternalMCPConfig(qwgHome string) ([]ExternalMCPServerConfig, error) {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
 	return ParseExternalMCPConfig(raw)
+}
+
+// UpsertExternalMCPServer merges cfg into <qwgHome>/agent-mcp.json atomically (0o600) and returns all entries sorted by name.
+func UpsertExternalMCPServer(qwgHome string, cfg ExternalMCPServerConfig) ([]ExternalMCPServerConfig, error) {
+	if strings.EqualFold(strings.TrimSpace(cfg.Name), "qwegn") {
+		return nil, ErrMCPServerReserved
+	}
+	if err := validateExternalMCPConfig(&cfg); err != nil {
+		return nil, err
+	}
+	existing, path, err := loadExternalMCPForWrite(qwgHome)
+	if err != nil {
+		return nil, err
+	}
+	replaced := false
+	for i := range existing {
+		if existing[i].Name == cfg.Name {
+			existing[i] = cfg
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		existing = append(existing, cfg)
+	}
+	if err := writeExternalMCPConfigAtomic(path, existing); err != nil {
+		return nil, err
+	}
+	return existing, nil
+}
+
+// SetExternalMCPServerEnabled toggles the enabled flag for an existing external MCP server in <qwgHome>/agent-mcp.json.
+func SetExternalMCPServerEnabled(qwgHome, name string, enabled bool) ([]ExternalMCPServerConfig, error) {
+	norm := strings.ToLower(strings.TrimSpace(name))
+	if norm == "qwegn" {
+		return nil, ErrMCPServerReserved
+	}
+	existing, path, err := loadExternalMCPForWrite(qwgHome)
+	if err != nil {
+		return nil, err
+	}
+	found := false
+	for i := range existing {
+		if existing[i].Name == norm {
+			v := enabled
+			existing[i].Enabled = &v
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, ErrMCPServerNotFound
+	}
+	if err := writeExternalMCPConfigAtomic(path, existing); err != nil {
+		return nil, err
+	}
+	return existing, nil
+}
+
+// RemoveExternalMCPServer removes a named external MCP server from <qwgHome>/agent-mcp.json atomically.
+func RemoveExternalMCPServer(qwgHome, name string) ([]ExternalMCPServerConfig, error) {
+	norm := strings.ToLower(strings.TrimSpace(name))
+	if norm == "qwegn" {
+		return nil, ErrMCPServerReserved
+	}
+	existing, path, err := loadExternalMCPForWrite(qwgHome)
+	if err != nil {
+		return nil, err
+	}
+	next := make([]ExternalMCPServerConfig, 0, len(existing))
+	found := false
+	for _, item := range existing {
+		if item.Name == norm {
+			found = true
+			continue
+		}
+		next = append(next, item)
+	}
+	if !found {
+		return nil, ErrMCPServerNotFound
+	}
+	if err := writeExternalMCPConfigAtomic(path, next); err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
+func loadExternalMCPForWrite(qwgHome string) ([]ExternalMCPServerConfig, string, error) {
+	path, err := ResolveMCPConfigPath(qwgHome)
+	if err != nil {
+		return nil, "", err
+	}
+	raw, err := os.ReadFile(path) //nolint:gosec // known config path under ~/.qwg
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, path, nil
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("config: read %s: %w", path, err)
+	}
+	cfgs, err := ParseExternalMCPConfig(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	sort.Slice(cfgs, func(i, j int) bool { return cfgs[i].Name < cfgs[j].Name })
+	return cfgs, path, nil
+}
+
+func writeExternalMCPConfigAtomic(path string, cfgs []ExternalMCPServerConfig) error {
+	sort.Slice(cfgs, func(i, j int) bool { return cfgs[i].Name < cfgs[j].Name })
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("config: create mcp config dir: %w", err)
+	}
+	mcpMap := make(map[string]ExternalMCPServerConfig, len(cfgs))
+	for _, item := range cfgs {
+		entry := item
+		entry.Name = ""
+		mcpMap[item.Name] = entry
+	}
+	data, err := json.MarshalIndent(map[string]any{"mcpServers": mcpMap}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("config: encode mcp config: %w", err)
+	}
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent-mcp-*.json.tmp")
+	if err != nil {
+		return fmt.Errorf("config: create temp mcp config: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("config: chmod temp mcp config: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("config: write temp mcp config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("config: sync temp mcp config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("config: close temp mcp config: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("config: replace mcp config: %w", err)
+	}
+	tmpPath = ""
+	return nil
 }
 
 // ParseExternalMCPConfig validates external MCP server JSON definitions.

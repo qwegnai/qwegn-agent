@@ -306,7 +306,7 @@ func buildLoopAndServer(
 	if err != nil {
 		return nil, nil, fmt.Errorf("seatbelt runner: %w", err)
 	}
-	eval, err := policy.NewEvaluator(cfgMgr, engClient)
+	eval, err := policy.NewEvaluator(cfgMgr, engClient, policy.WithDecisionStatus(engClient))
 	if err != nil {
 		return nil, nil, fmt.Errorf("policy evaluator: %w", err)
 	}

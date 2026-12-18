@@ -434,8 +434,9 @@ export function renderToolCard(run, opts) {
   }
 
   const bodyNodes = [];
-  if (actions.length > 0 || run.error_code || run.undone_at || (run.source === "mcp" && run.server_name)) {
+  if (actions.length > 0 || run.error_code || run.undone_at || String(run.guard_reason || "").startsWith("[unsandboxed]") || (run.source === "mcp" && run.server_name)) {
     const subMeta = [];
+    if (String(run.guard_reason || "").startsWith("[unsandboxed]")) subMeta.push(h("span", { className: "agent-unsandboxed-pill mono", text: "unsandboxed" }));
     if (run.source === "mcp" && run.server_name) subMeta.push(h("span", { className: "knob-pill mono", text: `mcp:${run.server_name}` }));
     if (run.error_code) subMeta.push(h("span", { className: "agent-error-pill mono", text: run.error_code }));
     if (run.undone_at) subMeta.push(h("span", { className: "agent-status-badge is-undone", text: "✓ Undone" }));

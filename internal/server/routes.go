@@ -41,6 +41,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/agent/skills/{name}", s.handleGetSkill)
 	mux.HandleFunc("GET /v1/agent/mcp/servers", s.handleListMCPServers)
 	mux.HandleFunc("POST /v1/agent/mcp/reload", s.handleReloadMCPServers)
+	mux.HandleFunc("POST /v1/agent/mcp/presets/{id}/enable", s.handleEnableMCPPreset)
+	mux.HandleFunc("PATCH /v1/agent/mcp/servers/{name}", s.handlePatchMCPServer)
+	mux.HandleFunc("DELETE /v1/agent/mcp/servers/{name}", s.handleDeleteMCPServer)
 	mux.HandleFunc("POST /v1/agent/mcp/servers/{name}/reconnect", s.handleReconnectMCPServer)
 
 	mux.HandleFunc("GET /v1/agent/sessions", s.handleListSessions)
@@ -51,6 +54,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /v1/agent/sessions/{id}", s.handleDeleteSession)
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/files", s.handleSessionFiles)
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/mentions/sessions", s.handleMentionSessions)
+	mux.HandleFunc("GET /v1/agent/sessions/{id}/allow-rules", s.handleListSessionAllowRules)
+	mux.HandleFunc("DELETE /v1/agent/sessions/{id}/allow-rules/{ruleId}", s.handleDeleteSessionAllowRule)
 
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/turns", s.handleStartTurn)
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/queue", s.handleListQueue)
@@ -92,6 +97,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	engInfo, sidecar := s.probeHealthEngine(probeCtx)
+	sandboxCap := loop.EvaluateSandboxOverrideCapability(probeCtx, s.engine, s.settings.Get())
 
 	mcpReady := false
 	curatedTools := []string{}
@@ -117,6 +123,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"pending_approvals": s.loop.PendingApprovalCount(),
 		"engine":            engInfo,
 		"sidecar":           sidecar,
+		"sandbox":           sandboxCap,
 		"mcp": map[string]any{
 			"qwegine_ready": mcpReady,
 			"curated_tools": curatedTools,
@@ -163,8 +170,12 @@ func (s *Server) probeHealthEngine(ctx context.Context) (engInfo, sidecar map[st
 	return engInfo, sidecar
 }
 
-func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, formatSettingsDTO(s.settings.Get()))
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	cfg := s.settings.Get()
+	probeCtx, cancel := context.WithTimeout(r.Context(), healthProbeTimeout)
+	defer cancel()
+	capState := loop.EvaluateSandboxOverrideCapability(probeCtx, s.engine, cfg)
+	writeJSON(w, http.StatusOK, formatSettingsDTO(cfg, capState))
 }
 
 func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
@@ -181,6 +192,23 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
 		return
 	}
+	if patch.SandboxEnabled != nil && !*patch.SandboxEnabled {
+		probeCtx, cancel := context.WithTimeout(r.Context(), healthProbeTimeout)
+		capState := loop.EvaluateSandboxOverrideCapability(probeCtx, s.engine, s.settings.Get())
+		cancel()
+		if !capState.OverrideAllowed {
+			if capState.ReasonCode == loop.SandboxFallbackDiskLocked {
+				writeAPIError(w, r, http.StatusForbidden, "permission_error", "SETTING_LOCKED", capState.Reason, map[string]any{
+					"sandbox_capability": capState,
+				})
+				return
+			}
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "DECISION_MODEL_REQUIRED", capState.Reason, map[string]any{
+				"sandbox_capability": capState,
+			})
+			return
+		}
+	}
 	updated, err := s.settings.PatchErgonomic(r.Context(), patch)
 	if err != nil {
 		if errors.Is(err, config.ErrLockedSetting) {
@@ -190,7 +218,52 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
 		return
 	}
-	writeJSON(w, http.StatusOK, formatSettingsDTO(updated))
+	probeCtx, cancel := context.WithTimeout(r.Context(), healthProbeTimeout)
+	defer cancel()
+	capState := loop.EvaluateSandboxOverrideCapability(probeCtx, s.engine, updated)
+	writeJSON(w, http.StatusOK, formatSettingsDTO(updated, capState))
+}
+
+func (s *Server) handleListSessionAllowRules(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetSession(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to load session.", nil)
+		return
+	}
+	rules, err := s.store.ListSessionAllowRules(r.Context(), id)
+	if err != nil {
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to list session allow rules.", nil)
+		return
+	}
+	dto := make([]map[string]any, 0, len(rules))
+	for _, rule := range rules {
+		dto = append(dto, map[string]any{
+			"id":         rule.ID,
+			"session_id": rule.SessionID,
+			"tool_name":  rule.ToolName,
+			"pattern":    rule.Pattern,
+			"created_at": loop.FormatTime(rule.CreatedAt),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": dto})
+}
+
+func (s *Server) handleDeleteSessionAllowRule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ruleID := r.PathValue("ruleId")
+	if err := s.store.DeleteSessionAllowRule(r.Context(), id, ruleID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "ALLOW_RULE_NOT_FOUND", "Session allow rule not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to revoke session allow rule.", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": ruleID})
 }
 
 func (s *Server) handleValidateWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -645,14 +718,53 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func formatSettingsDTO(cfg config.Settings) map[string]any {
+type ergonomicSettingsDTO struct {
+	DefaultApprovalMode      config.ApprovalMode        `json:"default_approval_mode"`
+	MaxStepsPerTurn          int                        `json:"max_steps_per_turn"`
+	MaxConsecutiveToolErrors int                        `json:"max_consecutive_tool_errors"`
+	CompactionThresholdRatio float64                    `json:"compaction_threshold_ratio"`
+	ToolTimeoutSeconds       int                        `json:"tool_timeout_seconds"`
+	ScratchTTLDays           int                        `json:"scratch_ttl_days"`
+	DefaultSystemPrompt      string                     `json:"default_system_prompt"`
+	DefaultReasoningEffort   string                     `json:"default_reasoning_effort"`
+	DefaultTemperature       *float64                   `json:"default_temperature"`
+	DefaultWebTools          bool                       `json:"default_web_tools"`
+	WebSearchProvider        string                     `json:"web_search_provider"`
+	InterfaceLayout          string                     `json:"interface_layout"`
+	DefaultQueueMode         string                     `json:"default_queue_mode"`
+	ComposerSendKey          string                     `json:"composer_send_key"`
+	SandboxEnabled           bool                       `json:"sandbox_enabled"`
+	ShellEnvVarsMasked       []config.MaskedShellEnvVar `json:"shell_env_vars_masked"`
+}
+
+func formatSettingsDTO(cfg config.Settings, capState loop.SandboxCapability) map[string]any {
+	e := cfg.Ergonomic
+	ergDTO := ergonomicSettingsDTO{
+		DefaultApprovalMode:      e.DefaultApprovalMode,
+		MaxStepsPerTurn:          e.MaxStepsPerTurn,
+		MaxConsecutiveToolErrors: e.MaxConsecutiveToolErrors,
+		CompactionThresholdRatio: e.CompactionThresholdRatio,
+		ToolTimeoutSeconds:       e.ToolTimeoutSeconds,
+		ScratchTTLDays:           e.ScratchTTLDays,
+		DefaultSystemPrompt:      e.DefaultSystemPrompt,
+		DefaultReasoningEffort:   e.DefaultReasoningEffort,
+		DefaultTemperature:       e.DefaultTemperature,
+		DefaultWebTools:          e.DefaultWebTools,
+		WebSearchProvider:        e.WebSearchProvider,
+		InterfaceLayout:          e.InterfaceLayout,
+		DefaultQueueMode:         e.DefaultQueueMode,
+		ComposerSendKey:          e.ComposerSendKey,
+		SandboxEnabled:           e.SandboxEnabled,
+		ShellEnvVarsMasked:       e.MaskedShellEnvVars(),
+	}
 	return map[string]any{
-		"version":       cfg.Version,
-		"ergonomic":     cfg.Ergonomic,
-		"locked":        cfg.Locked,
-		"locked_keys":   cfg.LockedKeys,
-		"settings_path": cfg.SettingsPath,
-		"updated_at":    loop.FormatTime(cfg.UpdatedAt),
+		"version":            cfg.Version,
+		"ergonomic":          ergDTO,
+		"locked":             cfg.Locked,
+		"locked_keys":        cfg.LockedKeys,
+		"sandbox_capability": capState,
+		"settings_path":      cfg.SettingsPath,
+		"updated_at":         loop.FormatTime(cfg.UpdatedAt),
 	}
 }
 

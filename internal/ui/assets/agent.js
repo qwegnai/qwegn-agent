@@ -360,6 +360,9 @@ export function mountAgentApp(rootEl, bridge = {}) {
     if (reason === "sidebar" || reason === "init") {
       bodyGrid.classList.toggle("is-sidebar-collapsed", Boolean(state.sidebarCollapsed));
     }
+    if (reason === "settings" || reason === "init") {
+      rootEl.dataset.layout = state.settings?.ergonomic?.interface_layout || "software_engineering";
+    }
     if (reason === "hydrate" || reason === "workspace") {
       const ws = state.activeSession?.workspace_root || "";
       api.listSkills(ws).then((res) => { if (!destroyed && res?.skills) store.setSkills(res.skills); }).catch(() => {});
@@ -369,7 +372,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
     if (WORKSPACE_REASONS.has(reason)) workspaceBar.update(state);
     if (CONTEXT_REASONS.has(reason)) contextMeter.update(state);
     if (TRANSCRIPT_REASONS.has(reason)) transcript.update(state, reason);
-    if (reason === "settings" || reason === "init") settingsDrawer.update(state);
+    if (reason === "settings" || reason === "health" || reason === "warning" || reason === "init") settingsDrawer.update(state);
   });
 
   if (typeof bridge?.getDashboardSnapshot === "function") {

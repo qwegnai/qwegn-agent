@@ -18,6 +18,12 @@ export function createCatalogApiMethods(requestJson) {
       requestJson("GET", `/v1/agent/skills${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`),
     listMcpServers: () => requestJson("GET", "/v1/agent/mcp/servers"),
     reloadMcpServers: () => requestJson("POST", "/v1/agent/mcp/reload", {}),
+    enableMcpPreset: (presetId) =>
+      requestJson("POST", `/v1/agent/mcp/presets/${encodeURIComponent(presetId)}/enable`, {}),
+    setMcpServerEnabled: (name, enabled) =>
+      requestJson("PATCH", `/v1/agent/mcp/servers/${encodeURIComponent(name)}`, { enabled: Boolean(enabled) }),
+    removeMcpServer: (name) =>
+      requestJson("DELETE", `/v1/agent/mcp/servers/${encodeURIComponent(name)}`),
     reconnectMcpServer: (name) =>
       requestJson("POST", `/v1/agent/mcp/servers/${encodeURIComponent(name)}/reconnect`, {}),
     searchSessionFiles: (sessionId, q = "") =>
@@ -53,5 +59,9 @@ export function createCatalogApiMethods(requestJson) {
       requestJson("PATCH", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`, payload),
     deleteQueuedMessage: (sessionId, itemId) =>
       requestJson("DELETE", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`),
+    listSessionAllowRules: (sessionId) =>
+      requestJson("GET", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/allow-rules`),
+    deleteSessionAllowRule: (sessionId, ruleId) =>
+      requestJson("DELETE", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/allow-rules/${encodeURIComponent(ruleId)}`),
   };
 }

@@ -31,15 +31,18 @@ func executeRunShell(ctx context.Context, runner sandbox.Runner, env ExecEnv, ra
 	}
 
 	res, err := runner.RunShell(ctx, sandbox.ShellRequest{
-		Command:               args.Command,
-		WorkspaceRoot:         env.Jail.WorkspacePath(),
-		ScratchEnvDir:         env.Jail.ScratchEnvDir(),
-		AgentDataDir:          env.AgentDataDir,
-		RealHomeDir:           env.RealHomeDir,
-		EnvAllowlist:          env.EnvAllowlist,
-		SandboxExtraReadPaths: env.SandboxExtraReadPaths,
-		Timeout:               timeout,
-		OnOutput:              env.OnOutput,
+		Command:                args.Command,
+		WorkspaceRoot:          env.Jail.WorkspacePath(),
+		ScratchEnvDir:          env.Jail.ScratchEnvDir(),
+		AgentDataDir:           env.AgentDataDir,
+		RealHomeDir:            env.RealHomeDir,
+		EnvAllowlist:           env.EnvAllowlist,
+		EnvVars:                env.EnvVars,
+		SandboxExtraReadPaths:  env.SandboxExtraReadPaths,
+		SandboxExtraWritePaths: env.SandboxExtraWritePaths,
+		Unsandboxed:            env.AllowUnsandboxed,
+		Timeout:                timeout,
+		OnOutput:               env.OnOutput,
 	})
 
 	combined := combineShellOutput(res.Stdout, res.Stderr, res.ExitCode, res.ErrorCode)
@@ -124,17 +127,20 @@ func executeBackgroundShell(ctx context.Context, env ExecEnv, args runShellArgs)
 		onChange = func(string) { cb() }
 	}
 	info, err := env.Processes.Start(ctx, sandbox.BackgroundRequest{
-		SessionID:             env.SessionID,
-		Command:               args.Command,
-		Label:                 args.Label,
-		WorkspaceRoot:         env.Jail.WorkspacePath(),
-		ScratchEnvDir:         env.Jail.ScratchEnvDir(),
-		AgentDataDir:          env.AgentDataDir,
-		RealHomeDir:           env.RealHomeDir,
-		EnvAllowlist:          env.EnvAllowlist,
-		SandboxExtraReadPaths: env.SandboxExtraReadPaths,
-		AllowLoopback:         env.AllowBackgroundLoopback,
-		OnChange:              onChange,
+		SessionID:              env.SessionID,
+		Command:                args.Command,
+		Label:                  args.Label,
+		WorkspaceRoot:          env.Jail.WorkspacePath(),
+		ScratchEnvDir:          env.Jail.ScratchEnvDir(),
+		AgentDataDir:           env.AgentDataDir,
+		RealHomeDir:            env.RealHomeDir,
+		EnvAllowlist:           env.EnvAllowlist,
+		EnvVars:                env.EnvVars,
+		SandboxExtraReadPaths:  env.SandboxExtraReadPaths,
+		SandboxExtraWritePaths: env.SandboxExtraWritePaths,
+		AllowLoopback:          env.AllowBackgroundLoopback,
+		Unsandboxed:            env.AllowUnsandboxed,
+		OnChange:               onChange,
 	})
 	if err != nil {
 		return Output{}, err

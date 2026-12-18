@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -206,6 +207,33 @@ func applyErgonomicPatch(base ErgonomicSettings, patch SettingsPatch) ErgonomicS
 	if patch.WebSearchProvider != nil {
 		merged.WebSearchProvider = strings.ToLower(strings.TrimSpace(*patch.WebSearchProvider))
 	}
+	return applyErgonomicUIAndEnvPatch(merged, patch)
+}
+
+func applyErgonomicUIAndEnvPatch(merged ErgonomicSettings, patch SettingsPatch) ErgonomicSettings {
+	if patch.InterfaceLayout != nil {
+		merged.InterfaceLayout = strings.ToLower(strings.TrimSpace(*patch.InterfaceLayout))
+	}
+	if patch.DefaultQueueMode != nil {
+		merged.DefaultQueueMode = strings.ToLower(strings.TrimSpace(*patch.DefaultQueueMode))
+	}
+	if patch.ComposerSendKey != nil {
+		merged.ComposerSendKey = strings.ToLower(strings.TrimSpace(*patch.ComposerSendKey))
+	}
+	if patch.SandboxEnabled != nil {
+		merged.SandboxEnabled = *patch.SandboxEnabled
+	}
+	if len(patch.ShellEnvVarsSet) > 0 || len(patch.ShellEnvVarsDelete) > 0 {
+		nextEnv := make(map[string]string, len(merged.ShellEnvVars)+len(patch.ShellEnvVarsSet))
+		maps.Copy(nextEnv, merged.ShellEnvVars)
+		for _, k := range patch.ShellEnvVarsDelete {
+			delete(nextEnv, strings.TrimSpace(k))
+		}
+		for k, v := range patch.ShellEnvVarsSet {
+			nextEnv[strings.TrimSpace(k)] = v
+		}
+		merged.ShellEnvVars = nextEnv
+	}
 	return merged
 }
 
@@ -252,6 +280,18 @@ func (m *Manager) readFromDisk() (Settings, error) {
 	}
 	if disk.Version != CurrentSettingsVersion {
 		return Settings{}, fmt.Errorf("%w: unsupported settings version %d", ErrInvalidSetting, disk.Version)
+	}
+	if disk.Ergonomic.InterfaceLayout == "" {
+		disk.Ergonomic.InterfaceLayout = DefaultInterfaceLayout
+	}
+	if disk.Ergonomic.DefaultQueueMode == "" {
+		disk.Ergonomic.DefaultQueueMode = DefaultQueueMode
+	}
+	if disk.Ergonomic.ComposerSendKey == "" {
+		disk.Ergonomic.ComposerSendKey = DefaultComposerSendKey
+	}
+	if disk.Ergonomic.ShellEnvVars == nil {
+		disk.Ergonomic.ShellEnvVars = map[string]string{}
 	}
 	if err := ValidateLocked(disk.Locked); err != nil {
 		return Settings{}, err

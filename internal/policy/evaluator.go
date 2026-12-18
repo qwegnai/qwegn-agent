@@ -57,20 +57,31 @@ type EvalRequest struct {
 
 // EvalResult reports the authorization decision, risk/guard telemetry, and approval eligibility.
 type EvalResult struct {
-	Decision          Decision
-	Reason            string
-	ErrorCode         string // "", "GUARD_DENIED", "POLICY_DENIED", "READ_ONLY_MODE"
-	CanApproveSession bool   // True only when !GuardRedLine and edit_file/MCP/AST-simple run_shell.
-	AllowPattern      string // Canonical pattern persisted on approve_session.
-	GuardVerdict      string // "allow", "confirm", "deny", "skipped"
-	GuardConfidence   float64
-	GuardReason       string
-	GuardRedLine      bool
-	GuardDegraded     bool
+	Decision              Decision
+	Reason                string
+	ErrorCode             string // "", "GUARD_DENIED", "POLICY_DENIED", "READ_ONLY_MODE"
+	CanApproveSession     bool   // True only when !GuardRedLine and edit_file/MCP/AST-simple run_shell.
+	AllowPattern          string // Canonical pattern persisted on approve_session.
+	AllowUnsandboxed      bool   // True only when Decision Model approved unsandboxed execution above 0.85 rail.
+	SandboxFallbackCode   string // Non-empty when sandbox_enabled=false was overridden back to Seatbelt.
+	SandboxFallbackReason string
+	GuardVerdict          string // "allow", "confirm", "deny", "skipped"
+	GuardConfidence       float64
+	GuardReason           string
+	GuardRedLine          bool
+	GuardDegraded         bool
 }
 
 // Option configures an Evaluator.
 type Option func(*Evaluator) error
+
+// WithDecisionStatus configures a live DecisionStatus probe for out-of-sandbox MCP gating.
+func WithDecisionStatus(client DecisionStatusClient) Option {
+	return func(e *Evaluator) error {
+		e.decisionStatus = client
+		return nil
+	}
+}
 
 // WithActingRail overrides the minimum qwg_guard allow confidence threshold (default 0.70).
 func WithActingRail(rail float64) Option {
@@ -85,9 +96,10 @@ func WithActingRail(rail float64) Option {
 
 // Evaluator enforces Deny -> Ask -> Allow across all modes, AST shell globs, and qwg_guard.
 type Evaluator struct {
-	settings   SettingsProvider
-	guard      GuardClient
-	actingRail float64
+	settings       SettingsProvider
+	guard          GuardClient
+	decisionStatus DecisionStatusClient
+	actingRail     float64
 }
 
 // NewEvaluator constructs an Evaluator wired to settings and optional guard client.
@@ -145,7 +157,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 	case "run_shell":
 		return e.evaluateRunShell(ctx, mode, settings, req)
 	default:
-		return evaluateOtherTool(mode, settings, req), nil
+		return e.evaluateOtherTool(ctx, mode, settings, req), nil
 	}
 }
 
@@ -233,6 +245,9 @@ func evaluateDownloadFile(mode config.ApprovalMode, settings config.Settings, re
 		return denied
 	}
 	host := extractURLHost(req.TargetURL)
+	if denied, blocked := checkBrowserURLRules(settings, "download_file", req.TargetURL, host); blocked {
+		return denied
+	}
 	targets := buildDownloadTargets(req.EditedPath, req.TargetURL, host)
 	if hit := matchToolRuleSet(settings.Locked.ToolRules.Deny, "download_file", targets); hit != "" {
 		return EvalResult{
@@ -297,7 +312,7 @@ func buildDownloadTargets(destPath, rawURL, host string) []string {
 	return dedupeTrimmed([]string{destPath, host, rawURL})
 }
 
-func evaluateOtherTool(mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
+func (e *Evaluator) evaluateOtherTool(ctx context.Context, mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
 	if hit := matchToolRuleSet(settings.Locked.ToolRules.Deny, req.ToolName, nil); hit != "" {
 		return EvalResult{
 			Decision:          DecisionDeny,
@@ -306,6 +321,9 @@ func evaluateOtherTool(mode config.ApprovalMode, settings config.Settings, req E
 			CanApproveSession: false,
 			GuardVerdict:      "skipped",
 		}
+	}
+	if denied, blocked := checkBrowserURLPolicy(settings, req.ToolName, req.ArgsJSON, req.TargetURL); blocked {
+		return denied
 	}
 	if hit := matchToolRuleSet(settings.Locked.ToolRules.Ask, req.ToolName, nil); hit != "" {
 		return EvalResult{
@@ -320,6 +338,17 @@ func evaluateOtherTool(mode config.ApprovalMode, settings config.Settings, req E
 			Decision:     DecisionAllow,
 			Reason:       "non-mutating tool allowed",
 			GuardVerdict: "skipped",
+		}
+	}
+	if isExternalMCPTool(req.ToolName) && e.decisionStatus != nil && !e.isDecisionLoaded(ctx) {
+		return EvalResult{
+			Decision:              DecisionAsk,
+			Reason:                fmt.Sprintf("external MCP tool %q runs outside Seatbelt and requires approval while the Decision Model is not loaded", req.ToolName),
+			CanApproveSession:     false,
+			SandboxFallbackCode:   SandboxFallbackNoDecision,
+			SandboxFallbackReason: "Decision Model is not loaded; external MCP actuation requires interactive approval.",
+			GuardVerdict:          "confirm",
+			GuardDegraded:         true,
 		}
 	}
 	if mode == config.ModeAuto {
@@ -598,15 +627,29 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 		return denied, nil
 	}
 
+	wantsUnsandboxed := !settings.Ergonomic.SandboxEnabled
+	diskBlockedUnsandboxed := wantsUnsandboxed && !settings.Locked.AllowUnsandboxedExec
 	explicitAsk := matchShellRuleSet(settings.Locked.ToolRules.Ask, req.Command, parsed)
-	if mode == config.ModeSandboxAuto && explicitAsk == "" && parsed.Simple {
+	if !wantsUnsandboxed && mode == config.ModeSandboxAuto && explicitAsk == "" && parsed.Simple {
 		if allowed, ok := checkShellFastAllow(settings.Locked.ToolRules.Allow, req.SessionAllowRules, parsed.Canonical); ok {
 			return allowed, nil
 		}
 	}
 
-	guardRes := e.callGuard(ctx, req.Command, realHome)
-	return e.finalizeShellDecision(mode, req.Autopilot, explicitAsk, req.Command, parsed, req.SessionAllowRules, guardRes), nil
+	rail := e.effectiveShellRail(wantsUnsandboxed, diskBlockedUnsandboxed)
+	guardRes := e.callGuardWithRail(ctx, req.Command, realHome, rail)
+	res := e.finalizeShellDecision(mode, req.Autopilot, explicitAsk, req.Command, parsed, req.SessionAllowRules, guardRes, rail)
+	if res.Decision != DecisionDeny {
+		applySandboxGateToResult(&res, wantsUnsandboxed, diskBlockedUnsandboxed, rail)
+	}
+	return res, nil
+}
+
+func (e *Evaluator) effectiveShellRail(wantsUnsandboxed, diskBlocked bool) float64 {
+	if wantsUnsandboxed && !diskBlocked && e.actingRail < UnsandboxedActingRail {
+		return UnsandboxedActingRail
+	}
+	return e.actingRail
 }
 
 func checkShellStaticDenies(denyRules []string, rawCmd string, parsed ParsedShell) (EvalResult, bool) {
@@ -660,6 +703,7 @@ func (e *Evaluator) finalizeShellDecision(
 	parsed ParsedShell,
 	sessionAllow []string,
 	guardRes EvalResult,
+	rail float64,
 ) EvalResult {
 	if guardRes.GuardVerdict == "deny" || guardRes.GuardRedLine {
 		guardRes.Decision = DecisionDeny
@@ -706,7 +750,7 @@ func (e *Evaluator) finalizeShellDecision(
 		if autopilot {
 			return applyAutopilotSandboxShell(guardRes, rawCmd, parsed, canApproveSession, allowPattern)
 		}
-		return e.applySandboxAutoGuard(guardRes, canApproveSession, allowPattern)
+		return e.applySandboxAutoGuard(guardRes, canApproveSession, allowPattern, rail)
 
 	default:
 		guardRes.Decision = DecisionAsk
@@ -735,7 +779,7 @@ func applyAutopilotSandboxShell(
 	return guardRes
 }
 
-func (e *Evaluator) applySandboxAutoGuard(guardRes EvalResult, canApproveSession bool, allowPattern string) EvalResult {
+func (e *Evaluator) applySandboxAutoGuard(guardRes EvalResult, canApproveSession bool, allowPattern string, rail float64) EvalResult {
 	if guardRes.GuardDegraded {
 		guardRes.Decision = DecisionAsk
 		guardRes.Reason = "decision sidecar degraded; failing closed to ask"
@@ -743,7 +787,7 @@ func (e *Evaluator) applySandboxAutoGuard(guardRes EvalResult, canApproveSession
 		guardRes.AllowPattern = allowPattern
 		return guardRes
 	}
-	if guardRes.GuardVerdict == "allow" && guardRes.GuardConfidence >= e.actingRail {
+	if guardRes.GuardVerdict == "allow" && guardRes.GuardConfidence >= rail {
 		guardRes.Decision = DecisionAllow
 		guardRes.Reason = "cleared qwg_guard allow rail inside Seatbelt"
 		return guardRes
@@ -757,7 +801,7 @@ func (e *Evaluator) applySandboxAutoGuard(guardRes EvalResult, canApproveSession
 	return guardRes
 }
 
-func (e *Evaluator) callGuard(ctx context.Context, command, realHome string) EvalResult {
+func (e *Evaluator) callGuardWithRail(ctx context.Context, command, realHome string, rail float64) EvalResult {
 	if e.guard == nil {
 		return EvalResult{
 			GuardVerdict:  "confirm",
@@ -768,7 +812,7 @@ func (e *Evaluator) callGuard(ctx context.Context, command, realHome string) Eva
 
 	resp, err := e.guard.Guard(ctx, engine.GuardRequest{
 		Command:       command,
-		ActingRail:    e.actingRail,
+		ActingRail:    rail,
 		ExtraRedLines: DefaultExtraRedLines(realHome),
 	})
 	if err != nil {

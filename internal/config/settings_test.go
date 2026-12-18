@@ -207,3 +207,65 @@ func TestValidateErgonomicAndLocked(t *testing.T) {
 		}
 	}
 }
+
+func TestNewSettingsFieldsAndEnvMasking(t *testing.T) {
+	t.Parallel()
+
+	def := DefaultSettings("/tmp/settings.json")
+	if !def.Ergonomic.SandboxEnabled || !def.Locked.AllowUnsandboxedExec {
+		t.Fatalf("expected sandbox_enabled=true and allow_unsandboxed_exec=true defaults")
+	}
+
+	for _, body := range []string{
+		`{"allow_unsandboxed_exec": false}`,
+		`{"sandbox_extra_write_paths": ["/tmp/out"]}`,
+		`{"browser_url_allowlist": ["https://example.com"]}`,
+		`{"browser_url_denylist": ["internal.corp"]}`,
+	} {
+		if _, err := DecodeSettingsPatch([]byte(body)); !errors.Is(err, ErrLockedSetting) {
+			t.Errorf("DecodeSettingsPatch(%s) err = %v, want ErrLockedSetting", body, err)
+		}
+	}
+
+	if _, err := DecodeSettingsPatch([]byte(`{"shell_env_vars": {"FOO":"BAR"}}`)); !errors.Is(err, ErrInvalidSetting) {
+		t.Fatalf("raw shell_env_vars patch should fail with ErrInvalidSetting")
+	}
+
+	e := def.Ergonomic
+	e.InterfaceLayout = "knowledge_work"
+	e.DefaultQueueMode = "steer"
+	e.ComposerSendKey = "cmd_enter"
+	e.ShellEnvVars = map[string]string{"MY_APP_TOKEN": "super-secret"}
+	if err := ValidateErgonomic(e, false); err != nil {
+		t.Fatalf("valid new ergonomic settings failed: %v", err)
+	}
+	masked := e.MaskedShellEnvVars()
+	if len(masked) != 1 || masked[0].Key != "MY_APP_TOKEN" || !masked[0].Set || masked[0].Length != len("super-secret") {
+		t.Fatalf("unexpected masked env vars: %+v", masked)
+	}
+
+	for _, badKey := range []string{"HOME", "PATH", "DYLD_LIBRARY_PATH", "lower_case"} {
+		bad := def.Ergonomic
+		bad.ShellEnvVars = map[string]string{badKey: "v"}
+		if err := ValidateErgonomic(bad, false); !errors.Is(err, ErrInvalidSetting) {
+			t.Errorf("ValidateErgonomic bad env key %q err = %v, want ErrInvalidSetting", badKey, err)
+		}
+	}
+
+	badWrite := def.Locked
+	badWrite.SandboxExtraWritePaths = []string{"/usr/bin"}
+	if err := ValidateLocked(badWrite); err == nil {
+		t.Fatalf("expected /usr/bin extra write path to fail")
+	}
+
+	l := def.Locked
+	l.BrowserURLAllowlist = []string{"https://docs.example.com/api", "*.go.dev"}
+	l.BrowserURLDenylist = []string{"admin.internal"}
+	if err := ValidateLocked(l); err != nil {
+		t.Fatalf("valid browser URL rules failed: %v", err)
+	}
+	l.BrowserURLAllowlist = []string{"ftp://bad.example"}
+	if err := ValidateLocked(l); !errors.Is(err, ErrInvalidSetting) {
+		t.Fatalf("expected invalid browser URL scheme to fail, got %v", err)
+	}
+}

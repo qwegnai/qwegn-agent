@@ -284,13 +284,12 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     });
   }
 
-  listen(composerForm, "submit", (ev) => { ev.preventDefault(); submitComposer("queue"); });
+  listen(composerForm, "submit", (ev) => { ev.preventDefault(); submitComposer(store.getState().settings?.ergonomic?.default_queue_mode || "queue"); });
   listen(composerInput, "keydown", (ev) => {
-    if (palettes.handleKeydown(ev)) return;
-    if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229 && !ev.shiftKey) {
-      ev.preventDefault();
-      submitComposer((ev.metaKey || ev.ctrlKey) ? "steer" : "queue");
-    }
+    if (palettes.handleKeydown(ev) || ev.key !== "Enter" || ev.isComposing || ev.keyCode === 229 || ev.shiftKey) return;
+    const erg = store.getState().settings?.ergonomic, def = erg?.default_queue_mode || "queue", mod = ev.metaKey || ev.ctrlKey, cmdMode = (erg?.composer_send_key || "enter") === "cmd_enter";
+    if (cmdMode && !mod) return;
+    ev.preventDefault(); submitComposer(!cmdMode && mod && def === "queue" ? "steer" : def);
   });
 
   function buildToolCardOpts(state) {

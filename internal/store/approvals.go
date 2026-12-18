@@ -226,6 +226,24 @@ ORDER BY created_at ASC`, sessionID)
 	return rules, nil
 }
 
+// DeleteSessionAllowRule revokes one session-scoped allow rule belonging to sessionID.
+func (s *Store) DeleteSessionAllowRule(ctx context.Context, sessionID, ruleID string) error {
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM session_allow_rules
+WHERE id = ? AND session_id = ?`, ruleID, sessionID)
+	if err != nil {
+		return fmt.Errorf("store: delete session_allow_rule %s: %w", ruleID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: delete session_allow_rule rows: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func scanApprovalView(r rowScanner) (ApprovalView, error) {
 	var (
 		v         ApprovalView

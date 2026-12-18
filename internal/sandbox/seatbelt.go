@@ -98,12 +98,13 @@ var uuidv7SegmentRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-
 
 // ProfileOptions defines validated inputs for rendering an inline -p macOS Seatbelt SBPL profile.
 type ProfileOptions struct {
-	WorkspaceRoot         string
-	ScratchEnvDir         string
-	AgentDataDir          string
-	RealHomeDir           string
-	SandboxExtraReadPaths []string
-	AllowLoopback         bool
+	WorkspaceRoot          string
+	ScratchEnvDir          string
+	AgentDataDir           string
+	RealHomeDir            string
+	SandboxExtraReadPaths  []string
+	SandboxExtraWritePaths []string
+	AllowLoopback          bool
 }
 
 type validatedProfileParams struct {
@@ -112,6 +113,7 @@ type validatedProfileParams struct {
 	agentData   string
 	realHome    string
 	extraReads  []string
+	extraWrites []string
 	profileText string
 }
 
@@ -149,25 +151,22 @@ func validateProfileOptions(opts ProfileOptions) (validatedProfileParams, error)
 		return validatedProfileParams{}, err
 	}
 
-	extraReads := make([]string, 0, len(opts.SandboxExtraReadPaths))
-	for _, raw := range opts.SandboxExtraReadPaths {
-		clean, err := config.ValidateExtraReadPath(raw)
-		if err != nil {
-			return validatedProfileParams{}, err
-		}
-		if config.IsPathContained(clean, agentCanon) {
-			return validatedProfileParams{}, fmt.Errorf("%w: extra read path %q inside AGENT_DATA_DIR", ErrPathEscaped, clean)
-		}
-		if err := validateSBPLParamValue("EXTRA_READ", clean); err != nil {
-			return validatedProfileParams{}, err
-		}
-		extraReads = append(extraReads, clean)
+	extraReads, err := validateExtraPaths(opts.SandboxExtraReadPaths, agentCanon, "EXTRA_READ", config.ValidateExtraReadPath)
+	if err != nil {
+		return validatedProfileParams{}, err
+	}
+	extraWrites, err := validateExtraPaths(opts.SandboxExtraWritePaths, agentCanon, "EXTRA_WRITE", config.ValidateExtraWritePath)
+	if err != nil {
+		return validatedProfileParams{}, err
 	}
 
 	var sb strings.Builder
 	sb.WriteString(baselineSBPLHeader)
 	for i := range extraReads {
 		fmt.Fprintf(&sb, "(allow file-read* (subpath (param \"EXTRA_READ_%d\")))\n", i)
+	}
+	for i := range extraWrites {
+		fmt.Fprintf(&sb, "(allow file-read* file-write* (subpath (param \"EXTRA_WRITE_%d\")))\n", i)
 	}
 	sb.WriteString(baselineSBPLFooter)
 	if opts.AllowLoopback {
@@ -182,8 +181,27 @@ func validateProfileOptions(opts ProfileOptions) (validatedProfileParams, error)
 		agentData:   agentCanon,
 		realHome:    homeCanon,
 		extraReads:  extraReads,
+		extraWrites: extraWrites,
 		profileText: sb.String(),
 	}, nil
+}
+
+func validateExtraPaths(rawPaths []string, agentCanon, paramLabel string, validateFn func(string) (string, error)) ([]string, error) {
+	out := make([]string, 0, len(rawPaths))
+	for _, raw := range rawPaths {
+		clean, err := validateFn(raw)
+		if err != nil {
+			return nil, err
+		}
+		if config.IsPathContained(clean, agentCanon) {
+			return nil, fmt.Errorf("%w: extra path %q inside AGENT_DATA_DIR", ErrPathEscaped, clean)
+		}
+		if err := validateSBPLParamValue(paramLabel, clean); err != nil {
+			return nil, err
+		}
+		out = append(out, clean)
+	}
+	return out, nil
 }
 
 // validateScratchEnvLayout ensures SCRATCH_ENV is strictly <agentData>/[agent/]scratch/<uuidv7>/env
@@ -276,6 +294,9 @@ func (p validatedProfileParams) sandboxExecArgs(command string) []string {
 	}
 	for i, extra := range p.extraReads {
 		args = append(args, "-D", fmt.Sprintf("EXTRA_READ_%d=%s", i, extra))
+	}
+	for i, extra := range p.extraWrites {
+		args = append(args, "-D", fmt.Sprintf("EXTRA_WRITE_%d=%s", i, extra))
 	}
 	args = append(args, "/bin/sh", "-c", "--", command)
 	return args

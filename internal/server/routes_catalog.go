@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -10,7 +11,10 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/config"
 )
 
-const mcpCatalogTimeout = 2500 * time.Millisecond
+const (
+	mcpCatalogTimeout = 2500 * time.Millisecond
+	mcpMutateTimeout  = 15 * time.Second
+)
 
 func (s *Server) handleListPresets(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -75,21 +79,51 @@ func (s *Server) handleListMCPServers(w http.ResponseWriter, r *http.Request) {
 		servers = []config.MCPServerStatus{}
 	}
 
-	writeMCPServersResponse(w, servers)
+	externals, _ := config.LoadExternalMCPConfig(s.mcpConfigDir)
+	writeMCPServersResponse(w, servers, externals)
 }
 
-func writeMCPServersResponse(w http.ResponseWriter, servers []config.MCPServerStatus) {
-	readyCount := 0
+func writeMCPServersResponse(w http.ResponseWriter, servers []config.MCPServerStatus, externals []config.ExternalMCPServerConfig) {
+	enriched := make([]config.MCPServerStatus, 0, len(servers)+len(externals))
+	seen := make(map[string]bool, len(servers))
 	for _, srv := range servers {
+		srv.Enabled = true
+		srv.Removable = strings.ToLower(strings.TrimSpace(srv.Name)) != "qwegn"
+		seen[strings.ToLower(strings.TrimSpace(srv.Name))] = true
+		enriched = append(enriched, srv)
+	}
+	for _, ext := range externals {
+		if ext.IsEnabled() || seen[strings.ToLower(strings.TrimSpace(ext.Name))] {
+			continue
+		}
+		enriched = append(enriched, config.MCPServerStatus{
+			ID:        ext.Name,
+			Name:      ext.Name,
+			Origin:    "external " + ext.Transport,
+			Transport: ext.Transport,
+			Status:    config.MCPStatusDisabled,
+			Note:      "Disabled",
+			Tools:     []config.MCPToolSummary{},
+			Enabled:   false,
+			Removable: true,
+		})
+	}
+	readyCount := 0
+	activeCount := 0
+	for _, srv := range enriched {
+		if srv.Status != config.MCPStatusDisabled {
+			activeCount++
+		}
 		if srv.Status == config.MCPStatusConnected || srv.Status == config.MCPStatusDegraded {
 			readyCount++
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"servers":     servers,
+		"servers":     enriched,
 		"ready_count": readyCount,
-		"total_count": len(servers),
-		"presets":     config.CuratedMCPPresets(),
+		"total_count": activeCount,
+		"presets":     config.CuratedMCPPresetsWithStatus(),
+		"config_path": "~/.qwg/agent-mcp.json",
 	})
 }
 
@@ -98,16 +132,108 @@ func (s *Server) handleReloadMCPServers(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, r, http.StatusNotImplemented, "server_error", "UNSUPPORTED", "MCP server catalog unavailable.", nil)
 		return
 	}
+	s.mcpConfigMu.Lock()
+	defer s.mcpConfigMu.Unlock()
+
 	externals, err := config.LoadExternalMCPConfig(s.mcpConfigDir)
 	if err != nil {
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_MCP_CONFIG", err.Error(), nil)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), mcpCatalogTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), mcpMutateTimeout)
 	defer cancel()
 
 	servers := s.mcpCatalog.Reload(ctx, externals)
-	writeMCPServersResponse(w, servers)
+	writeMCPServersResponse(w, servers, externals)
+}
+
+func (s *Server) handleEnableMCPPreset(w http.ResponseWriter, r *http.Request) {
+	if s.mcpCatalog == nil {
+		writeAPIError(w, r, http.StatusNotImplemented, "server_error", "UNSUPPORTED", "MCP server catalog unavailable.", nil)
+		return
+	}
+	preset, ok := config.FindCuratedMCPPreset(r.PathValue("id"))
+	if !ok {
+		writeAPIError(w, r, http.StatusNotFound, "not_found_error", "MCP_PRESET_NOT_FOUND", "Unknown curated MCP preset.", nil)
+		return
+	}
+	s.mcpConfigMu.Lock()
+	defer s.mcpConfigMu.Unlock()
+
+	enabled := true
+	cfg := preset.Config
+	cfg.Enabled = &enabled
+	externals, err := config.UpsertExternalMCPServer(s.mcpConfigDir, cfg)
+	if err != nil {
+		writeMCPConfigErr(w, r, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mcpMutateTimeout)
+	defer cancel()
+
+	servers := s.mcpCatalog.Reload(ctx, externals)
+	writeMCPServersResponse(w, servers, externals)
+}
+
+func (s *Server) handlePatchMCPServer(w http.ResponseWriter, r *http.Request) {
+	if s.mcpCatalog == nil {
+		writeAPIError(w, r, http.StatusNotImplemented, "server_error", "UNSUPPORTED", "MCP server catalog unavailable.", nil)
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &req) {
+		return
+	}
+	if req.Enabled == nil {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "enabled boolean is required.", nil)
+		return
+	}
+	s.mcpConfigMu.Lock()
+	defer s.mcpConfigMu.Unlock()
+
+	externals, err := config.SetExternalMCPServerEnabled(s.mcpConfigDir, r.PathValue("name"), *req.Enabled)
+	if err != nil {
+		writeMCPConfigErr(w, r, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mcpMutateTimeout)
+	defer cancel()
+
+	servers := s.mcpCatalog.Reload(ctx, externals)
+	writeMCPServersResponse(w, servers, externals)
+}
+
+func (s *Server) handleDeleteMCPServer(w http.ResponseWriter, r *http.Request) {
+	if s.mcpCatalog == nil {
+		writeAPIError(w, r, http.StatusNotImplemented, "server_error", "UNSUPPORTED", "MCP server catalog unavailable.", nil)
+		return
+	}
+	s.mcpConfigMu.Lock()
+	defer s.mcpConfigMu.Unlock()
+
+	externals, err := config.RemoveExternalMCPServer(s.mcpConfigDir, r.PathValue("name"))
+	if err != nil {
+		writeMCPConfigErr(w, r, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mcpMutateTimeout)
+	defer cancel()
+
+	servers := s.mcpCatalog.Reload(ctx, externals)
+	writeMCPServersResponse(w, servers, externals)
+}
+
+func writeMCPConfigErr(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, config.ErrMCPServerNotFound):
+		writeAPIError(w, r, http.StatusNotFound, "not_found_error", "MCP_SERVER_NOT_FOUND", err.Error(), nil)
+	case errors.Is(err, config.ErrMCPServerReserved):
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+	default:
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_MCP_CONFIG", err.Error(), nil)
+	}
 }
 
 func (s *Server) handleReconnectMCPServer(w http.ResponseWriter, r *http.Request) {

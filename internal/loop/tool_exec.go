@@ -46,7 +46,11 @@ func (m *Manager) executeOneToolCall(
 		m.recordAutopilotToolOutcome(run, tc, nil, "POLICY_ERROR", true, errText)
 		return true
 	}
-	if evalRes.GuardDegraded && (!evalReq.Autopilot || evalRes.Decision != policy.DecisionAllow) {
+	if evalRes.SandboxFallbackCode != "" {
+		m.emitWarning(sess.ID, evalRes.SandboxFallbackCode, evalRes.SandboxFallbackReason, map[string]any{
+			"tool_name": tc.Function.Name,
+		})
+	} else if evalRes.GuardDegraded && (!evalReq.Autopilot || evalRes.Decision != policy.DecisionAllow) {
 		m.emitWarning(sess.ID, "SIDECAR_DEGRADED", "Decision sidecar degraded; failing closed to interactive confirmation.", map[string]any{
 			"tool_name": tc.Function.Name,
 			"reason":    evalRes.GuardReason,
@@ -70,7 +74,7 @@ func (m *Manager) executeOneToolCall(
 		}
 	}
 
-	return m.runAuthorizedTool(ctx, run, sess, tool, toolRun, tc, userGoal, maxSteps, budget)
+	return m.runAuthorizedTool(ctx, run, sess, tool, toolRun, tc, userGoal, maxSteps, budget, evalRes.AllowUnsandboxed)
 }
 
 func (m *Manager) buildPolicyEvalRequest(ctx context.Context, sess store.Session, tool tools.Tool, tc engine.ToolCall) policy.EvalRequest {
@@ -281,6 +285,7 @@ func (m *Manager) runAuthorizedTool(
 	tc engine.ToolCall,
 	userGoal string,
 	maxSteps, budget int,
+	allowUnsandboxed bool,
 ) bool {
 	startedAt := m.nowFn().UTC()
 	toolRun.Status = store.ToolRunRunning
@@ -318,8 +323,11 @@ func (m *Manager) runAuthorizedTool(
 		RealHomeDir:             m.realHomeDir,
 		Jail:                    jail,
 		EnvAllowlist:            settings.Locked.ShellEnvAllowlist,
+		EnvVars:                 settings.Ergonomic.ShellEnvVars,
 		SandboxExtraReadPaths:   settings.Locked.SandboxExtraReadPaths,
+		SandboxExtraWritePaths:  settings.Locked.SandboxExtraWritePaths,
 		AllowBackgroundLoopback: settings.Locked.AllowBackgroundLoopback,
+		AllowUnsandboxed:        allowUnsandboxed,
 		Processes:               m.processes,
 		WebToolsEnabled:         ResolveSessionWebEnabled(sess.ParamsJSON, settings),
 		WebSearchProvider:       settings.Ergonomic.WebSearchProvider,
@@ -572,7 +580,13 @@ func buildInitialToolRun(
 		conf = &c
 	}
 	var reason *string
-	if evalRes.GuardReason != "" {
+	if evalRes.AllowUnsandboxed {
+		r := "[unsandboxed]"
+		if evalRes.GuardReason != "" {
+			r = "[unsandboxed] " + evalRes.GuardReason
+		}
+		reason = &r
+	} else if evalRes.GuardReason != "" {
 		r := evalRes.GuardReason
 		reason = &r
 	}

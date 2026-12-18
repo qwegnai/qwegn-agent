@@ -531,3 +531,130 @@ func TestReloadMCPServersRereadsDiskConfigAndRejectsInvalidJSON(t *testing.T) {
 		t.Fatalf("expected active servers preserved on invalid config, got %+v", cur)
 	}
 }
+
+func TestMCPCuratedPresetEnableToggleAndRemove(t *testing.T) {
+	t.Parallel()
+	cat := &fakeReloadMCPCatalog{
+		servers: []config.MCPServerStatus{{ID: "qwegn", Name: "qwegn", Origin: "built-in /mcp", Transport: "http", Status: config.MCPStatusConnected}},
+	}
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "agent")
+	wsDir := filepath.Join(base, "repo")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr, err := config.NewManager(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.Context(), dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	hub := loop.NewEventHub(4)
+	srv, err := server.New(server.Deps{
+		Listen: server.ListenConfig{
+			Mode:        server.ListenLoopbackTCP,
+			Address:     "127.0.0.1:0",
+			AuthToken:   testToken,
+			MaxSSEConns: 4,
+		},
+		Loop:       &fakeLoop{st: st, hub: hub},
+		Store:      st,
+		Settings:   cfgMgr,
+		Engine:     &fakeEngineHealth{vaultRoots: []string{wsDir}},
+		MCPProbe:   cat,
+		MCPCatalog: cat,
+		DataDir:    dataDir,
+		Version:    "0.1.0-test",
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		ts.Close()
+	})
+
+	type mcpRespDTO struct {
+		Servers    []config.MCPServerStatus `json:"servers"`
+		ReadyCount int                      `json:"ready_count"`
+		TotalCount int                      `json:"total_count"`
+		Presets    []config.MCPServerPreset `json:"presets"`
+		ConfigPath string                   `json:"config_path"`
+	}
+	doMCPReq := func(method, path, body string) (int, mcpRespDTO) {
+		t.Helper()
+		var bodyReader *strings.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		} else {
+			bodyReader = strings.NewReader("")
+		}
+		req, _ := http.NewRequestWithContext(context.Background(), method, ts.URL+path, bodyReader)
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var out mcpRespDTO
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// Unknown preset -> 404
+	if code, _ := doMCPReq(http.MethodPost, "/v1/agent/mcp/presets/unknown/enable", "{}"); code != http.StatusNotFound {
+		t.Fatalf("unknown preset status = %d, want 404", code)
+	}
+
+	// Enable playwright preset -> 200, writes agent-mcp.json (0o600), connects server
+	code, out := doMCPReq(http.MethodPost, "/v1/agent/mcp/presets/playwright/enable", "{}")
+	if code != http.StatusOK || len(out.Servers) != 2 || out.TotalCount != 2 || out.ReadyCount != 2 {
+		t.Fatalf("enable playwright = (%d, %+v)", code, out)
+	}
+	if out.Servers[0].Removable || !out.Servers[1].Removable || !out.Servers[1].Enabled || out.Servers[1].Name != "playwright" {
+		t.Fatalf("unexpected removable/enabled flags: %+v", out.Servers)
+	}
+	info, err := os.Stat(filepath.Join(base, "agent-mcp.json"))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("agent-mcp.json stat err=%v perm=%v", err, info.Mode().Perm())
+	}
+
+	// Disable playwright -> remains visible with status="disabled", total_count drops to 1
+	code, out = doMCPReq(http.MethodPatch, "/v1/agent/mcp/servers/playwright", `{"enabled":false}`)
+	if code != http.StatusOK || len(out.Servers) != 2 || out.TotalCount != 1 || out.ReadyCount != 1 {
+		t.Fatalf("disable playwright = (%d, %+v)", code, out)
+	}
+	if out.Servers[1].Status != config.MCPStatusDisabled || out.Servers[1].Enabled {
+		t.Fatalf("expected disabled status, got %+v", out.Servers[1])
+	}
+
+	// Re-enable playwright -> active again
+	code, out = doMCPReq(http.MethodPatch, "/v1/agent/mcp/servers/playwright", `{"enabled":true}`)
+	if code != http.StatusOK || out.TotalCount != 2 || !out.Servers[1].Enabled {
+		t.Fatalf("re-enable playwright = (%d, %+v)", code, out)
+	}
+
+	// Reserved built-in qwegn cannot be disabled or deleted
+	if code, _ := doMCPReq(http.MethodPatch, "/v1/agent/mcp/servers/qwegn", `{"enabled":false}`); code != http.StatusBadRequest {
+		t.Fatalf("disable qwegn status = %d, want 400", code)
+	}
+	if code, _ := doMCPReq(http.MethodDelete, "/v1/agent/mcp/servers/qwegn", ""); code != http.StatusBadRequest {
+		t.Fatalf("delete qwegn status = %d, want 400", code)
+	}
+
+	// Remove playwright -> removed from disk and server list
+	code, out = doMCPReq(http.MethodDelete, "/v1/agent/mcp/servers/playwright", "")
+	if code != http.StatusOK || len(out.Servers) != 1 || out.TotalCount != 1 {
+		t.Fatalf("delete playwright = (%d, %+v)", code, out)
+	}
+}

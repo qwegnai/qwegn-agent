@@ -36,6 +36,8 @@ type SessionStore interface {
 	PutBlob(ctx context.Context, purpose store.BlobPurpose, mime, name string, data []byte) (store.Blob, error)
 	GetBlobRange(ctx context.Context, sha256Hex string, offset, limit int64) (store.Blob, []byte, error)
 	SweepUnreferencedBlobs(ctx context.Context, createdBefore time.Time) ([]string, error)
+	ListSessionAllowRules(ctx context.Context, sessionID string) ([]store.SessionAllowRule, error)
+	DeleteSessionAllowRule(ctx context.Context, sessionID, ruleID string) error
 }
 
 // LoopController is the narrow agent loop contract required by HTTP and SSE handlers.
@@ -188,9 +190,10 @@ type Server struct {
 	shutdownCh   chan struct{}
 	bgWG         sync.WaitGroup
 
-	mu         sync.Mutex
-	httpServer *http.Server
-	boundSock  string
+	mu          sync.Mutex
+	mcpConfigMu sync.Mutex
+	httpServer  *http.Server
+	boundSock   string
 }
 
 // New constructs a hardened HTTP/SSE Server.

@@ -22,7 +22,7 @@ func TestBuildScrubbedEnv(t *testing.T) {
 	t.Setenv("TMPDIR", "/tmp/real-host-tmp")
 	t.Setenv("GOPRIVATE", "github.com/qwegnai/*")
 
-	env := buildScrubbedEnv("/tmp/sc/env", nil, []string{"QWG_API_KEY", "DYLD_INSERT_LIBRARIES", "HOME", "TMPDIR", "PATH", "GOPRIVATE"})
+	env := buildScrubbedEnv("/tmp/sc/env", nil, []string{"QWG_API_KEY", "DYLD_INSERT_LIBRARIES", "HOME", "TMPDIR", "PATH", "GOPRIVATE"}, nil)
 	joined := strings.Join(env, "\n")
 
 	if strings.Contains(joined, "super-secret") || strings.Contains(joined, "QWG_API_KEY") {

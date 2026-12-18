@@ -144,12 +144,13 @@ export function createAgentStore() {
 
   function handleWarningEvent(data) {
     const code = String(data.code || "");
-    if (code === "SIDECAR_DEGRADED") {
+    if (code === "SIDECAR_DEGRADED" || code === "SANDBOX_ENFORCED_NO_DECISION_MODEL") {
       state.sidecarWarning = {
-        message: data.message || "Decision sidecar degraded; shell commands require approval.",
+        message: data.message || "Decision model unavailable; Seatbelt sandbox enforced.",
         details: data.details || null,
       };
       emit("health");
+      if (code === "SANDBOX_ENFORCED_NO_DECISION_MODEL") { state.warnings = [...state.warnings.slice(-(MAX_WARNINGS - 1)), { code, message: data.message || code, ts: data.ts || new Date().toISOString() }]; emit("warning"); }
       return;
     }
     if (code === "VAULT_UNAUTHORIZED" && state.activeSession) {

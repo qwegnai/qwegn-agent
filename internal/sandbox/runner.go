@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,19 +29,22 @@ const (
 	sandboxPATH            = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/go/bin:/Library/Developer/CommandLineTools/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 )
 
-// ShellRequest configures one sandboxed /bin/sh -c -- command execution.
+// ShellRequest configures one /bin/sh -c -- command execution (sandboxed by default).
 type ShellRequest struct {
-	Command               string
-	WorkspaceRoot         string
-	ScratchEnvDir         string
-	AgentDataDir          string
-	RealHomeDir           string
-	EnvAllowlist          []string
-	SandboxExtraReadPaths []string
-	AllowLoopback         bool
-	Timeout               time.Duration
-	MaxOutputBytes        int64
-	OnOutput              func(stream string, chunk []byte)
+	Command                string
+	WorkspaceRoot          string
+	ScratchEnvDir          string
+	AgentDataDir           string
+	RealHomeDir            string
+	EnvAllowlist           []string
+	EnvVars                map[string]string
+	SandboxExtraReadPaths  []string
+	SandboxExtraWritePaths []string
+	AllowLoopback          bool
+	Unsandboxed            bool // Only set by policy after live Decision Model approval.
+	Timeout                time.Duration
+	MaxOutputBytes         int64
+	OnOutput               func(stream string, chunk []byte)
 }
 
 // ShellResult captures exit status, bounded output streams, and structured sandbox error tags.
@@ -51,6 +55,7 @@ type ShellResult struct {
 	Truncated bool
 	Duration  time.Duration
 	ErrorCode string // "", "SEATBELT_DENIED", "TIMEOUT"
+	Sandboxed bool
 }
 
 // Runner executes commands inside an OS sandbox and renders/probes Seatbelt profiles.
@@ -122,12 +127,13 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 		return ShellResult{}, errors.New("sandbox: command must not be empty")
 	}
 	vp, err := validateProfileOptions(ProfileOptions{
-		WorkspaceRoot:         req.WorkspaceRoot,
-		ScratchEnvDir:         req.ScratchEnvDir,
-		AgentDataDir:          req.AgentDataDir,
-		RealHomeDir:           req.RealHomeDir,
-		SandboxExtraReadPaths: req.SandboxExtraReadPaths,
-		AllowLoopback:         req.AllowLoopback,
+		WorkspaceRoot:          req.WorkspaceRoot,
+		ScratchEnvDir:          req.ScratchEnvDir,
+		AgentDataDir:           req.AgentDataDir,
+		RealHomeDir:            req.RealHomeDir,
+		SandboxExtraReadPaths:  req.SandboxExtraReadPaths,
+		SandboxExtraWritePaths: req.SandboxExtraWritePaths,
+		AllowLoopback:          req.AllowLoopback,
 	})
 	if err != nil {
 		return ShellResult{}, err
@@ -145,10 +151,16 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	//nolint:gosec // G204: sandboxExecPath is fixed to /usr/bin/sandbox-exec and command runs inside Seatbelt.
-	cmd := exec.CommandContext(runCtx, r.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
+	var cmd *exec.Cmd
+	if req.Unsandboxed {
+		//nolint:gosec // G204: Unsandboxed is reachable only after live Decision Model approval with AST red-lines enforced.
+		cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", "--", req.Command)
+	} else {
+		//nolint:gosec // G204: sandboxExecPath is fixed to /usr/bin/sandbox-exec and command runs inside Seatbelt.
+		cmd = exec.CommandContext(runCtx, r.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
+	}
 	cmd.Dir = vp.workspace
-	cmd.Env = buildScrubbedEnv(vp.scratchEnv, vp.extraReads, req.EnvAllowlist)
+	cmd.Env = buildScrubbedEnv(vp.scratchEnv, vp.extraReads, req.EnvAllowlist, req.EnvVars)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Delegate process-group termination to terminateProcessGroup (SIGTERM -> killGrace -> SIGKILL on -pgid).
 	cmd.Cancel = func() error { return nil }
@@ -164,14 +176,16 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 	if err := cmd.Start(); err != nil {
 		pipes.closeWrites()
 		pipes.closeReads()
-		return ShellResult{}, fmt.Errorf("sandbox: start sandbox-exec: %w", err)
+		return ShellResult{}, fmt.Errorf("sandbox: start command: %w", err)
 	}
 	// Close write ends in the parent immediately so EOF arrives as soon as child processes close theirs.
 	pipes.closeWrites()
 	defer pipes.closeReads()
 
 	outBuf, errBuf, timedOut, canceled, waitErr := waitSandboxedProcess(runCtx, cmd, pipes, maxOut, r.killGrace, req.OnOutput)
-	return buildShellResult(outBuf, errBuf, time.Since(started), timeout, waitErr, timedOut, canceled, runCtx.Err())
+	res, resErr := buildShellResult(outBuf, errBuf, time.Since(started), timeout, waitErr, timedOut, canceled, runCtx.Err())
+	res.Sandboxed = !req.Unsandboxed
+	return res, resErr
 }
 
 type pipeSet struct {
@@ -377,7 +391,7 @@ func (c *cappedBuffer) Truncated() bool {
 	return c.truncated
 }
 
-func buildScrubbedEnv(scratchEnv string, extraReads, allowlist []string) []string {
+func buildScrubbedEnv(scratchEnv string, extraReads, allowlist []string, envVars map[string]string) []string {
 	env := []string{
 		"PATH=" + sandboxPATH,
 		"HOME=" + scratchEnv,
@@ -416,6 +430,33 @@ func buildScrubbedEnv(scratchEnv string, extraReads, allowlist []string) []strin
 		}
 	}
 
+	env = appendUserEnvVars(env, fixedKeys, envVars)
+	return appendAllowlistEnvVars(env, fixedKeys, allowlist)
+}
+
+func appendUserEnvVars(env []string, fixedKeys map[string]struct{}, envVars map[string]string) []string {
+	if len(envVars) == 0 {
+		return env
+	}
+	keys := make([]string, 0, len(envVars))
+	for k := range envVars {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if !config.IsAllowedEnvKey(key) {
+			continue
+		}
+		if _, reserved := fixedKeys[key]; reserved {
+			continue
+		}
+		env = append(env, key+"="+envVars[key])
+		fixedKeys[key] = struct{}{}
+	}
+	return env
+}
+
+func appendAllowlistEnvVars(env []string, fixedKeys map[string]struct{}, allowlist []string) []string {
 	for _, key := range allowlist {
 		if !config.IsAllowedEnvKey(key) {
 			continue

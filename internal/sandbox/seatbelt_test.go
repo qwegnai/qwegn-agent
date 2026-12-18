@@ -114,4 +114,46 @@ func TestRenderProfile_OrderingAndValidation(t *testing.T) {
 	}); !errors.Is(err, ErrPathEscaped) {
 		t.Fatalf("workspace inside AGENT_DATA_DIR err = %v, want ErrPathEscaped", err)
 	}
+
+	// Extra write path must render before terminal denies and reject AGENT_DATA_DIR.
+	extraWrite := filepath.Join(tmp, "shared-out")
+	if err := os.MkdirAll(extraWrite, 0o700); err != nil {
+		t.Fatalf("mkdir extraWrite: %v", err)
+	}
+	writeProfile, err := runner.RenderProfile(ProfileOptions{
+		WorkspaceRoot:          wsDir,
+		ScratchEnvDir:          scratchEnv,
+		AgentDataDir:           agentRoot,
+		RealHomeDir:            home,
+		SandboxExtraWritePaths: []string{extraWrite},
+	})
+	if err != nil {
+		t.Fatalf("RenderProfile extra write: %v", err)
+	}
+	extraWriteIdx := strings.Index(writeProfile, `(param "EXTRA_WRITE_0")`)
+	writeDenyAgentIdx := strings.Index(writeProfile, `(param "AGENT_DATA_DIR")`)
+	if extraWriteIdx < 0 || extraWriteIdx >= writeDenyAgentIdx {
+		t.Fatalf("EXTRA_WRITE_0 (%d) must precede AGENT_DATA_DIR deny (%d)", extraWriteIdx, writeDenyAgentIdx)
+	}
+	if _, err := runner.RenderProfile(ProfileOptions{
+		WorkspaceRoot:          wsDir,
+		ScratchEnvDir:          scratchEnv,
+		AgentDataDir:           agentRoot,
+		RealHomeDir:            home,
+		SandboxExtraWritePaths: []string{agentRoot},
+	}); err == nil {
+		t.Fatalf("expected extra write path inside AGENT_DATA_DIR to fail")
+	}
+
+	env := buildScrubbedEnv(scratchEnv, nil, []string{"MY_TEST_KEY"}, map[string]string{
+		"HOME":        "/evil",
+		"MY_TEST_KEY": "explicit-value",
+	})
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "HOME=/evil") {
+		t.Fatalf("EnvVars must never override sandbox-managed HOME")
+	}
+	if !strings.Contains(joined, "MY_TEST_KEY=explicit-value") {
+		t.Fatalf("expected explicit MY_TEST_KEY in scrubbed env")
+	}
 }

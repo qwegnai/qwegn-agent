@@ -378,3 +378,40 @@ input[type="checkbox"].agent-switch-fallback {
 
   &:disabled { opacity: 0.45; cursor: not-allowed; }
 }
+
+.agent-mcp-dot.is-disabled { background: #6b7280; box-shadow: none; }
+.agent-mcp-card.is-disabled { opacity: 0.72; }
+.agent-mcp-count.is-disabled { color: #8b94a5; }
+.agent-mcp-add-btn {
+  appearance: none; background: none; border: 1px solid transparent; border-radius: 5px;
+  width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; color: #8b94a5; font-size: 14px; line-height: 1; cursor: pointer; flex-shrink: 0;
+  &:hover { color: #d8dee9; }
+}
+.agent-mcp-toggle-btn { padding: 2px 7px; font-size: 10.5px; }
+.agent-mcp-toggle-btn.is-off { border-color: rgba(103, 200, 255, 0.35); color: #7dd3fc; }
+.agent-mcp-drawer-actions {
+  flex-basis: 100%; display: flex; justify-content: flex-end; gap: 6px;
+  padding-top: 4px; margin-top: 2px; border-top: 1px dashed rgba(255, 255, 255, 0.08);
+}
+.agent-mcp-dialog[open] {
+  display: flex; flex-direction: column; gap: 10px; inline-size: min(560px, 92vw);
+}
+.agent-mcp-dialog-body { display: flex; flex-direction: column; gap: 8px; max-height: 60vh; overflow-y: auto; }
+.agent-mcp-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.agent-mcp-dialog-cmd {
+  margin: 0; padding: 8px 10px; border-radius: 6px; background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.09); font-size: 11.5px; overflow-x: auto;
+}
+.agent-mcp-prereq {
+  padding: 6px 8px; border-radius: 6px; font-size: 11.5px;
+  &.is-ok { background: rgba(52, 211, 153, 0.1); border: 1px solid rgba(52, 211, 153, 0.25); color: #6ee7b7; }
+  &.is-warn { background: rgba(251, 191, 36, 0.1); border: 1px solid rgba(251, 191, 36, 0.28); color: #fcd34d; }
+}
+.agent-mcp-dialog-note { margin: 0; font-size: 11.5px; color: #9aa3b4; }
+.agent-mcp-catalog-row {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding: 8px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.02);
+}
+.agent-mcp-dialog-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
