@@ -290,16 +290,64 @@ export function formatTurnStatusText(session, liveTurn, messages, questionsById)
   return { base, elapsed, text: elapsed ? `${base} · ${elapsed}` : base };
 }
 
-export function mountQuestionCards(nodes, state, renderCard, ctx, cleanups, announcedIds) {
-  if (!(state.questionsById instanceof Map)) return;
-  for (const q of state.questionsById.values()) {
-    const built = renderCard(q, ctx);
-    cleanups.push(built.destroy);
-    nodes.push(built.el);
-    if ((q.status || "pending") === "pending" && !announcedIds.has(q.id)) {
-      announcedIds.add(q.id);
-      announce(ctx.rootEl, `Question from agent: ${q.question || "input requested"}`, "assertive");
+/**
+ * Mounts one question card into nodes and announces it on first pending render.
+ * @param {HTMLElement[]} nodes
+ * @param {Record<string, any>} q
+ * @param {(question: Record<string, any>, ctx: Record<string, any>) => { el: HTMLElement, destroy: () => void }} renderCard
+ * @param {Record<string, any>} ctx
+ * @param {Array<() => void>} cleanups
+ * @param {Set<string>} announcedIds
+ */
+export function mountQuestionCard(nodes, q, renderCard, ctx, cleanups, announcedIds) {
+  const built = renderCard(q, ctx);
+  cleanups.push(built.destroy);
+  nodes.push(built.el);
+  if ((q.status || "pending") === "pending" && !announcedIds.has(q.id)) {
+    announcedIds.add(q.id);
+    announce(ctx.rootEl, `Question from agent: ${q.question || "input requested"}`, "assertive");
+  }
+}
+
+/**
+ * Splits session questions into a chronological anchor map (message id -> the
+ * questions it requested, via their tool run's message_id) and a trailing
+ * fallback bucket for questions whose anchor cannot be resolved.
+ * @param {Record<string, any>} state
+ * @returns {{ byMsgId: Map<string, Record<string, any>[]>, trailing: Record<string, any>[] }}
+ */
+export function splitQuestionsByAnchor(state) {
+  const msgIds = new Set((state.messages || []).map((m) => m.id));
+  const byMsgId = new Map();
+  const trailing = [];
+  const questions = state.questionsById instanceof Map ? Array.from(state.questionsById.values()) : [];
+  for (const q of questions) {
+    const run = q.tool_run_id ? state.toolRunsById.get(q.tool_run_id) : null;
+    const anchorMsgId = run && typeof run.message_id === "string" ? run.message_id : "";
+    if (anchorMsgId !== "" && msgIds.has(anchorMsgId)) {
+      const bucket = byMsgId.get(anchorMsgId) || [];
+      bucket.push(q);
+      byMsgId.set(anchorMsgId, bucket);
+    } else {
+      trailing.push(q);
     }
+  }
+  return { byMsgId, trailing };
+}
+
+/**
+ * Mounts a list of question cards into nodes (trailing fallback bucket and
+ * chronologically anchored message positions share this helper).
+ * @param {HTMLElement[]} nodes
+ * @param {Record<string, any>[]} questions
+ * @param {(question: Record<string, any>, ctx: Record<string, any>) => { el: HTMLElement, destroy: () => void }} renderCard
+ * @param {Record<string, any>} ctx
+ * @param {Array<() => void>} cleanups
+ * @param {Set<string>} announcedIds
+ */
+export function mountQuestionCards(nodes, questions, renderCard, ctx, cleanups, announcedIds) {
+  for (const q of questions) {
+    mountQuestionCard(nodes, q, renderCard, ctx, cleanups, announcedIds);
   }
 }
 

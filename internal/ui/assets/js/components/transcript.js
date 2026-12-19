@@ -22,6 +22,7 @@ import {
   buildMessageActionsFooter, collectMediaAttachments, computeTurnDurationsByMsgId, createLiveTurnArticle,
   executeUndoLastTurn, findFinalAssistantMsgIds, formatTurnStatusText, mountQuestionCards,
   patchLiveToolOutputs, patchUndoBusyGuardsDOM, renderEmptyConversationStage, renderMarkdownInto, renderMessagePartsGrouped,
+  splitQuestionsByAnchor,
 } from "./transcript-render.js";
 import { handleSlashCommand } from "./slash-commands.js";
 
@@ -340,6 +341,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     const mountedApprovalIds = new Set();
     const nodes = [];
     const autoCollapse = isAutoCollapseTools();
+    const { byMsgId: questionsByMsgId, trailing: trailingQuestions } = splitQuestionsByAnchor(state);
     for (const run of state.toolRunsById.values()) {
       const prevSt = lastToolStatusById.get(run.id);
       if (autoCollapse && run.status === "succeeded" && prevSt !== "succeeded") toolDetailsOpenById.delete(run.id);
@@ -378,6 +380,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       const artCls = isUser ? "agent-msg is-user" : isContinuation ? "agent-msg is-assistant is-continuation" : "agent-msg is-assistant";
       const article = h("article", { className: artCls, dataset: { messageId: msg.id, compaction: msg.compaction_state || "active" } }, head.length > 0 ? h("div", { className: "agent-msg-head" }, head) : null, h("div", { className: "agent-msg-body" }, parts), isUser ? null : footer);
       nodes.push(isUser ? h("div", { className: "agent-user-turn-wrap" }, article, footer) : article);
+      if (questionsByMsgId.has(msg.id)) mountQuestionCards(nodes, questionsByMsgId.get(msg.id), renderQuestionCard, { rootEl: callbacks.rootEl, api, store, bridge, onSyncSession: callbacks.onSyncSession }, approvalCardCleanups, announcedQuestions);
     }
 
     for (const run of state.toolRunsById.values()) if (!mountedRunIds.has(run.id)) nodes.push(buildToolCardNode(run, state));
@@ -388,7 +391,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
         announce(callbacks.rootEl, `Approval required for ${appr.tool_name || "tool"}: ${appr.risk_summary || "review action"}`, "assertive");
       }
     }
-    mountQuestionCards(nodes, state, renderQuestionCard, { rootEl: callbacks.rootEl, api, store, bridge, onSyncSession: callbacks.onSyncSession }, approvalCardCleanups, announcedQuestions);
+    mountQuestionCards(nodes, trailingQuestions, renderQuestionCard, { rootEl: callbacks.rootEl, api, store, bridge, onSyncSession: callbacks.onSyncSession }, approvalCardCleanups, announcedQuestions);
     for (const w of state.warnings) nodes.push(renderInlineWarning(w, warningOpenKeys, () => store.dismissWarning(w)));
     if (state.turnError) nodes.push(h("div", { className: "agent-inline-error", role: "alert" }, h("span", { "aria-hidden": "true", text: "✕" }), ` ${state.turnError.code}: ${state.turnError.message}`));
     replaceContent(historyHostEl, nodes);

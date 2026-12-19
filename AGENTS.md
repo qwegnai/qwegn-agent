@@ -46,6 +46,7 @@
 - Execute sandboxed shell commands with `/bin/sh -c --` (`LangPOSIX` parity; never `/bin/zsh` glob qualifiers). Keep `(deny ... AGENT_DATA_DIR)` before `(allow ... SCRATCH_ENV)` in SBPL and block sandbox-managed env vars (`HOME`, `PATH`, `TMPDIR`, `GOCACHE`, etc.) from `shell_env_allowlist`.
 - Keep every file under `internal/ui/assets/` `<= 500` lines (`800` hard cap), 100% offline (zero `https://` outside W3C XML namespaces), zero `innerHTML`, and zero inline `on*=` handlers.
 - Use `fetch()` + `ReadableStream` for SSE (never `EventSource`), keep `AGENT_MD_SANITIZER` `elements`-only with zero raw `style` attribute, and feature-detect `interestForElement` on `HTMLButtonElement.prototype`.
+- Mount question cards at the requesting assistant message's chronological position (`tool_run_id` → `message_id`) so answered tiles flow up in place instead of sticking to the history tail; unresolvable anchors fall back to the trailing bucket.
 
 ## External Stdio MCP & Workspace Path Invariants
 - Enrich `PATH` lookup and child `cmd.Env` strictly inside `internal/mcp/stdio.go` for user-configured external stdio MCPs (never weakening Seatbelt `sandboxPATH` or `baselineSBPLHeader`). Decouple stdio startup (`45s` single-flight async probe, `1.5s` short sync wait returning `connecting`) from 15s UI polls so slow `npx`/`uvx`/`go run` servers are never SIGKILLed mid-startup; use `os.Pipe()` + a single `cmd.Wait()` goroutine for `IsAlive()` (never racing `cmd.Wait()` against `StdoutPipe()`) and retain a bounded `stderr` tail for diagnostics.
