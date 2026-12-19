@@ -20,6 +20,11 @@ func TestHelperMCPStdioServer(t *testing.T) {
 	if os.Getenv("QWG_TEST_STDIO_MCP") != "1" {
 		return
 	}
+	if slowMS := os.Getenv("QWG_TEST_STDIO_SLOW_MS"); slowMS != "" {
+		if d, err := time.ParseDuration(slowMS + "ms"); err == nil && d > 0 {
+			time.Sleep(d)
+		}
+	}
 
 	initialized := false
 	gotInitializedNotif := false
@@ -122,6 +127,7 @@ func TestHelperMCPStdioServer(t *testing.T) {
 					Message string `json:"message"`
 				}{Code: -32602, Message: "bad arguments"})
 			case "crash_now":
+				_, _ = os.Stderr.WriteString("fatal mock crash reason\n")
 				os.Exit(1)
 			default:
 				writeResp(req.ID, nil, &struct {
@@ -270,6 +276,8 @@ func TestStdioRespawnAndReconnectReinitializeCleanly(t *testing.T) {
 
 	if _, err := reg.CallNamedTool(ctx, "s1", "r1", "mock-stdio", "crash_now", json.RawMessage(`{}`)); err == nil {
 		t.Fatal("expected crash_now to return transport error")
+	} else if !strings.Contains(err.Error(), "fatal mock crash reason") {
+		t.Fatalf("expected stderr tail in crash_now error, got %v", err)
 	}
 
 	// Next call after process exit must respawn and re-run initialize + notifications/initialized.
@@ -287,5 +295,58 @@ func TestStdioRespawnAndReconnectReinitializeCleanly(t *testing.T) {
 	cached, err := reg.CallNamedTool(ctx, "s1", "r3", "mock-stdio", "read_cached", json.RawMessage(`{}`))
 	if err != nil || string(cached.Content) != "missing" {
 		t.Fatalf("read_cached after Reconnect = (%+v, %v), want missing", cached, err)
+	}
+}
+
+func TestStdioSlowStartupSurvivesShortPollContext(t *testing.T) {
+	t.Parallel()
+	cfg := newMockStdioServerConfig()
+	cfg.Env["QWG_TEST_STDIO_SLOW_MS"] = "350"
+	reg, err := mcp.NewRegistry(newTestQwegnClientForStdio(t), []config.ExternalMCPServerConfig{cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	defer cancel()
+	first := reg.ServerStatuses(shortCtx)
+	if len(first) != 2 {
+		t.Fatalf("expected 2 servers, got %+v", first)
+	}
+	if first[1].Status != config.MCPStatusConnecting {
+		t.Fatalf("expected slow stdio server to stay connecting under short poll, got %+v", first[1])
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := reg.ServerStatuses(t.Context())
+		if len(st) == 2 && st[1].Status == config.MCPStatusConnected {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("slow stdio server did not reach connected state: %+v", reg.ServerStatuses(t.Context()))
+}
+
+func TestStdioTransportIsAliveTransitions(t *testing.T) {
+	t.Parallel()
+	tr, err := mcp.NewStdioTransport(os.Args[0], []string{"-test.run=^TestHelperMCPStdioServer$"}, map[string]string{"QWG_TEST_STDIO_MCP": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+	if tr.IsAlive() {
+		t.Fatal("expected IsAlive=false before first call")
+	}
+	if _, err := tr.Call(t.Context(), "s1", "r1", "initialize", map[string]any{"protocolVersion": "2025-03-26"}); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	if !tr.IsAlive() {
+		t.Fatal("expected IsAlive=true while subprocess is running")
+	}
+	tr.Reset()
+	if tr.IsAlive() {
+		t.Fatal("expected IsAlive=false after Reset")
 	}
 }

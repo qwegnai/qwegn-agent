@@ -241,3 +241,37 @@ func TestSearchMCPToolsAndRerankScreening(t *testing.T) {
 		t.Fatalf("unexpected clean search output: %s", outClean.LLMExcerpt)
 	}
 }
+
+func TestAskUserLongOptionAndVaultDefaultWorkspaceNormalization(t *testing.T) {
+	t.Parallel()
+	longOpt := strings.Repeat("a", 250)
+	var gotOpts []string
+	env := ExecEnv{
+		AskUser: func(_ context.Context, req AskUserRequest) (AskUserResponse, error) {
+			gotOpts = req.Options
+			return AskUserResponse{Answer: req.Options[0]}, nil
+		},
+	}
+	rawArgs, _ := json.Marshal(map[string]any{"question": "Pick one", "options": []string{longOpt}})
+	if _, err := executeAskUser(t.Context(), env, rawArgs); err != nil {
+		t.Fatalf("expected 250-char ask_user option to pass (limit 400), got %v", err)
+	}
+	if len(gotOpts) != 1 || len(gotOpts[0]) != 250 {
+		t.Fatalf("unexpected options forwarded: %+v", gotOpts)
+	}
+
+	ws := "/tmp/example-workspace"
+	for _, raw := range []string{`{}`, `{"workspace_path":""}`, `{"workspace_path":"."}`, `{"workspace_path":"/"}`} {
+		encoded, _, err := prepareCuratedMCPArgs("qwg_vault_query", ws, json.RawMessage(raw))
+		if err != nil {
+			t.Fatalf("prepareCuratedMCPArgs(%s): %v", raw, err)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(encoded, &parsed); err != nil {
+			t.Fatalf("unmarshal normalized args: %v", err)
+		}
+		if parsed["workspace_path"] != ws {
+			t.Fatalf("prepareCuratedMCPArgs(%s) workspace_path=%v, want %q", raw, parsed["workspace_path"], ws)
+		}
+	}
+}

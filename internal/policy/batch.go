@@ -37,11 +37,17 @@ type pendingExtMCPEval struct {
 	mode  config.ApprovalMode
 }
 
+type pendingReadOnlyEval struct {
+	index int
+	req   EvalRequest
+}
+
 type batchEvalState struct {
-	settings      config.Settings
-	results       []EvalResult
-	shellPending  []pendingShellEval
-	extMCPPending []pendingExtMCPEval
+	settings        config.Settings
+	results         []EvalResult
+	shellPending    []pendingShellEval
+	extMCPPending   []pendingExtMCPEval
+	readOnlyPending []pendingReadOnlyEval
 }
 
 // EvaluateBatch authorizes multiple tool invocations, probing Decision Model readiness once
@@ -73,11 +79,14 @@ func (e *Evaluator) EvaluateBatch(ctx context.Context, reqs []EvalRequest) ([]Ev
 
 	decisionChecked := false
 	decisionLoaded := false
-	if e.decisionStatus != nil && (len(state.extMCPPending) > 0 || len(state.shellPending) > 0) {
+	if e.decisionStatus != nil && (len(state.extMCPPending) > 0 || len(state.shellPending) > 0 || len(state.readOnlyPending) > 0) {
 		decisionChecked = true
 		decisionLoaded = e.isDecisionLoaded(ctx)
 	}
 
+	if err := e.resolvePendingReadOnly(ctx, state, decisionChecked, decisionLoaded); err != nil {
+		return nil, err
+	}
 	resolvePendingExtMCP(state, decisionChecked, decisionLoaded)
 	e.resolvePendingShells(ctx, state, decisionChecked, decisionLoaded)
 	return state.results, nil
@@ -100,12 +109,10 @@ func (e *Evaluator) classifyBatchItem(state *batchEvalState, idx int, req EvalRe
 		return nil
 	}
 	if mode == config.ModeReadOnly {
-		state.results[idx] = EvalResult{
-			Decision:     DecisionDeny,
-			Reason:       fmt.Sprintf("tool %q denied in read-only mode", req.ToolName),
-			ErrorCode:    "READ_ONLY_MODE",
-			GuardVerdict: "skipped",
-		}
+		state.readOnlyPending = append(state.readOnlyPending, pendingReadOnlyEval{
+			index: idx,
+			req:   req,
+		})
 		return nil
 	}
 
@@ -188,6 +195,17 @@ func (e *Evaluator) classifyBatchShell(state *batchEvalState, idx int, mode conf
 		rail:             e.effectiveShellRail(wantsUnsandboxed, diskBlocked),
 		concurrencySafe:  concurrencySafe,
 	})
+	return nil
+}
+
+func (e *Evaluator) resolvePendingReadOnly(ctx context.Context, state *batchEvalState, decisionChecked, decisionLoaded bool) error {
+	for _, p := range state.readOnlyPending {
+		res, err := e.evaluateReadOnlyMode(ctx, state.settings, p.req, decisionChecked, decisionLoaded)
+		if err != nil {
+			return err
+		}
+		state.results[p.index] = res
+	}
 	return nil
 }
 

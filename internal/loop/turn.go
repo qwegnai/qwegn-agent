@@ -51,6 +51,7 @@ func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal 
 	maxSteps, _ = m.initTurnLimitsAndAutopilot(run, initSess, settings, explicitMaxSteps)
 	var maxConsecErrors int
 	consecToolErrors := 0
+	emptyRetries := 0
 	var lastUsage *engine.ChatUsage
 
 	for step := 1; ; step++ {
@@ -86,22 +87,42 @@ func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal 
 		if assembled.usage != nil {
 			lastUsage = assembled.usage
 		}
+		if shouldRetryEmptyAssistantStep(turnCtx, assembled, emptyRetries) {
+			emptyRetries++
+			run.ap.pushNudge("Your previous response contained no visible output or tool call. Please either invoke your next tool or provide a clear written response.")
+			continue
+		}
+		emptyRetries = 0
 
 		assistantMsg, err := m.persistAssistantMessage(turnCtx, run, sess.ID, assembled)
 		if err != nil {
 			m.finishError(run, "STORE_ERROR", err.Error(), false, step, maxSteps, budget)
 			return
 		}
-		if len(assembled.toolCalls) == 0 {
-			if m.handleNoToolCallsStep(turnCtx, run, sess, assembled.finishReason, step, maxSteps, budget, lastUsage) {
-				continue
-			}
-			return
-		}
-		if !m.handleToolCallsStep(turnCtx, run, sess, assistantMsg.ID, userGoal, step, maxSteps, budget, maxConsecErrors, assembled.toolCalls, &consecToolErrors, lastUsage) {
+		if !m.advanceAfterAssistantMessage(turnCtx, run, sess, assistantMsg.ID, userGoal, step, maxSteps, budget, maxConsecErrors, assembled, &consecToolErrors, lastUsage) {
 			return
 		}
 	}
+}
+
+func (m *Manager) advanceAfterAssistantMessage(
+	turnCtx context.Context,
+	run *activeRun,
+	sess store.Session,
+	assistantMsgID, userGoal string,
+	step, maxSteps, budget, maxConsecErrors int,
+	assembled assembledAssistant,
+	consecToolErrors *int,
+	lastUsage *engine.ChatUsage,
+) bool {
+	if len(assembled.toolCalls) == 0 {
+		return m.handleNoToolCallsStep(turnCtx, run, sess, assembled.finishReason, step, maxSteps, budget, lastUsage)
+	}
+	return m.handleToolCallsStep(turnCtx, run, sess, assistantMsgID, userGoal, step, maxSteps, budget, maxConsecErrors, assembled.toolCalls, consecToolErrors, lastUsage)
+}
+
+func shouldRetryEmptyAssistantStep(ctx context.Context, assembled assembledAssistant, emptyRetries int) bool {
+	return ctx.Err() == nil && emptyRetries < 2 && strings.TrimSpace(assembled.content) == "" && len(assembled.toolCalls) == 0
 }
 
 func (m *Manager) loadStepSession(turnCtx context.Context, run *activeRun, initSess store.Session, step, maxSteps, budget int) (store.Session, bool) {
@@ -340,19 +361,14 @@ func (m *Manager) streamOneAssistantStep(
 		chatMsgs = append(chatMsgs, engine.ChatMessage{Role: "user", Content: steer})
 	}
 
-	temp, effort := ParseSessionParams(sess.ParamsJSON)
-	if temp == nil {
-		temp = settings.Ergonomic.DefaultTemperature
-	}
-	if effort == "" {
-		effort = settings.Ergonomic.DefaultReasoningEffort
-	}
+	temp, effort, configuredEffort := m.resolveEffectiveStepParams(sess, settings, promptFlags.compactionID)
+	modelID := stringValue(sess.ModelID)
 
 	turnTools := m.resolveTurnTools(run, sess, settings, promptFlags)
 
 	maxTok := resolveStepMaxTokens(sess.ParamsJSON, budget)
 	req := engine.ChatRequest{
-		Model:             stringValue(sess.ModelID),
+		Model:             modelID,
 		Messages:          chatMsgs,
 		Tools:             turnTools,
 		Stream:            true,
@@ -376,6 +392,9 @@ func (m *Manager) streamOneAssistantStep(
 	err = m.engine.StreamChat(ctx, req, func(ch engine.ChatChunk) error {
 		if ch.RequestID != "" {
 			out.requestID = ch.RequestID
+		}
+		if ch.DecisionRoute != "" && configuredEffort == "auto" {
+			m.latchDecisionRouteEffort(sess.ID, modelID, promptFlags.compactionID, configuredEffort, ch.DecisionRoute)
 		}
 		if ch.ReasoningDelta != "" {
 			reasBuf.WriteString(ch.ReasoningDelta)
@@ -603,6 +622,33 @@ func (m *Manager) persistAssistantMessage(
 type turnPromptFlags struct {
 	appendMCPBridge bool
 	appendLoadSkill bool
+	compactionID    string
+}
+
+func (m *Manager) resolveEffectiveStepParams(sess store.Session, settings config.Settings, compID string) (temp *float64, effort, configuredEffort string) {
+	temp, effort = ParseSessionParams(sess.ParamsJSON)
+	if temp == nil {
+		temp = settings.Ergonomic.DefaultTemperature
+	}
+	if effort == "" {
+		effort = settings.Ergonomic.DefaultReasoningEffort
+	}
+	configuredEffort = strings.ToLower(strings.TrimSpace(effort))
+	modelID := stringValue(sess.ModelID)
+	if configuredEffort == "auto" {
+		if latched := m.getLatchedEffort(sess.ID, modelID, compID, configuredEffort); latched != "" {
+			effort = latched
+		}
+	} else {
+		m.clearLatchedEffort(sess.ID)
+	}
+	return temp, effort, configuredEffort
+}
+
+func (m *Manager) latchDecisionRouteEffort(sessionID, modelID, compID, configuredEffort, route string) {
+	if resolved := parseDecisionRouteEffort(route); resolved != "" {
+		m.setLatchedEffort(sessionID, modelID, compID, configuredEffort, resolved)
+	}
 }
 
 func (m *Manager) buildChatMessages(
@@ -628,29 +674,71 @@ func (m *Manager) buildChatMessages(
 	planMode := ResolveSessionPlanMode(sess.ParamsJSON)
 	goalMode := ResolveSessionGoalMode(sess.ParamsJSON)
 	sysPrompt := resolveSystemPrompt(sess.PresetID, sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, skillsSection, apEnabled || goalMode, planMode, goalMode, comp.SummaryText, hasComp)
-	out := []engine.ChatMessage{{Role: "system", Content: sysPrompt}}
-	flags := turnPromptFlags{appendLoadSkill: hasSkills}
+	flags := turnPromptFlags{appendLoadSkill: hasSkills, compactionID: compID}
+	out := m.appendActiveChatHistory(ctx, []engine.ChatMessage{{Role: "system", Content: sysPrompt}}, msgs, partsByMsg, &flags)
+	return out, flags, nil
+}
+
+func (m *Manager) appendActiveChatHistory(
+	ctx context.Context,
+	out []engine.ChatMessage,
+	msgs []store.Message,
+	partsByMsg map[string][]store.MessagePart,
+	flags *turnPromptFlags,
+) []engine.ChatMessage {
+	var pendingCalls []engine.ToolCall
+	answeredIDs := make(map[string]struct{})
 	for _, msg := range msgs {
 		if msg.CompactionState != store.CompactionActive {
 			continue
 		}
+		if msg.Role != store.RoleTool {
+			out = flushOrphanedToolCalls(out, pendingCalls, answeredIDs)
+			pendingCalls = nil
+			clear(answeredIDs)
+		}
 		if msg.Role == store.RoleUser {
-			_, usesMCP := extractInjectedContext(partsByMsg[msg.ID])
-			if usesMCP {
+			if _, usesMCP := extractInjectedContext(partsByMsg[msg.ID]); usesMCP {
 				flags.appendMCPBridge = true
 			}
 		}
-		if cm, ok := m.buildOneChatMessage(ctx, msg, partsByMsg[msg.ID]); ok {
-			out = append(out, cm)
+		cm, ok := m.buildOneChatMessage(ctx, msg, partsByMsg[msg.ID])
+		if !ok {
+			continue
+		}
+		out = append(out, cm)
+		if msg.Role == store.RoleAssistant && len(cm.ToolCalls) > 0 {
+			pendingCalls = append(pendingCalls, cm.ToolCalls...)
+		} else if msg.Role == store.RoleTool && cm.ToolCallID != "" {
+			answeredIDs[cm.ToolCallID] = struct{}{}
 		}
 	}
-	return out, flags, nil
+	return flushOrphanedToolCalls(out, pendingCalls, answeredIDs)
+}
+
+func flushOrphanedToolCalls(out []engine.ChatMessage, pendingCalls []engine.ToolCall, answeredIDs map[string]struct{}) []engine.ChatMessage {
+	for _, tc := range pendingCalls {
+		if _, ok := answeredIDs[tc.ID]; ok {
+			continue
+		}
+		out = append(out, engine.ChatMessage{
+			Role:       "tool",
+			ToolCallID: tc.ID,
+			Name:       tc.Function.Name,
+			Content:    "[Tool execution was interrupted when the daemon restarted]",
+		})
+	}
+	return out
 }
 
 func resolveSystemPrompt(presetID, sessPrompt, defaultPrompt, skillsSection string, autopilot, planMode, goalMode bool, compSummary string, hasComp bool) string {
 	var sysPrompt string
-	if strings.TrimSpace(presetID) != "" {
-		sysPrompt = config.ResolveSystemPrompt(presetID, sessPrompt)
+	effectivePreset := strings.TrimSpace(presetID)
+	if planMode {
+		effectivePreset = "architect-planner"
+	}
+	if effectivePreset != "" {
+		sysPrompt = config.ResolveSystemPrompt(effectivePreset, sessPrompt)
 	} else {
 		sysPrompt = strings.TrimSpace(sessPrompt)
 		if sysPrompt == "" {
@@ -748,10 +836,32 @@ func (m *Manager) buildBlobContentItem(ctx context.Context, p store.MessagePart)
 	return map[string]any{"type": "image_url", "image_url": map[string]string{"url": dataURL}}, true
 }
 
+func parseDecisionRouteEffort(route string) string {
+	_, after, ok := strings.Cut(route, "->")
+	if !ok {
+		return ""
+	}
+	tail := strings.TrimSpace(after)
+	end := strings.IndexAny(tail, " \t(,;:")
+	if end >= 0 {
+		tail = tail[:end]
+	}
+	switch strings.ToLower(strings.TrimSpace(tail)) {
+	case "low", "medium", "high", "xhigh":
+		return strings.ToLower(strings.TrimSpace(tail))
+	default:
+		return ""
+	}
+}
+
 func buildAssistantChatMessage(parts []store.MessagePart) engine.ChatMessage {
+	var reasoning strings.Builder
 	var text strings.Builder
 	var toolCalls []engine.ToolCall
 	for _, p := range parts {
+		if p.Kind == store.PartReasoning && p.TextBody != nil {
+			reasoning.WriteString(*p.TextBody)
+		}
 		if p.Kind == store.PartText && p.TextBody != nil {
 			text.WriteString(*p.TextBody)
 		}
@@ -762,7 +872,11 @@ func buildAssistantChatMessage(parts []store.MessagePart) engine.ChatMessage {
 			}
 		}
 	}
-	return engine.ChatMessage{Role: "assistant", Content: text.String(), ToolCalls: toolCalls}
+	msg := engine.ChatMessage{Role: "assistant", Content: text.String(), ToolCalls: toolCalls}
+	if strings.TrimSpace(reasoning.String()) != "" {
+		msg.ReasoningContent = reasoning.String()
+	}
+	return msg
 }
 
 func buildToolChatMessage(parts []store.MessagePart) engine.ChatMessage {

@@ -73,15 +73,17 @@ export async function activateGoalMode({ store, api, bridge, rootEl, quiet = fal
   if (!sess) return;
   const prevParams = sess.params ? { ...sess.params } : {};
   const prevMode = sess.approval_mode || "sandbox-auto";
-  const nextMode = prevMode === "read-only" ? (prevParams.plan_return_mode || "sandbox-auto") : prevMode;
+  const nextMode = prevMode === "auto" ? "auto" : "sandbox-auto";
   const nextParams = { ...prevParams, goal_mode: true, autopilot: true, plan_mode: false };
+  if (prevMode === "ask") nextParams.autopilot_return_mode = "ask";
 
   store.upsertSessionSummary({ id: sess.id, approval_mode: nextMode, params: nextParams });
   try {
     const resp = await api.patchSession(sess.id, { approval_mode: nextMode, params: nextParams });
     if (resp?.session) store.upsertSessionSummary(resp.session);
     if (!quiet) {
-      const msg = "Goal mode enabled (breakdown checklist · verified & supervised)";
+      const upgraded = prevMode !== nextMode ? ` · mode: Sandbox Auto` : "";
+      const msg = `Goal mode enabled (breakdown checklist · verified & supervised${upgraded})`;
       announce(rootEl, msg);
       bridge?.showToast?.(msg, false);
     }
@@ -108,21 +110,37 @@ export async function toggleSessionAutopilot({ store, api, bridge, rootEl }) {
   const sess = state.activeSession;
   if (!sess) return;
   const prevParams = sess.params ? { ...sess.params } : {};
+  const prevMode = sess.approval_mode || "sandbox-auto";
   const nextAp = !resolveSessionAutopilotEnabled(sess);
   const nextParams = { ...prevParams, autopilot: nextAp };
-  store.upsertSessionSummary({ id: sess.id, params: nextParams });
+  let nextMode = prevMode;
+  let modeNote = "";
+  if (nextAp) {
+    if (prevMode === "ask" || prevMode === "read-only" || prevParams.plan_mode) {
+      nextMode = "sandbox-auto";
+      nextParams.plan_mode = false;
+      nextParams.autopilot_return_mode = prevMode === "ask" ? "ask" : (prevParams.autopilot_return_mode || "");
+      modeNote = "switched mode to Sandbox Auto";
+    }
+  } else if (prevParams.autopilot_return_mode === "ask" && prevMode === "sandbox-auto") {
+    nextMode = "ask";
+    nextParams.autopilot_return_mode = "";
+    modeNote = "restored Ask mode";
+  }
+  const patchBody = nextMode !== prevMode ? { approval_mode: nextMode, params: nextParams } : { params: nextParams };
+  store.upsertSessionSummary({ id: sess.id, approval_mode: nextMode, params: nextParams });
   try {
-    const resp = await api.patchSession(sess.id, { params: nextParams });
+    const resp = await api.patchSession(sess.id, patchBody);
     if (resp?.session) store.upsertSessionSummary(resp.session);
     const msg = !nextAp
-      ? "Autopilot disabled for this chat"
-      : sess.approval_mode === "read-only"
-        ? "Autopilot enabled (Read-Only mode — switch Mode to Sandbox Auto to allow edits & checks)"
+      ? (modeNote ? `Autopilot disabled (${modeNote})` : "Autopilot disabled for this chat")
+      : modeNote
+        ? `Autopilot enabled (${modeNote})`
         : "Autopilot enabled (unlimited steps & time · runs until goal complete · verified & supervised)";
     announce(rootEl, msg);
     bridge?.showToast?.(msg, false);
   } catch (err) {
-    store.upsertSessionSummary({ id: sess.id, params: prevParams });
+    store.upsertSessionSummary({ id: sess.id, approval_mode: prevMode, params: prevParams });
     bridge?.showToast?.(err?.message || "Failed to toggle Autopilot.", true);
   }
 }
@@ -267,6 +285,7 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
     on: { click: () => onToggleWeb?.() },
   }, iconSvg("globe"), webLabelEl);
 
+  const autopilotLabelEl = h("span", { text: "Autopilot" });
   const autopilotBtn = h("button", {
     id: "agent-autopilot-toggle-btn",
     type: "button",
@@ -275,7 +294,7 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
     "aria-label": "Supervised Autopilot mode",
     title: "Toggle supervised Autopilot execution (/autopilot)",
     on: { click: () => { if (!isAriaDisabled(autopilotBtn)) onToggleAutopilot?.(); } },
-  }, iconSvg("autopilot"), h("span", { text: "Autopilot" }));
+  }, iconSvg("autopilot"), autopilotLabelEl);
 
   const planBtn = h("button", {
     id: "agent-plan-toggle-btn",
@@ -338,12 +357,26 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
       const apOn = !noSession && resolveSessionAutopilotEnabled(session);
       autopilotBtn.setAttribute("aria-pressed", apOn ? "true" : "false");
       autopilotBtn.classList.toggle("is-active", apOn);
+      const apMode = session?.approval_mode || "";
+      if (apOn && apMode === "ask") {
+        autopilotLabelEl.textContent = "Autopilot (Ask)";
+        autopilotBtn.setAttribute("aria-label", "Supervised Autopilot mode (approval mode is Ask Every Action)");
+      } else if (apOn && apMode === "read-only") {
+        autopilotLabelEl.textContent = "Autopilot (RO)";
+        autopilotBtn.setAttribute("aria-label", "Supervised Autopilot mode (approval mode is Read-Only)");
+      } else {
+        autopilotLabelEl.textContent = "Autopilot";
+        autopilotBtn.setAttribute("aria-label", "Supervised Autopilot mode");
+      }
       setAriaDisabled(autopilotBtn, noSession);
 
       const activePreset = (presets || []).find((p) => p.id === (session?.preset_id || "coding-agent"));
-      const presetName = activePreset?.name || "Coding Agent";
+      const presetName = planOn ? "Architect / Planner (Plan)" : (activePreset?.name || "Coding Agent");
       presetLabelEl.textContent = `${presetName} ▾`;
-      presetBtn.setAttribute("aria-label", `System prompt preset: ${presetName}`);
+      presetBtn.setAttribute(
+        "aria-label",
+        planOn ? "System prompt preset: Architect / Planner (auto-selected in Plan mode)" : `System prompt preset: ${presetName}`
+      );
       setAriaDisabled(presetBtn, noSession);
       setAriaDisabled(slashBtn, noSession);
       setAriaDisabled(mentionBtn, noSession);

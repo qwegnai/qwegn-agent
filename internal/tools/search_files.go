@@ -58,6 +58,10 @@ func executeSearchFiles(ctx context.Context, env ExecEnv, rawArgs json.RawMessag
 	filesOnly := mode == "files"
 	maxMatches := resolveMaxSearchResults(args.MaxResults, filesOnly)
 
+	normPath, err := sandbox.NormalizeWorkspacePath(env.Jail.WorkspacePath(), args.Path)
+	if err != nil {
+		return Output{}, err
+	}
 	root := env.Jail.WorkspaceRoot()
 	state := &searchState{
 		root:       root,
@@ -67,7 +71,7 @@ func executeSearchFiles(ctx context.Context, env ExecEnv, rawArgs json.RawMessag
 		filesOnly:  filesOnly,
 		maxMatches: maxMatches,
 	}
-	if err := state.runFromPath(ctx, args.Path); err != nil {
+	if err := state.runFromPath(ctx, normPath); err != nil {
 		return Output{}, err
 	}
 	if state.matches == 0 {

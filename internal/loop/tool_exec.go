@@ -121,6 +121,10 @@ func (m *Manager) buildPolicyEvalRequestWithRules(sess store.Session, tool tools
 	editedPath := extractStringArg(tc.Function.Arguments, "path")
 	if tc.Function.Name == "download_file" {
 		editedPath = extractStringArg(tc.Function.Arguments, "dest_path")
+	} else if tc.Function.Name == "edit_file" && editedPath != "" {
+		if norm, err := sandbox.NormalizeWorkspacePath(sess.WorkspacePath, editedPath); err == nil {
+			editedPath = norm
+		}
 	}
 	settings := m.settings.Get()
 	sessionWeb := ResolveSessionWebEnabled(sess.ParamsJSON, settings)
@@ -137,6 +141,7 @@ func (m *Manager) buildPolicyEvalRequestWithRules(sess store.Session, tool tools
 		TargetURL:          extractStringArg(tc.Function.Arguments, "url"),
 		SessionWebEnabled:  sessionWeb,
 		Autopilot:          ResolveSessionAutopilot(sess.ParamsJSON).Enabled || ResolveSessionGoalMode(sess.ParamsJSON),
+		PlanMode:           ResolveSessionPlanMode(sess.ParamsJSON),
 		VaultWorkspacePath: extractStringArg(tc.Function.Arguments, "workspace_path"),
 		SessionAllowRules:  allowPatterns,
 	}

@@ -327,15 +327,16 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 type sessionParamsInput struct {
-	Temperature       *float64 `json:"temperature"`
-	ReasoningEffort   string   `json:"reasoning_effort"`
-	MaxTokens         *int     `json:"max_tokens,omitempty"`
-	WebEnabled        *bool    `json:"web_enabled,omitempty"`
-	Autopilot         *bool    `json:"autopilot,omitempty"`
-	AutopilotMaxSteps *int     `json:"autopilot_max_steps,omitempty"`
-	PlanMode          *bool    `json:"plan_mode,omitempty"`
-	PlanReturnMode    string   `json:"plan_return_mode,omitempty"`
-	GoalMode          *bool    `json:"goal_mode,omitempty"`
+	Temperature         *float64 `json:"temperature"`
+	ReasoningEffort     string   `json:"reasoning_effort"`
+	MaxTokens           *int     `json:"max_tokens,omitempty"`
+	WebEnabled          *bool    `json:"web_enabled,omitempty"`
+	Autopilot           *bool    `json:"autopilot,omitempty"`
+	AutopilotMaxSteps   *int     `json:"autopilot_max_steps,omitempty"`
+	AutopilotReturnMode string   `json:"autopilot_return_mode,omitempty"`
+	PlanMode            *bool    `json:"plan_mode,omitempty"`
+	PlanReturnMode      string   `json:"plan_return_mode,omitempty"`
+	GoalMode            *bool    `json:"goal_mode,omitempty"`
 }
 
 type createSessionRequest struct {
@@ -881,6 +882,13 @@ func validateSessionEnumParams(in *sessionParamsInput) error {
 		case config.ModeAsk, config.ModeSandboxAuto, config.ModeReadOnly:
 		default:
 			return fmt.Errorf("invalid params.plan_return_mode %q", in.PlanReturnMode)
+		}
+	}
+	if in.AutopilotReturnMode != "" {
+		switch config.ApprovalMode(in.AutopilotReturnMode) {
+		case config.ModeAsk, config.ModeSandboxAuto, config.ModeReadOnly:
+		default:
+			return fmt.Errorf("invalid params.autopilot_return_mode %q", in.AutopilotReturnMode)
 		}
 	}
 	return nil

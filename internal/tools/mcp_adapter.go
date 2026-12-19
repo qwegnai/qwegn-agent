@@ -118,7 +118,21 @@ func prepareCuratedMCPArgs(toolName, workspaceRoot string, rawArgs json.RawMessa
 }
 
 func setDefaultWorkspace(argMap map[string]any, workspaceRoot string) {
-	if _, ok := argMap["workspace_path"]; !ok && workspaceRoot != "" {
+	if workspaceRoot == "" {
+		return
+	}
+	raw, ok := argMap["workspace_path"]
+	if !ok {
+		argMap["workspace_path"] = workspaceRoot
+		return
+	}
+	s, isStr := raw.(string)
+	if !isStr {
+		argMap["workspace_path"] = workspaceRoot
+		return
+	}
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || trimmed == "." || trimmed == "/" {
 		argMap["workspace_path"] = workspaceRoot
 	}
 }

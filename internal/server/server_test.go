@@ -1217,3 +1217,40 @@ func TestSessionSubagentsSnapshotAndStopRoute(t *testing.T) {
 		t.Fatalf("expected 404 on missing process, got %d", pMissing.StatusCode)
 	}
 }
+
+func TestDeleteSessionRemovesReadOnlyScratchTree(t *testing.T) {
+	t.Parallel()
+	env := newServerTestEnv(t, 4)
+	sess, err := env.st.CreateSession(t.Context(), store.Session{
+		Title:         "ReadOnlyScratch",
+		WorkspacePath: env.wsDir,
+		ApprovalMode:  config.ModeSandboxAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modDir := filepath.Join(env.dataDir, "scratch", sess.ID, "env", "gomodcache", "pkg@v1")
+	if err := os.MkdirAll(modDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	roFile := filepath.Join(modDir, "file.go")
+	if err := os.WriteFile(roFile, []byte("package p\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(modDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(modDir, 0o700)
+		_ = os.Chmod(roFile, 0o600)
+	})
+
+	delResp := env.doReq(t, http.MethodDelete, "/v1/agent/sessions/"+sess.ID+"?confirm=true", "", nil)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE status = %d, want 200", delResp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(env.dataDir, "scratch", sess.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected read-only scratch dir removed, stat err=%v", err)
+	}
+}

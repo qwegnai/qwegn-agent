@@ -284,6 +284,7 @@ func openCoreDeps(
 		_ = st.Close()
 		return nil, nil, nil, nil, fmt.Errorf("mcp registry: %w", err)
 	}
+	mcpReg.WarmExternalServers()
 
 	cleanup := func() {
 		_ = mcpReg.Close()
@@ -306,7 +307,7 @@ func buildLoopAndServer(
 	if err != nil {
 		return nil, nil, fmt.Errorf("seatbelt runner: %w", err)
 	}
-	eval, err := policy.NewEvaluator(cfgMgr, engClient, policy.WithDecisionStatus(engClient))
+	eval, err := policy.NewEvaluator(cfgMgr, engClient, policy.WithDecisionStatus(engClient), policy.WithDecisionClient(engClient))
 	if err != nil {
 		return nil, nil, fmt.Errorf("policy evaluator: %w", err)
 	}

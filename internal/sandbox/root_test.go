@@ -98,3 +98,35 @@ func TestVerifyNoSymlinkComponents(t *testing.T) {
 		t.Fatalf("traversal err = %v, want ErrPathEscaped", err)
 	}
 }
+
+func TestNormalizeWorkspacePath(t *testing.T) {
+	t.Parallel()
+	wsDir := t.TempDir()
+	sub := filepath.Join(wsDir, "a", "b.txt")
+	if err := os.MkdirAll(filepath.Dir(sub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sub, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+
+	if got, err := NormalizeWorkspacePath(wsDir, "rel/path.txt"); err != nil || got != "rel/path.txt" {
+		t.Fatalf("relative path = (%q, %v), want rel/path.txt", got, err)
+	}
+	if got, err := NormalizeWorkspacePath(wsDir, wsDir); err != nil || got != "." {
+		t.Fatalf("workspace root abs = (%q, %v), want .", got, err)
+	}
+	if got, err := NormalizeWorkspacePath(wsDir, sub); err != nil || got != "a/b.txt" {
+		t.Fatalf("nested abs = (%q, %v), want a/b.txt", got, err)
+	}
+	if got, err := NormalizeWorkspacePath(wsDir, filepath.Join(wsDir, "a", "new.txt")); err != nil || got != "a/new.txt" {
+		t.Fatalf("new leaf abs = (%q, %v), want a/new.txt", got, err)
+	}
+	if _, err := NormalizeWorkspacePath(wsDir, outside); !errors.Is(err, ErrPathEscaped) {
+		t.Fatalf("outside abs err = %v, want ErrPathEscaped", err)
+	}
+	if _, err := NormalizeWorkspacePath("", outside); !errors.Is(err, ErrPathEscaped) {
+		t.Fatalf("no workspace abs err = %v, want ErrPathEscaped", err)
+	}
+}

@@ -84,7 +84,7 @@ func TestSessionAutopilotParamsPatchAndValidation(t *testing.T) {
 	}
 
 	okResp := env.doReq(t, http.MethodPatch, "/v1/agent/sessions/"+sess.ID,
-		`{"params":{"autopilot":true,"autopilot_max_steps":60,"plan_mode":true,"plan_return_mode":"sandbox-auto","goal_mode":false,"reasoning_effort":"auto"}}`, nil)
+		`{"params":{"autopilot":true,"autopilot_max_steps":60,"autopilot_return_mode":"ask","plan_mode":true,"plan_return_mode":"sandbox-auto","goal_mode":false,"reasoning_effort":"auto"}}`, nil)
 	rawOK, err := io.ReadAll(okResp.Body)
 	_ = okResp.Body.Close()
 	if err != nil {
@@ -134,6 +134,8 @@ func TestSessionAutopilotParamsPatchAndValidation(t *testing.T) {
 		`{"params":{"autopilot":true,"autopilot_max_steps":5}}`,
 		`{"params":{"plan_mode":true,"plan_return_mode":"auto"}}`,
 		`{"params":{"plan_mode":true,"plan_return_mode":"bogus"}}`,
+		`{"params":{"autopilot":true,"autopilot_return_mode":"auto"}}`,
+		`{"params":{"autopilot":true,"autopilot_return_mode":"bogus"}}`,
 	} {
 		badResp := env.doReq(t, http.MethodPatch, "/v1/agent/sessions/"+sess.ID, badBody, nil)
 		rawBad, _ := io.ReadAll(badResp.Body)

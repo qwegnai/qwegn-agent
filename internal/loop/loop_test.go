@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1303,6 +1305,148 @@ func TestSearchMCPToolsDiscoveryAndBridge(t *testing.T) {
 	}
 	if !slices.Contains(seenTools, "search_mcp_tools") || !slices.Contains(seenTools, "call_mcp_tool") {
 		t.Fatalf("expected search_mcp_tools & call_mcp_tool in dynamic tool list, got %v", seenTools)
+	}
+}
+
+func TestReasoningContentLatchedEffortEmptyRetryAndOrphanRepair(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu            sync.Mutex
+		seenReqs      []engine.ChatRequest
+		callCount     int
+		emptyRetries  int
+		firstStepDone = make(chan struct{})
+		releaseSecond = make(chan struct{})
+	)
+	_ = firstStepDone
+	_ = releaseSecond
+
+	eng := &fakeEngine{
+		chatHandler: func(_ context.Context, _ int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			mu.Lock()
+			callCount++
+			c := callCount
+			seenReqs = append(seenReqs, req)
+			mu.Unlock()
+
+			switch c {
+			case 1:
+				return onChunk(engine.ChatChunk{
+					DecisionRoute:  "deep->xhigh (0.46, fallback)",
+					ReasoningDelta: "thinking before tool",
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index: 0, ID: "tc_1", Type: "function",
+						Function: engine.ToolCallFunction{Name: "read_file", Arguments: `{"path":"note.txt"}`},
+					}},
+					FinishReason: "tool_calls",
+				})
+			case 2:
+				// Empty reasoning-only step: should be retried without persisting a blank bubble.
+				emptyRetries++
+				return onChunk(engine.ChatChunk{
+					ReasoningDelta: "oops no output",
+					FinishReason:   "stop",
+				})
+			default:
+				return onChunk(engine.ChatChunk{TextDelta: "Final answer.", FinishReason: "stop"})
+			}
+		},
+	}
+
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+	if err := os.WriteFile(filepath.Join(h.wsDir, "note.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := h.st.CreateSession(t.Context(), store.Session{
+		Title:         "KVCacheAndUsability",
+		WorkspacePath: h.wsDir,
+		ApprovalMode:  config.ModeSandboxAuto,
+		ParamsJSON:    `{"reasoning_effort":"auto"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.mgr.StartTurn(t.Context(), sess.ID, loop.TurnRequest{Content: "check note"}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	waitForSessionStatus(t, h.st, sess.ID, store.SessionIdle)
+
+	mu.Lock()
+	reqs := slices.Clone(seenReqs)
+	mu.Unlock()
+	if len(reqs) < 3 {
+		t.Fatalf("expected >= 3 LLM calls (tool + empty retry + final), got %d", len(reqs))
+	}
+	if reqs[0].ReasoningEffort != "auto" {
+		t.Fatalf("step 1 effort = %q, want auto", reqs[0].ReasoningEffort)
+	}
+	if reqs[1].ReasoningEffort != "xhigh" {
+		t.Fatalf("step 2 effort = %q, want latched xhigh", reqs[1].ReasoningEffort)
+	}
+	var sawReasoning bool
+	for _, m := range reqs[1].Messages {
+		if m.Role == "assistant" && m.ReasoningContent == "thinking before tool" {
+			sawReasoning = true
+		}
+	}
+	if !sawReasoning {
+		t.Fatalf("expected step 2 assistant history to preserve ReasoningContent, got %+v", reqs[1].Messages)
+	}
+	if emptyRetries != 1 {
+		t.Fatalf("expected 1 empty retry, got %d", emptyRetries)
+	}
+	msgs, partsByMsg, err := h.st.ListMessages(t.Context(), sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.Role == store.RoleAssistant {
+			parts := partsByMsg[m.ID]
+			hasText := false
+			hasTC := false
+			for _, p := range parts {
+				if p.Kind == store.PartText && p.TextBody != nil && strings.TrimSpace(*p.TextBody) != "" {
+					hasText = true
+				}
+				if p.Kind == store.PartToolCall {
+					hasTC = true
+				}
+			}
+			if !hasText && !hasTC {
+				t.Fatalf("expected empty reasoning-only assistant step not to be persisted: %+v", parts)
+			}
+		}
+	}
+
+	// Verify DropSession clears latched effort so the next turn re-sends "auto".
+	h.mgr.DropSession(sess.ID)
+	// Also seed an orphaned tool_call before a user message to verify repair.
+	tcPayload := `{"id":"tc_orphan","type":"function","function":{"name":"read_file","arguments":"{}"}}`
+	if _, err := h.st.AppendMessage(t.Context(), store.Message{SessionID: sess.ID, Role: store.RoleAssistant}, []store.MessagePart{
+		{ID: store.NewID(), Seq: 1, Kind: store.PartToolCall, PayloadJSON: &tcPayload},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.mgr.StartTurn(t.Context(), sess.ID, loop.TurnRequest{Content: "resume"}); err != nil {
+		t.Fatalf("StartTurn resume: %v", err)
+	}
+	waitForSessionStatus(t, h.st, sess.ID, store.SessionIdle)
+
+	mu.Lock()
+	resumeReq := seenReqs[len(seenReqs)-1]
+	mu.Unlock()
+	if resumeReq.ReasoningEffort != "auto" {
+		t.Fatalf("after DropSession expected effort=auto, got %q", resumeReq.ReasoningEffort)
+	}
+	var sawOrphanRepair bool
+	for _, m := range resumeReq.Messages {
+		if m.Role == "tool" && m.ToolCallID == "tc_orphan" && stringsContains(fmt.Sprint(m.Content), "interrupted") {
+			sawOrphanRepair = true
+		}
+	}
+	if !sawOrphanRepair {
+		t.Fatalf("expected orphaned tool_call repair message, got %+v", resumeReq.Messages)
 	}
 }
 

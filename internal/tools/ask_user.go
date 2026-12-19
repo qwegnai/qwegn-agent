@@ -20,7 +20,7 @@ var (
 const (
 	maxQuestionLen     = 2000
 	maxQuestionOptions = 8
-	maxOptionLen       = 200
+	maxOptionLen       = 400
 )
 
 type askUserArgs struct {

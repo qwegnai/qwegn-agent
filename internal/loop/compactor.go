@@ -210,6 +210,7 @@ func (m *Manager) compactSession(
 	if err != nil {
 		return store.Compaction{}, err
 	}
+	m.clearLatchedEffort(sess.ID)
 	m.emitCompactionCompleted(sess.ID, committed)
 	return committed, nil
 }

@@ -24,6 +24,8 @@ const maxEditableFileBytes = 8 * 1024 * 1024
 type editHunk struct {
 	Target      string `json:"target"`
 	Replacement string `json:"replacement"`
+	OldText     string `json:"old_text"`
+	NewText     string `json:"new_text"`
 	ReplaceAll  bool   `json:"replace_all"`
 }
 
@@ -32,9 +34,28 @@ type editFileArgs struct {
 	Action         string     `json:"action"` // "modify" (default), "create", "delete"
 	Target         string     `json:"target"`
 	Replacement    string     `json:"replacement"`
+	OldText        string     `json:"old_text"`
+	NewText        string     `json:"new_text"`
 	ReplaceAll     bool       `json:"replace_all"`
 	Edits          []editHunk `json:"edits"`
 	ExpectedSHA256 string     `json:"expected_sha256"`
+}
+
+func normalizeEditFileAliases(args *editFileArgs) {
+	if args.Target == "" && args.OldText != "" {
+		args.Target = args.OldText
+	}
+	if args.Replacement == "" && args.NewText != "" {
+		args.Replacement = args.NewText
+	}
+	for i := range args.Edits {
+		if args.Edits[i].Target == "" && args.Edits[i].OldText != "" {
+			args.Edits[i].Target = args.Edits[i].OldText
+		}
+		if args.Edits[i].Replacement == "" && args.Edits[i].NewText != "" {
+			args.Edits[i].Replacement = args.Edits[i].NewText
+		}
+	}
 }
 
 func executeEditFile(ctx context.Context, env ExecEnv, blobs BlobStore, rawArgs json.RawMessage) (Output, error) {
@@ -45,12 +66,18 @@ func executeEditFile(ctx context.Context, env ExecEnv, blobs BlobStore, rawArgs 
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return Output{}, err
 	}
+	normalizeEditFileAliases(&args)
 	if args.Path == "" {
 		return Output{}, fmt.Errorf("%w: edit_file requires path", ErrInvalidArgs)
 	}
 	if env.Jail == nil || env.Jail.WorkspaceRoot() == nil {
 		return Output{}, ErrNoWorkspace
 	}
+	normPath, err := sandbox.NormalizeWorkspacePath(env.Jail.WorkspacePath(), args.Path)
+	if err != nil {
+		return Output{}, err
+	}
+	args.Path = normPath
 
 	action := store.EditAction(args.Action)
 	if action == "" {

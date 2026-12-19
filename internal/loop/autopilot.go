@@ -307,8 +307,10 @@ You are running in Supervised Autopilot mode inside a workspace-jailed macOS san
 
 func planModeSystemPromptSection() string {
 	return `<plan_mode_protocol>
-You are in read-only Plan Mode:
-- Do NOT attempt mutating edits or shell commands. Inspect the workspace with read_file, search_files, and Vault tools only.
+You are in read-only Plan Mode (Architect / Planner persona):
+- Do NOT modify files, write outputs, or change git/process/remote state.
+- Read-only inspection IS permitted: read_file, search_files, qwg_vault_*, non-mutating run_shell inspection commands (e.g., git status/log/diff, ls, rg, grep, cat), and read-only MCP queries.
+- Any mutating file edit, write redirection, or state-changing command is blocked until the user approves execution.
 - Clarify genuine design forks with ask_user if needed, then record a clear ordered checklist using update_plan.
 - Summarize the plan, impacted files, and verification steps concisely so the user can approve execution.
 </plan_mode_protocol>`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -702,12 +703,45 @@ func (s *Server) removeConfinedDataDirEntry(subdirParts []string, leafID string)
 	defer func() { _ = root.Close() }()
 
 	if err := root.RemoveAll(leafID); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, fs.ErrPermission) || os.IsPermission(err) {
+			makeRootTreeWritableNoSymlinks(root, leafID)
+			if retryErr := root.RemoveAll(leafID); retryErr == nil || errors.Is(retryErr, os.ErrNotExist) {
+				return true
+			} else {
+				err = retryErr
+			}
+		}
 		if s.logger != nil {
 			s.logger.Warn("confined cleanup failed", "dir", baseDir, "id", leafID, "err", err)
 		}
 		return false
 	}
 	return true
+}
+
+func makeRootTreeWritableNoSymlinks(root *os.Root, leafID string) {
+	info, err := root.Lstat(leafID)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	if !info.IsDir() {
+		_ = root.Chmod(leafID, 0o600)
+		return
+	}
+	_ = fs.WalkDir(root.FS(), leafID, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if d.IsDir() {
+			_ = root.Chmod(p, 0o700)
+		} else if d.Type().IsRegular() {
+			_ = root.Chmod(p, 0o600)
+		}
+		return nil
+	})
 }
 
 func (s *Server) removeSessionScratch(sessionID string) {

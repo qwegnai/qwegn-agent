@@ -15,7 +15,12 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/config"
 )
 
-const defaultServerProbeTimeout = 1800 * time.Millisecond
+const (
+	defaultServerProbeTimeout  = 1800 * time.Millisecond
+	defaultStdioStartupTimeout = 45 * time.Second
+	stdioSyncWaitTimeout       = 1500 * time.Millisecond
+	stdioOfflineRetryBackoff   = 45 * time.Second
+)
 
 type managedServer struct {
 	name      string
@@ -25,9 +30,13 @@ type managedServer struct {
 	allowlist []string
 	builtin   bool
 
-	mu         sync.Mutex
-	status     config.MCPServerStatus
-	cachedDefs []ToolSchema
+	mu          sync.Mutex
+	probeCancel context.CancelFunc
+	probing     bool
+	probeDone   chan struct{}
+	lastFailure time.Time
+	status      config.MCPServerStatus
+	cachedDefs  []ToolSchema
 }
 
 // CatalogTool describes one discovered tool from a connected MCP server for deferred search.
@@ -207,7 +216,30 @@ func (r *Registry) CallNamedTool(ctx context.Context, sessionID, requestID, serv
 	if len(srv.allowlist) > 0 && !slices.Contains(srv.allowlist, toolName) {
 		return CallResult{}, fmt.Errorf("%w: %s/%s", ErrToolNotAllowed, srv.name, toolName)
 	}
+	if srv.transport == "stdio" {
+		srv.mu.Lock()
+		done := srv.probeDone
+		probing := srv.probing
+		srv.mu.Unlock()
+		if probing && done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return CallResult{}, ctx.Err()
+			}
+		}
+	}
 	return srv.client.CallAnyTool(ctx, sessionID, requestID, toolName, args)
+}
+
+// WarmExternalServers starts non-blocking background initialization probes for external stdio servers.
+func (r *Registry) WarmExternalServers() {
+	for _, srv := range r.snapshotServers() {
+		if srv.builtin || srv.transport != "stdio" || srv.client == nil {
+			continue
+		}
+		startStdioProbeAsync(srv, false)
+	}
 }
 
 // Health implements server.MCPHealthProbe for /v1/agent/health compatibility.
@@ -224,7 +256,7 @@ func (r *Registry) ServerStatuses(ctx context.Context) []config.MCPServerStatus 
 		wg.Add(1)
 		go func(idx int, s *managedServer) {
 			defer wg.Done()
-			out[idx] = probeManagedServer(ctx, s)
+			out[idx] = probeManagedServer(ctx, s, false)
 		}(i, srv)
 	}
 	wg.Wait()
@@ -237,10 +269,23 @@ func (r *Registry) Reconnect(ctx context.Context, name string) (config.MCPServer
 	if !ok {
 		return config.MCPServerStatus{}, fmt.Errorf("mcp: unknown server %q", name)
 	}
-	if srv.client != nil {
+	srv.mu.Lock()
+	srv.lastFailure = time.Time{}
+	done := srv.probeDone
+	probing := srv.probing
+	srv.mu.Unlock()
+	if probing && done != nil && srv.transport == "stdio" {
+		if srv.client != nil {
+			srv.client.Reset()
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	} else if srv.client != nil {
 		srv.client.Reset()
 	}
-	st := probeManagedServer(ctx, srv)
+	st := probeManagedServer(ctx, srv, true)
 	return st, nil
 }
 
@@ -250,18 +295,18 @@ func (r *Registry) Reload(ctx context.Context, externals []config.ExternalMCPSer
 	servers, byName := buildServerList(r.qwegn, externals)
 
 	r.mu.Lock()
-	var toClose []*Client
+	var toClose []*managedServer
 	for _, s := range r.servers {
-		if !s.builtin && s.client != nil {
-			toClose = append(toClose, s.client)
+		if !s.builtin {
+			toClose = append(toClose, s)
 		}
 	}
 	r.servers = servers
 	r.byName = byName
 	r.mu.Unlock()
 
-	for _, c := range toClose {
-		_ = c.Close()
+	for _, s := range toClose {
+		s.cancelAndClose()
 	}
 	if r.qwegn != nil && r.qwegn.client != nil {
 		r.qwegn.client.Reset()
@@ -269,10 +314,30 @@ func (r *Registry) Reload(ctx context.Context, externals []config.ExternalMCPSer
 	return r.ServerStatuses(ctx)
 }
 
+func (s *managedServer) cancelAndClose() {
+	s.mu.Lock()
+	cancel := s.probeCancel
+	s.probeCancel = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if s.client != nil {
+		_ = s.client.Close()
+	}
+}
+
 // Close closes every managed MCP transport cleanly.
 func (r *Registry) Close() error {
 	var firstErr error
 	for _, s := range r.snapshotServers() {
+		s.mu.Lock()
+		cancel := s.probeCancel
+		s.probeCancel = nil
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		if s.client != nil {
 			if err := s.client.Close(); err != nil && firstErr == nil {
 				firstErr = err
@@ -282,12 +347,93 @@ func (r *Registry) Close() error {
 	return firstErr
 }
 
-func probeManagedServer(ctx context.Context, s *managedServer) config.MCPServerStatus {
+func startStdioProbeAsync(s *managedServer, force bool) (chan struct{}, config.MCPServerStatus, bool) {
+	s.mu.Lock()
+	if s.client == nil {
+		st := copyServerStatus(s.status)
+		s.mu.Unlock()
+		return nil, st, false
+	}
+	if !force && s.status.Status == config.MCPStatusConnected && s.client.IsAlive() {
+		st := copyServerStatus(s.status)
+		s.mu.Unlock()
+		return nil, st, false
+	}
+	if !force && s.status.Status == config.MCPStatusOffline && !s.lastFailure.IsZero() && time.Since(s.lastFailure) < stdioOfflineRetryBackoff {
+		st := copyServerStatus(s.status)
+		s.mu.Unlock()
+		return nil, st, false
+	}
+	if s.probing {
+		done := s.probeDone
+		st := copyServerStatus(s.status)
+		s.mu.Unlock()
+		return done, st, true
+	}
+
+	probeCtx, cancel := context.WithTimeout(context.Background(), defaultStdioStartupTimeout)
+	done := make(chan struct{})
+	s.probing = true
+	s.probeDone = done
+	s.probeCancel = cancel
+	s.status.Status = config.MCPStatusConnecting
+	s.status.Note = "starting stdio server..."
+	if s.status.Tools == nil {
+		s.status.Tools = []config.MCPToolSummary{}
+	}
+	st := copyServerStatus(s.status)
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			cancel()
+			s.mu.Lock()
+			s.probing = false
+			if s.probeDone == done {
+				s.probeDone = nil
+				s.probeCancel = nil
+			}
+			s.mu.Unlock()
+			close(done)
+		}()
+		runProbeDefinitions(probeCtx, s)
+	}()
+	return done, st, true
+}
+
+func waitForStdioProbe(ctx context.Context, s *managedServer, done chan struct{}, force bool) config.MCPServerStatus {
+	if force {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	} else {
+		waitTimer := time.NewTimer(stdioSyncWaitTimeout)
+		defer waitTimer.Stop()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		case <-waitTimer.C:
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return copyServerStatus(s.status)
+}
+
+func probeManagedServer(ctx context.Context, s *managedServer, force bool) config.MCPServerStatus {
 	if s.client == nil {
 		s.mu.Lock()
-		st := s.status
+		st := copyServerStatus(s.status)
 		s.mu.Unlock()
 		return st
+	}
+	if s.transport == "stdio" {
+		done, st, waiting := startStdioProbeAsync(s, force)
+		if !waiting || done == nil {
+			return st
+		}
+		return waitForStdioProbe(ctx, s, done, force)
 	}
 	if s.client.IsBusy() {
 		s.mu.Lock()
@@ -299,7 +445,10 @@ func probeManagedServer(ctx context.Context, s *managedServer) config.MCPServerS
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, defaultServerProbeTimeout)
 	defer cancel()
+	return runProbeDefinitions(probeCtx, s)
+}
 
+func runProbeDefinitions(probeCtx context.Context, s *managedServer) config.MCPServerStatus {
 	start := time.Now()
 	defs, err := s.client.AllDefinitions(probeCtx)
 	latency := max(time.Since(start).Milliseconds(), int64(0))
@@ -311,6 +460,7 @@ func probeManagedServer(ctx context.Context, s *managedServer) config.MCPServerS
 		s.status.Status = config.MCPStatusOffline
 		s.status.Note = err.Error()
 		s.status.LatencyMS = latency
+		s.lastFailure = time.Now()
 		if s.status.Tools == nil {
 			s.status.Tools = []config.MCPToolSummary{}
 		}
@@ -339,6 +489,7 @@ func probeManagedServer(ctx context.Context, s *managedServer) config.MCPServerS
 	s.status.Tools = summaries
 	s.status.TotalTools = len(summaries)
 	s.status.LatencyMS = latency
+	s.lastFailure = time.Time{}
 	s.cachedDefs = allowedDefs
 	return copyServerStatus(s.status)
 }
@@ -394,7 +545,7 @@ func (r *Registry) probeConnectingServers(ctx context.Context, srvFilter string)
 		wg.Add(1)
 		go func(s *managedServer) {
 			defer wg.Done()
-			_ = probeManagedServer(ctx, s)
+			_ = probeManagedServer(ctx, s, false)
 		}(srv)
 	}
 	wg.Wait()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -283,4 +284,71 @@ func TestDelegateTaskBlockedDownstreamReadOnlyDenialAndStopCancel(t *testing.T) 
 			t.Fatalf("expected child subagent cancelled on StopSession, got %+v", snap.Subagents)
 		}
 	})
+}
+
+func TestSubagentMaxStepsTriggersNoToolsSynthesis(t *testing.T) {
+	t.Parallel()
+	var (
+		mu             sync.Mutex
+		sawSynthesis   bool
+		synthesisTools = -1
+	)
+	eng := &fakeEngine{
+		chatHandler: func(_ context.Context, call int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			body := fmt.Sprint(req.Messages[len(req.Messages)-1].Content)
+			if stringsContains(body, "reached your research/tool budget") {
+				mu.Lock()
+				sawSynthesis = true
+				synthesisTools = len(req.Tools)
+				mu.Unlock()
+				return onChunk(engine.ChatChunk{TextDelta: "Synthesized findings from partial run.", FinishReason: "stop"})
+			}
+			if stringsContains(body, "Task: Endless research") || stringsContains(body, "note.txt") {
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index: 0, ID: fmt.Sprintf("tc_%d", call), Type: "function",
+						Function: engine.ToolCallFunction{Name: "read_file", Arguments: `{"path":"note.txt"}`},
+					}},
+					FinishReason: "tool_calls",
+				})
+			}
+			if call == 1 {
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index: 0, ID: "tc_del", Type: "function",
+						Function: engine.ToolCallFunction{
+							Name:      "delegate_task",
+							Arguments: `{"tasks":[{"id":"r1","goal":"Endless research","role":"research","max_steps":1}]}`,
+						},
+					}},
+					FinishReason: "tool_calls",
+				})
+			}
+			return onChunk(engine.ChatChunk{TextDelta: "Parent done.", FinishReason: "stop"})
+		},
+	}
+
+	h := newTestHarness(t, eng, config.ModeReadOnly)
+	if err := os.WriteFile(filepath.Join(h.wsDir, "note.txt"), []byte("data\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "research"}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+	mu.Lock()
+	gotSynth := sawSynthesis
+	gotTools := synthesisTools
+	mu.Unlock()
+	if !gotSynth || gotTools != 0 {
+		t.Fatalf("expected no-tools synthesis call (saw=%v tools=%d)", gotSynth, gotTools)
+	}
+	snap, _ := h.mgr.SessionSnapshot(t.Context(), h.sess.ID)
+	if len(snap.Subagents) != 1 || snap.Subagents[0].Status != store.AgentRunSucceeded {
+		t.Fatalf("expected synthesized subagent succeeded, got %+v", snap.Subagents)
+	}
+	if snap.Subagents[0].OutputSummary == nil || !stringsContains(*snap.Subagents[0].OutputSummary, "Synthesized findings") {
+		t.Fatalf("expected non-empty OutputSummary, got %+v", snap.Subagents[0].OutputSummary)
+	}
 }

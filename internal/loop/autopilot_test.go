@@ -550,13 +550,18 @@ func TestPlanModeAndGoalModeContinuations(t *testing.T) {
 	t.Parallel()
 
 	// 1. /plan injects <plan_mode_protocol> and blocks mutating edits under read-only.
-	var sawPlanPrompt bool
+	var sawPlanPrompt, sawPlannerPersona bool
 	engPlan := &fakeSupervisedEngine{
 		fakeEngine: &fakeEngine{
 			chatHandler: func(_ context.Context, _ int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
 				if len(req.Messages) > 0 {
-					if s, ok := req.Messages[0].Content.(string); ok && strings.Contains(s, "<plan_mode_protocol>") {
-						sawPlanPrompt = true
+					if s, ok := req.Messages[0].Content.(string); ok {
+						if strings.Contains(s, "<plan_mode_protocol>") {
+							sawPlanPrompt = true
+						}
+						if strings.Contains(s, "Architect & Planner mode") {
+							sawPlannerPersona = true
+						}
 					}
 				}
 				return onChunk(engine.ChatChunk{TextDelta: "Plan drafted.", FinishReason: "stop"})
@@ -570,6 +575,9 @@ func TestPlanModeAndGoalModeContinuations(t *testing.T) {
 	waitForSessionStatus(t, hPlan.st, hPlan.sess.ID, store.SessionIdle)
 	if !sawPlanPrompt {
 		t.Fatal("expected <plan_mode_protocol> in system prompt")
+	}
+	if !sawPlannerPersona {
+		t.Fatal("expected plan_mode=true to automatically switch base preset to architect-planner")
 	}
 
 	// 2. /goal injects <goal_protocol>, allows StartTurn steps > 25, continues while plan items are pending,

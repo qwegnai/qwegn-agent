@@ -7,14 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 )
 
-const maxStdioLineBytes = 4 * 1024 * 1024
+const (
+	maxStdioLineBytes   = 4 * 1024 * 1024
+	maxStdioStderrBytes = 2048
+)
 
 type rpcError struct {
 	code    int
@@ -24,6 +30,58 @@ type rpcError struct {
 
 func (e *rpcError) Error() string {
 	return fmt.Sprintf("mcp stdio: error %d (%s): %s", e.code, e.method, e.message)
+}
+
+type stderrTail struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func newStderrTail(maxBytes int) *stderrTail {
+	return &stderrTail{max: maxBytes}
+}
+
+func (s *stderrTail) Write(p []byte) (int, error) {
+	if s == nil || len(p) == 0 {
+		return len(p), nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(p) >= s.max {
+		s.buf = append(s.buf[:0], p[len(p)-s.max:]...)
+		return len(p), nil
+	}
+	overflow := len(s.buf) + len(p) - s.max
+	if overflow > 0 {
+		copy(s.buf, s.buf[overflow:])
+		s.buf = s.buf[:len(s.buf)-overflow]
+	}
+	s.buf = append(s.buf, p...)
+	return len(p), nil
+}
+
+func (s *stderrTail) Reset() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.buf = s.buf[:0]
+	s.mu.Unlock()
+}
+
+func (s *stderrTail) String() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	raw := string(s.buf)
+	s.mu.Unlock()
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	return strings.Join(strings.Fields(trimmed), " ")
 }
 
 // StdioTransport implements newline-delimited JSON-RPC 2.0 over a child MCP subprocess.
@@ -43,6 +101,8 @@ type StdioTransport struct {
 	stdin     io.WriteCloser
 	stdout    io.ReadCloser
 	reader    *bufio.Reader
+	stderr    *stderrTail
+	waitDone  chan struct{}
 }
 
 // NewStdioTransport configures a lazily started stdio MCP subprocess transport.
@@ -56,6 +116,7 @@ func NewStdioTransport(command string, args []string, env map[string]string) (*S
 		args:    append([]string(nil), args...),
 		env:     env,
 		sem:     make(chan struct{}, 1),
+		stderr:  newStderrTail(maxStdioStderrBytes),
 	}, nil
 }
 
@@ -67,6 +128,23 @@ func (t *StdioTransport) SessionGeneration() uint64 {
 // IsBusy reports whether a JSON-RPC call currently owns the stdio subprocess.
 func (t *StdioTransport) IsBusy() bool {
 	return t.busy.Load()
+}
+
+// IsAlive reports whether the child subprocess has been started and has not exited yet.
+func (t *StdioTransport) IsAlive() bool {
+	t.mu.Lock()
+	cmd := t.cmd
+	done := t.waitDone
+	t.mu.Unlock()
+	if cmd == nil || done == nil {
+		return false
+	}
+	select {
+	case <-done:
+		return false
+	default:
+		return true
+	}
 }
 
 // Reset tears down any active stdio subprocess so subsequent calls respawn cleanly.
@@ -95,14 +173,26 @@ func (t *StdioTransport) Call(ctx context.Context, _, _, method string, params a
 		return nil, err
 	}
 	if _, err := stdin.Write(lineBytes); err != nil {
+		errText := t.withStderr(fmt.Errorf("mcp stdio: write %s: %w", method, err))
 		t.reset()
-		return nil, fmt.Errorf("mcp stdio: write %s: %w", method, err)
+		return nil, errText
 	}
 	if isNotification {
 		return nil, nil
 	}
 
 	return t.awaitResponse(ctx, reader, wantID, method)
+}
+
+func (t *StdioTransport) withStderr(err error) error {
+	if err == nil {
+		return nil
+	}
+	tail := t.stderr.String()
+	if tail == "" {
+		return err
+	}
+	return fmt.Errorf("%w (stderr: %s)", err, tail)
 }
 
 func (t *StdioTransport) acquireSlot(ctx context.Context) error {
@@ -162,13 +252,16 @@ func (t *StdioTransport) awaitResponse(ctx context.Context, reader *bufio.Reader
 
 	select {
 	case <-ctx.Done():
+		err := t.withStderr(ctx.Err())
 		t.reset()
 		<-ch
-		return nil, ctx.Err()
+		return nil, err
 	case out := <-ch:
 		if out.err != nil {
 			if _, isRPC := errors.AsType[*rpcError](out.err); !isRPC {
+				err := t.withStderr(out.err)
 				t.reset()
+				return nil, err
 			}
 			return nil, out.err
 		}
@@ -225,39 +318,61 @@ func readLineBounded(r *bufio.Reader, maxBytes int) (string, error) {
 
 func (t *StdioTransport) ensureStartedLocked() error {
 	if t.cmd != nil && t.stdin != nil && t.reader != nil {
-		return nil
-	}
-	procCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(procCtx, t.command, t.args...) //nolint:gosec // user-configured external MCP command in ~/.qwg/agent-mcp.json
-	if len(t.env) > 0 {
-		env := os.Environ()
-		for k, v := range t.env {
-			env = append(env, k+"="+v)
+		select {
+		case <-t.waitDone:
+			t.resetLocked()
+		default:
+			return nil
 		}
-		cmd.Env = env
 	}
+	if t.stderr != nil {
+		t.stderr.Reset()
+	} else {
+		t.stderr = newStderrTail(maxStdioStderrBytes)
+	}
+
+	env, enrichedPath := buildStdioEnv(t.env)
+	resolvedCmd := resolveStdioCommand(t.command, enrichedPath)
+
+	procCtx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(procCtx, resolvedCmd, t.args...) //nolint:gosec // user-configured external MCP command in ~/.qwg/agent-mcp.json
+	cmd.Env = env
+	cmd.Stderr = t.stderr
+
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
 		return fmt.Errorf("mcp stdio: stdin pipe: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		cancel()
 		_ = stdin.Close()
 		return fmt.Errorf("mcp stdio: stdout pipe: %w", err)
 	}
+	cmd.Stdout = pw
+
 	if err := cmd.Start(); err != nil {
 		cancel()
 		_ = stdin.Close()
-		_ = stdout.Close()
-		return fmt.Errorf("mcp stdio: start %q: %w", t.command, err)
+		_ = pr.Close()
+		_ = pw.Close()
+		return t.withStderr(fmt.Errorf("mcp stdio: start %q: %w", t.command, err))
 	}
+	_ = pw.Close()
+
+	waitDone := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(waitDone)
+	}()
+
 	t.cmd = cmd
 	t.cmdCancel = cancel
 	t.stdin = stdin
-	t.stdout = stdout
-	t.reader = bufio.NewReaderSize(stdout, 64*1024)
+	t.stdout = pr
+	t.reader = bufio.NewReaderSize(pr, 64*1024)
+	t.waitDone = waitDone
 	t.gen.Add(1)
 	return nil
 }
@@ -269,7 +384,7 @@ func (t *StdioTransport) reset() {
 }
 
 func (t *StdioTransport) resetLocked() {
-	hadProcess := t.cmd != nil || t.stdin != nil || t.stdout != nil || t.reader != nil || t.cmdCancel != nil
+	hadProcess := t.cmd != nil || t.stdin != nil || t.stdout != nil || t.reader != nil || t.cmdCancel != nil || t.waitDone != nil
 	if t.cmdCancel != nil {
 		t.cmdCancel()
 	}
@@ -278,16 +393,19 @@ func (t *StdioTransport) resetLocked() {
 	}
 	if t.cmd != nil && t.cmd.Process != nil {
 		_ = t.cmd.Process.Kill()
-		_ = t.cmd.Wait()
 	}
 	if t.stdout != nil {
 		_ = t.stdout.Close()
+	}
+	if t.waitDone != nil {
+		<-t.waitDone
 	}
 	t.cmd = nil
 	t.cmdCancel = nil
 	t.stdin = nil
 	t.stdout = nil
 	t.reader = nil
+	t.waitDone = nil
 	if hadProcess {
 		t.gen.Add(1)
 	}
@@ -299,4 +417,135 @@ func (t *StdioTransport) Close() error {
 	defer t.mu.Unlock()
 	t.resetLocked()
 	return nil
+}
+
+// buildStdioEnv returns a child process environment with an enriched macOS/user PATH
+// so external user-configured stdio MCPs (npx, uvx, go, etc.) work even when Qwegn.app
+// launches qwg-agent with LaunchServices' minimal /usr/bin:/bin:/usr/sbin:/sbin PATH.
+func buildStdioEnv(customEnv map[string]string) ([]string, string) {
+	home, _ := os.UserHomeDir()
+	enrichedPath := buildEnrichedStdioPath(customEnv["PATH"], os.Getenv("PATH"), home)
+
+	overrides := make(map[string]string, len(customEnv)+1)
+	maps.Copy(overrides, customEnv)
+	overrides["PATH"] = enrichedPath
+
+	base := os.Environ()
+	out := make([]string, 0, len(base)+len(overrides))
+	seen := make(map[string]struct{}, len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		if v, hasOverride := overrides[k]; hasOverride {
+			if _, dup := seen[k]; !dup {
+				out = append(out, k+"="+v)
+				seen[k] = struct{}{}
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		if _, done := seen[k]; !done {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out, enrichedPath
+}
+
+func buildEnrichedStdioPath(customPath, currentPath, homeDir string) string {
+	var dirs []string
+	seen := make(map[string]struct{})
+	addDir := func(dir string, mustExist bool) {
+		trimmed := strings.TrimSpace(dir)
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		if mustExist {
+			info, err := os.Stat(trimmed) //nolint:gosec // probing standard local bin directories for user-configured stdio MCP
+			if err != nil || !info.IsDir() {
+				return
+			}
+		}
+		seen[trimmed] = struct{}{}
+		dirs = append(dirs, trimmed)
+	}
+
+	for _, p := range filepath.SplitList(customPath) {
+		addDir(p, false)
+	}
+	for _, p := range filepath.SplitList(currentPath) {
+		addDir(p, false)
+	}
+
+	for _, dir := range []string{
+		"/opt/homebrew/bin",
+		"/opt/homebrew/sbin",
+		"/usr/local/bin",
+		"/usr/local/sbin",
+		"/usr/local/go/bin",
+	} {
+		addDir(dir, true)
+	}
+	appendHomeStdioBins(addDir, homeDir)
+	for _, sys := range []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
+		addDir(sys, false)
+	}
+	return strings.Join(dirs, string(os.PathListSeparator))
+}
+
+func appendHomeStdioBins(addDir func(dir string, mustExist bool), homeDir string) {
+	if homeDir == "" {
+		return
+	}
+	for _, rel := range []string{
+		".local/bin",
+		"go/bin",
+		".cargo/bin",
+		".volta/bin",
+		".bun/bin",
+		".asdf/shims",
+		".mise/shims",
+		".fnm/current/bin",
+	} {
+		addDir(filepath.Join(homeDir, rel), true)
+	}
+	if nvmBins, err := filepath.Glob(filepath.Join(homeDir, ".nvm", "versions", "node", "*", "bin")); err == nil && len(nvmBins) > 0 {
+		slices.SortFunc(nvmBins, func(a, b string) int {
+			return strings.Compare(b, a) // newest lexicographical version first
+		})
+		addDir(nvmBins[0], true)
+	}
+}
+
+func resolveStdioCommand(command, enrichedPath string) string {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" || strings.ContainsRune(trimmed, filepath.Separator) {
+		return trimmed
+	}
+	for _, dir := range filepath.SplitList(enrichedPath) {
+		if dir == "" {
+			continue
+		}
+		candidate := filepath.Join(dir, trimmed)
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if info.Mode()&0o111 != 0 {
+			return candidate
+		}
+	}
+	return trimmed
 }

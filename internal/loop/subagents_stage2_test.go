@@ -444,3 +444,69 @@ func TestDelegateTaskLiveSteer(t *testing.T) {
 		t.Fatalf("Shutdown: %v", err)
 	}
 }
+
+func TestNonForkedSiblingSubagentsShareRoleCacheSalt(t *testing.T) {
+	t.Parallel()
+	var (
+		mu    sync.Mutex
+		salts = map[string]string{}
+	)
+	eng := &fakeEngine{
+		chatHandler: func(_ context.Context, call int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			body := fmt.Sprint(req.Messages[len(req.Messages)-1].Content)
+			switch {
+			case stringsContains(body, "Task: R1"):
+				mu.Lock()
+				salts["r1"] = req.CacheSalt
+				mu.Unlock()
+				return onChunk(engine.ChatChunk{TextDelta: "R1 done", FinishReason: "stop"})
+			case stringsContains(body, "Task: R2"):
+				mu.Lock()
+				salts["r2"] = req.CacheSalt
+				mu.Unlock()
+				return onChunk(engine.ChatChunk{TextDelta: "R2 done", FinishReason: "stop"})
+			case stringsContains(body, "Task: V1"):
+				mu.Lock()
+				salts["v1"] = req.CacheSalt
+				mu.Unlock()
+				return onChunk(engine.ChatChunk{TextDelta: "V1 done", FinishReason: "stop"})
+			}
+			if call == 1 {
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index: 0, ID: "tc_siblings", Type: "function",
+						Function: engine.ToolCallFunction{
+							Name: "delegate_task",
+							Arguments: `{"tasks":[
+								{"id":"r1","goal":"R1","role":"research"},
+								{"id":"r2","goal":"R2","role":"research"},
+								{"id":"v1","goal":"V1","role":"verifier"}
+							]}`,
+						},
+					}},
+					FinishReason: "tool_calls",
+				})
+			}
+			return onChunk(engine.ChatChunk{TextDelta: "All done", FinishReason: "stop"})
+		},
+	}
+
+	h := newTestHarness(t, eng, config.ModeReadOnly)
+	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "fan out"}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+	mu.Lock()
+	r1, r2, v1 := salts["r1"], salts["r2"], salts["v1"]
+	mu.Unlock()
+	if r1 == "" || r1 != r2 {
+		t.Fatalf("expected research siblings to share CacheSalt, got r1=%q r2=%q", r1, r2)
+	}
+	if r1 == h.sess.CacheSalt {
+		t.Fatalf("expected non-forked sibling CacheSalt to differ from parent %q", h.sess.CacheSalt)
+	}
+	if v1 == "" || v1 == r1 {
+		t.Fatalf("expected verifier CacheSalt to differ from research, got r1=%q v1=%q", r1, v1)
+	}
+}

@@ -455,7 +455,7 @@ func checkSensitivePathRef(text, realHomeDir string) string {
 		"~/.gnupg", ".gnupg/",
 		"~/.kube", ".kube/",
 		"~/.config/gcloud", ".config/gcloud",
-		"~/.qwg", ".qwg/",
+		"~/.qwg", "$home/.qwg", "${home}/.qwg",
 		"library/keychains",
 		"library/cookies",
 		"library/application support/keychain",
@@ -477,7 +477,52 @@ func checkSensitivePathRef(text, realHomeDir string) string {
 			return fmt.Sprintf("sensitive path reference %q", n)
 		}
 	}
+	if containsHomeDirDotQwg(low) {
+		return `sensitive path reference "~/.qwg"`
+	}
 	return ""
+}
+
+func containsHomeDirDotQwg(low string) bool {
+	for _, prefix := range []string{"/users/", "/home/"} {
+		rest := low
+		for {
+			idx := strings.Index(rest, prefix)
+			if idx < 0 {
+				break
+			}
+			after := rest[idx+len(prefix):]
+			slash := strings.IndexByte(after, '/')
+			if slash > 0 && hasDotQwgBoundary(after[slash+1:]) {
+				return true
+			}
+			rest = after
+		}
+	}
+	rest := low
+	for {
+		idx := strings.Index(rest, "/root/")
+		if idx < 0 {
+			break
+		}
+		after := rest[idx+len("/root/"):]
+		if hasDotQwgBoundary(after) {
+			return true
+		}
+		rest = after
+	}
+	return false
+}
+
+func hasDotQwgBoundary(s string) bool {
+	if !strings.HasPrefix(s, ".qwg") {
+		return false
+	}
+	if len(s) == len(".qwg") {
+		return true
+	}
+	next := s[len(".qwg")]
+	return next == '/' || next == ' ' || next == '\t' || next == '\n' || next == '"' || next == '\'' || next == ';' || next == ')'
 }
 
 func extractBestEffortWords(args []*syntax.Word) []string {
@@ -530,6 +575,292 @@ func IsReadOnlyShellCommand(parsed ParsedShell) bool {
 	default:
 		return false
 	}
+}
+
+func isReadOnlyCommandArgs(program string, args []string) bool {
+	switch strings.ToLower(program) {
+	case "ls", "cat", "head", "tail", "wc", "pwd", "stat", "file", "which",
+		"echo", "printf", "uname", "date", "whoami", "id", "realpath", "dirname",
+		"basename", "diff", "cmp", "shasum", "sha256sum", "md5", "md5sum",
+		"rg", "grep", "egrep", "fgrep", "tree", "du", "df",
+		"uniq", "cut", "tr", "jq", "cd", "test", "[", "true", "false", "nl":
+		return true
+	case "find":
+		return isReadOnlyFindArgs(args)
+	case "sort":
+		return !hasAnyFlagPrefix(args, "-o", "--output")
+	case "sed":
+		return isReadOnlySedArgs(args)
+	case "awk":
+		return isReadOnlyAwkArgs(args)
+	case "git":
+		return isReadOnlyGitArgs(args)
+	case "go":
+		return isReadOnlyGoArgs(args)
+	default:
+		return false
+	}
+}
+
+func hasAnyFlagPrefix(args []string, flags ...string) bool {
+	for _, a := range args {
+		for _, f := range flags {
+			if a == f || strings.HasPrefix(a, f+"=") || (len(f) == 2 && strings.HasPrefix(a, f) && len(a) > 2) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isReadOnlyFindArgs(args []string) bool {
+	for _, a := range args {
+		switch strings.ToLower(a) {
+		case "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0", "-fprintf":
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlySedArgs(args []string) bool {
+	for _, a := range args {
+		if a == "-i" || strings.HasPrefix(a, "-i") || a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlyAwkArgs(args []string) bool {
+	for _, a := range args {
+		low := strings.ToLower(a)
+		if strings.Contains(low, "system(") || strings.Contains(low, ">") {
+			return false
+		}
+	}
+	return true
+}
+
+// IsReadOnlyShellAST reports whether rawCmd parses cleanly under LangPOSIX and consists
+// exclusively of read-only simple commands, pipelines, or &&/||/; lists with zero
+// non-/dev/null output redirections, command substitutions, subshells, or eval/exec/xargs.
+func IsReadOnlyShellAST(rawCmd string, parsed ParsedShell) bool {
+	trimmed := strings.TrimSpace(rawCmd)
+	if trimmed == "" || parsed.RedLineHit != "" {
+		return false
+	}
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangPOSIX)).Parse(strings.NewReader(trimmed), "")
+	if err != nil || len(file.Stmts) == 0 {
+		return false
+	}
+	for _, stmt := range file.Stmts {
+		if !isReadOnlyStmt(stmt) {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlyStmt(stmt *syntax.Stmt) bool {
+	if stmt == nil || stmt.Background {
+		return false
+	}
+	for _, r := range stmt.Redirs {
+		if !isSafeReadOnlyRedir(r) {
+			return false
+		}
+	}
+	switch cmd := stmt.Cmd.(type) {
+	case *syntax.CallExpr:
+		return isReadOnlyCallExpr(cmd)
+	case *syntax.BinaryCmd:
+		switch cmd.Op {
+		case syntax.Pipe, syntax.AndStmt, syntax.OrStmt:
+			return isReadOnlyStmt(cmd.X) && isReadOnlyStmt(cmd.Y)
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func isReadOnlyCallExpr(cmd *syntax.CallExpr) bool {
+	if len(cmd.Assigns) > 0 || len(cmd.Args) == 0 {
+		return false
+	}
+	argv := make([]string, 0, len(cmd.Args))
+	for _, w := range cmd.Args {
+		lit, ok := extractSafeReadOnlyWord(w)
+		if !ok {
+			return false
+		}
+		argv = append(argv, lit)
+	}
+	prog := filepath.Base(argv[0])
+	if prog == "eval" || prog == "exec" || prog == "xargs" {
+		return false
+	}
+	return isReadOnlyCommandArgs(prog, argv[1:])
+}
+
+func isSafeReadOnlyRedir(r *syntax.Redirect) bool {
+	if r == nil {
+		return false
+	}
+	switch r.Op {
+	case syntax.RdrIn, syntax.DplIn:
+		return true
+	case syntax.DplOut:
+		target, ok := extractSafeReadOnlyWord(r.Word)
+		return ok && (target == "1" || target == "2" || target == "-")
+	case syntax.RdrOut, syntax.AppOut, syntax.RdrClob:
+		target, ok := extractSafeReadOnlyWord(r.Word)
+		return ok && target == "/dev/null"
+	default:
+		return false
+	}
+}
+
+func extractSafeReadOnlyWord(word *syntax.Word) (string, bool) {
+	if word == nil || len(word.Parts) == 0 {
+		return "", false
+	}
+	var sb strings.Builder
+	for _, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if strings.ContainsAny(p.Value, "`$\n\r\x00") {
+				return "", false
+			}
+			sb.WriteString(p.Value)
+		case *syntax.SglQuoted:
+			sb.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, inner := range p.Parts {
+				lit, ok := inner.(*syntax.Lit)
+				if !ok || strings.ContainsAny(lit.Value, "`$") {
+					return "", false
+				}
+				sb.WriteString(lit.Value)
+			}
+		default:
+			return "", false
+		}
+	}
+	return sb.String(), true
+}
+
+// HasObviousShellMutation reports whether rawCmd contains unambiguous filesystem, git,
+// package-manager, or output-redirection mutations that must be blocked in plan/read-only mode.
+func HasObviousShellMutation(rawCmd string, parsed ParsedShell) bool {
+	trimmed := strings.TrimSpace(rawCmd)
+	if trimmed == "" {
+		return false
+	}
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangPOSIX)).Parse(strings.NewReader(trimmed), "")
+	if err != nil {
+		file, err = syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(trimmed), "")
+		if err != nil {
+			return false
+		}
+	}
+	mutating := false
+	syntax.Walk(file, func(n syntax.Node) bool {
+		if mutating || n == nil {
+			return false
+		}
+		if r, ok := n.(*syntax.Redirect); ok {
+			switch r.Op {
+			case syntax.RdrOut, syntax.AppOut, syntax.RdrClob, syntax.RdrAll, syntax.AppAll, syntax.RdrInOut:
+				target := bestEffortWord(r.Word)
+				if target != "/dev/null" {
+					mutating = true
+					return false
+				}
+			default:
+			}
+		}
+		if call, ok := n.(*syntax.CallExpr); ok && len(call.Args) > 0 {
+			argv := extractBestEffortWords(call.Args)
+			if isObviousMutatingCall(argv) {
+				mutating = true
+				return false
+			}
+		}
+		return true
+	})
+	return mutating
+}
+
+func isObviousMutatingCall(argv []string) bool {
+	bin, args := unwrapWrapperCommand(argv)
+	if bin == "" {
+		return false
+	}
+	switch strings.ToLower(bin) {
+	case "rm", "mv", "cp", "mkdir", "rmdir", "touch", "chmod", "chown", "ln",
+		"truncate", "dd", "tee", "install", "kill", "pkill", "killall":
+		return true
+	case "sed", "perl":
+		return hasInPlaceEditFlag(args)
+	case "git":
+		return isMutatingGitSubcommand(firstGitSubcommand(args))
+	case "npm", "pnpm", "yarn", "bun", "pip", "pip3", "uv", "cargo", "brew":
+		return isMutatingPkgSubcommand(args)
+	}
+	return false
+}
+
+func hasInPlaceEditFlag(args []string) bool {
+	for _, a := range args {
+		if a == "-i" || strings.HasPrefix(a, "-i") || a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+			return true
+		}
+	}
+	return false
+}
+
+func isMutatingGitSubcommand(sub string) bool {
+	switch sub {
+	case "commit", "add", "push", "reset", "checkout", "switch", "merge",
+		"rebase", "cherry-pick", "stash", "clean", "rm", "mv", "apply",
+		"am", "init", "clone", "pull", "fetch":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMutatingPkgSubcommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch strings.ToLower(args[0]) {
+	case "install", "add", "remove", "uninstall", "update", "publish":
+		return true
+	default:
+		return false
+	}
+}
+
+func firstGitSubcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--no-pager" {
+			continue
+		}
+		if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		return strings.ToLower(a)
+	}
+	return ""
 }
 
 func isReadOnlyGitArgs(args []string) bool {

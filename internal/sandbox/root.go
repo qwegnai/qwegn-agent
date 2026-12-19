@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -130,6 +131,59 @@ func (j *WorkspaceJail) Close() error {
 		j.blobsRoot = nil
 	}
 	return errors.Join(errs...)
+}
+
+// NormalizeWorkspacePath converts an absolute path strictly inside workspaceRoot into a
+// relative path suitable for os.Root confinement. Relative paths are returned unchanged.
+// Absolute paths outside workspaceRoot fail closed with ErrPathEscaped.
+func NormalizeWorkspacePath(workspaceRoot, rawPath string) (string, error) {
+	if !filepath.IsAbs(rawPath) {
+		return rawPath, nil
+	}
+	if workspaceRoot == "" {
+		return "", fmt.Errorf("%w: absolute path %q not allowed without workspace root", ErrPathEscaped, rawPath)
+	}
+	canonRoot, err := filepath.EvalSymlinks(workspaceRoot)
+	if err != nil {
+		canonRoot = filepath.Clean(workspaceRoot)
+	} else {
+		canonRoot = filepath.Clean(canonRoot)
+	}
+	targetClean := filepath.Clean(rawPath)
+	canonTarget, err := filepath.EvalSymlinks(targetClean)
+	if err != nil {
+		// Target leaf may not exist yet (e.g. edit_file create): canonicalize existing parent chain.
+		canonTarget = resolveExistingAncestor(targetClean)
+	}
+	canonTarget = filepath.Clean(canonTarget)
+
+	rel, err := filepath.Rel(canonRoot, canonTarget)
+	if err != nil {
+		return "", fmt.Errorf("%w: path %q escapes workspace root", ErrPathEscaped, rawPath)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: path %q is outside workspace root", ErrPathEscaped, rawPath)
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+func resolveExistingAncestor(absPath string) string {
+	var tail []string
+	cur := filepath.Clean(absPath)
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for _, part := range slices.Backward(tail) {
+				resolved = filepath.Join(resolved, part)
+			}
+			return resolved
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 // CleanRelPath validates relPath as a normalized relative path inside an *os.Root.

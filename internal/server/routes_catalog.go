@@ -13,7 +13,7 @@ import (
 
 const (
 	mcpCatalogTimeout = 2500 * time.Millisecond
-	mcpMutateTimeout  = 15 * time.Second
+	mcpMutateTimeout  = 45 * time.Second
 )
 
 func (s *Server) handleListPresets(w http.ResponseWriter, _ *http.Request) {

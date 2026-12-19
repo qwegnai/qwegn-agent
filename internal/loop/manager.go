@@ -204,6 +204,13 @@ type pendingApprovalMeta struct {
 	toolName          string
 }
 
+type latchedEffortEntry struct {
+	modelID          string
+	compactionID     string
+	configuredEffort string
+	resolvedEffort   string
+}
+
 type activeRun struct {
 	turnID          string
 	sessionID       string
@@ -366,17 +373,18 @@ type Manager struct {
 
 	wg sync.WaitGroup
 
-	mu            sync.Mutex
-	closed        bool
-	activeRuns    map[string]*activeRun
-	busySessions  map[string]struct{}
-	pendingMeta   map[string]pendingApprovalMeta
-	skillSessions map[string]*sessionSkillState
-	wsLocks       map[string]*sync.RWMutex
-	idem          *idempotencyCache
-	queueMu       sync.Mutex
-	queueLaunchMu sync.Mutex
-	queues        map[string][]*QueuedMessage
+	mu             sync.Mutex
+	closed         bool
+	activeRuns     map[string]*activeRun
+	busySessions   map[string]struct{}
+	pendingMeta    map[string]pendingApprovalMeta
+	skillSessions  map[string]*sessionSkillState
+	latchedEfforts map[string]latchedEffortEntry
+	wsLocks        map[string]*sync.RWMutex
+	idem           *idempotencyCache
+	queueMu        sync.Mutex
+	queueLaunchMu  sync.Mutex
+	queues         map[string][]*QueuedMessage
 }
 
 func validateManagerDeps(deps Deps) error {
@@ -431,27 +439,28 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error) {
 		skills = config.NewSkillCatalog()
 	}
 	m := &Manager{
-		store:         deps.Store,
-		settings:      deps.Settings,
-		engine:        deps.Engine,
-		policy:        deps.Policy,
-		broker:        broker,
-		qBroker:       newQuestionBroker(),
-		processes:     deps.Processes,
-		tools:         deps.Tools,
-		skills:        skills,
-		hub:           hub,
-		dataDir:       filepath.Clean(deps.DataDir),
-		agentDataDir:  filepath.Clean(agentDataDir),
-		realHomeDir:   realHome,
-		logger:        logger,
-		nowFn:         func() time.Time { return time.Now().UTC() },
-		activeRuns:    make(map[string]*activeRun),
-		busySessions:  make(map[string]struct{}),
-		pendingMeta:   make(map[string]pendingApprovalMeta),
-		skillSessions: make(map[string]*sessionSkillState),
-		wsLocks:       make(map[string]*sync.RWMutex),
-		queues:        make(map[string][]*QueuedMessage),
+		store:          deps.Store,
+		settings:       deps.Settings,
+		engine:         deps.Engine,
+		policy:         deps.Policy,
+		broker:         broker,
+		qBroker:        newQuestionBroker(),
+		processes:      deps.Processes,
+		tools:          deps.Tools,
+		skills:         skills,
+		hub:            hub,
+		dataDir:        filepath.Clean(deps.DataDir),
+		agentDataDir:   filepath.Clean(agentDataDir),
+		realHomeDir:    realHome,
+		logger:         logger,
+		nowFn:          func() time.Time { return time.Now().UTC() },
+		activeRuns:     make(map[string]*activeRun),
+		busySessions:   make(map[string]struct{}),
+		pendingMeta:    make(map[string]pendingApprovalMeta),
+		skillSessions:  make(map[string]*sessionSkillState),
+		latchedEfforts: make(map[string]latchedEffortEntry),
+		wsLocks:        make(map[string]*sync.RWMutex),
+		queues:         make(map[string][]*QueuedMessage),
 	}
 	m.subagents = newSubagentCoordinator(m)
 	for _, opt := range opts {
@@ -803,10 +812,44 @@ func (m *Manager) SnapshotSeq(sessionID string) uint64 {
 	return m.hub.SnapshotSeq(sessionID)
 }
 
+func (m *Manager) getLatchedEffort(sessionID, modelID, compID, configured string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.latchedEfforts[sessionID]
+	if !ok {
+		return ""
+	}
+	if entry.modelID != modelID || entry.compactionID != compID || entry.configuredEffort != configured {
+		return ""
+	}
+	return entry.resolvedEffort
+}
+
+func (m *Manager) setLatchedEffort(sessionID, modelID, compID, configured, resolved string) {
+	if resolved == "" {
+		return
+	}
+	m.mu.Lock()
+	m.latchedEfforts[sessionID] = latchedEffortEntry{
+		modelID:          modelID,
+		compactionID:     compID,
+		configuredEffort: configured,
+		resolvedEffort:   resolved,
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) clearLatchedEffort(sessionID string) {
+	m.mu.Lock()
+	delete(m.latchedEfforts, sessionID)
+	m.mu.Unlock()
+}
+
 // DropSession removes in-memory ring, idempotency caches, background processes, and isolated worktrees for a deleted session.
 func (m *Manager) DropSession(sessionID string) {
 	m.mu.Lock()
 	delete(m.skillSessions, sessionID)
+	delete(m.latchedEfforts, sessionID)
 	m.mu.Unlock()
 	m.hub.DropSession(sessionID)
 	m.idem.dropSession(sessionID)

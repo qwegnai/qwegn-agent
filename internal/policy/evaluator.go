@@ -51,6 +51,7 @@ type EvalRequest struct {
 	TargetURL          string // Target URL for web_fetch / download_file.
 	SessionWebEnabled  bool   // True when active session has web tools enabled.
 	Autopilot          bool   // True when Autopilot/Goal execution posture is active.
+	PlanMode           bool   // True when read-only Plan Mode is active.
 	VaultWorkspacePath string // Target workspace path for qwg_vault_mount.
 	SessionAllowRules  []string
 }
@@ -100,6 +101,7 @@ type Evaluator struct {
 	settings       SettingsProvider
 	guard          GuardClient
 	decisionStatus DecisionStatusClient
+	decision       DecisionClient
 	actingRail     float64
 }
 
@@ -140,12 +142,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 	}
 
 	if mode == config.ModeReadOnly {
-		return EvalResult{
-			Decision:     DecisionDeny,
-			Reason:       fmt.Sprintf("tool %q denied in read-only mode", req.ToolName),
-			ErrorCode:    "READ_ONLY_MODE",
-			GuardVerdict: "skipped",
-		}, nil
+		return e.evaluateReadOnlyMode(ctx, settings, req, false, false)
 	}
 
 	switch req.ToolName {
@@ -163,6 +160,16 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 }
 
 func evaluatePreModeReadOnly(mode config.ApprovalMode, settings config.Settings, req EvalRequest) (EvalResult, bool) {
+	if req.ToolName == "manage_process" {
+		if mode != config.ModeReadOnly || isManageProcessReadOnly(req.ArgsJSON) {
+			return EvalResult{
+				Decision:     DecisionAllow,
+				Reason:       "read-only tool allowed in all modes",
+				GuardVerdict: "skipped",
+			}, true
+		}
+		return EvalResult{}, false
+	}
 	if !req.Mutating && isReadOnlyTool(req.ToolName) {
 		return EvalResult{
 			Decision:     DecisionAllow,

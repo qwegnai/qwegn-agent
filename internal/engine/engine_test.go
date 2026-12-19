@@ -575,3 +575,30 @@ func TestGuardBatch_NativeAndFallbackCaching(t *testing.T) {
 		}
 	})
 }
+
+func TestChatMessageReasoningContentJSON(t *testing.T) {
+	t.Parallel()
+
+	withReasoning, err := json.Marshal(engine.ChatMessage{
+		Role:             "assistant",
+		Content:          "done",
+		ReasoningContent: "checking prefix match",
+	})
+	if err != nil {
+		t.Fatalf("marshal with reasoning: %v", err)
+	}
+	if !strings.Contains(string(withReasoning), `"reasoning_content":"checking prefix match"`) {
+		t.Fatalf("expected reasoning_content in JSON, got %s", string(withReasoning))
+	}
+
+	withoutReasoning, err := json.Marshal(engine.ChatMessage{
+		Role:    "assistant",
+		Content: "done",
+	})
+	if err != nil {
+		t.Fatalf("marshal without reasoning: %v", err)
+	}
+	if strings.Contains(string(withoutReasoning), "reasoning_content") {
+		t.Fatalf("expected empty reasoning_content to be omitted, got %s", string(withoutReasoning))
+	}
+}

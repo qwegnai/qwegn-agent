@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
+	"github.com/qwegnai/qwegn-agent/internal/engine"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
@@ -557,6 +558,10 @@ func (c *subagentCoordinator) executeChildTurn(
 
 	c.mgr.executeTurn(turnCtx, run, opts.prompt, opts.maxSteps)
 
+	if childCtx.Err() == nil {
+		c.maybeSynthesizeChildSummary(childCtx, run, agentRun)
+	}
+
 	updated, lastText := c.collectChildOutcomeWithText(childCtx, agentRun)
 	if updated.Status == store.AgentRunSucceeded && len(opts.outputSchema) > 0 {
 		updated = c.enforceOutputSchema(childCtx, parentSessionID, updated, lastText, opts)
@@ -590,18 +595,7 @@ func (c *subagentCoordinator) collectChildOutcomeWithText(childCtx context.Conte
 		run.TokensOutput = sess.TokensOutput
 	}
 	msgs, partsByMsg, mErr := c.mgr.store.ListMessages(bgCtx, run.ChildSessionID)
-	var lastText string
-	var assistantCount int
-	if mErr == nil {
-		for _, m := range msgs {
-			if m.Role == store.RoleAssistant {
-				assistantCount++
-				if txt := strings.TrimSpace(joinTextParts(partsByMsg[m.ID])); txt != "" {
-					lastText = txt
-				}
-			}
-		}
-	}
+	lastText, assistantCount := summarizeChildAssistantMessages(msgs, partsByMsg, mErr)
 	run.StepsUsed = assistantCount
 
 	if lastText != "" {
@@ -614,19 +608,136 @@ func (c *subagentCoordinator) collectChildOutcomeWithText(childCtx context.Conte
 		run.OutputSummary = &summary
 	}
 
+	applyChildFinalStatus(&run, childCtx.Err() != nil, sErr == nil, sess.Status, lastText)
+	return run, lastText
+}
+
+func summarizeChildAssistantMessages(msgs []store.Message, partsByMsg map[string][]store.MessagePart, err error) (lastText string, assistantCount int) {
+	if err != nil {
+		return "", 0
+	}
+	for _, m := range msgs {
+		if m.Role != store.RoleAssistant {
+			continue
+		}
+		assistantCount++
+		if txt := strings.TrimSpace(joinTextParts(partsByMsg[m.ID])); txt != "" {
+			lastText = txt
+		}
+	}
+	return lastText, assistantCount
+}
+
+func applyChildFinalStatus(run *store.AgentRun, cancelled, hasSess bool, sessStatus store.SessionStatus, lastText string) {
 	switch {
-	case childCtx.Err() != nil:
+	case cancelled:
 		msg := "cancelled"
 		run.Status = store.AgentRunCancelled
 		run.ErrorText = &msg
-	case sErr == nil && sess.Status == store.SessionError:
+	case hasSess && sessStatus == store.SessionError:
 		msg := "child turn ended with engine or store error"
+		run.Status = store.AgentRunFailed
+		run.ErrorText = &msg
+	case hasSess && sessStatus == store.SessionPaused && lastText == "":
+		msg := "subagent paused without producing a summary"
 		run.Status = store.AgentRunFailed
 		run.ErrorText = &msg
 	default:
 		run.Status = store.AgentRunSucceeded
 	}
-	return run, lastText
+}
+
+func (c *subagentCoordinator) maybeSynthesizeChildSummary(ctx context.Context, run *activeRun, agentRun store.AgentRun) {
+	sess, pausedMaxSteps, ok := c.childNeedsSynthesis(ctx, agentRun.ChildSessionID)
+	if !ok {
+		return
+	}
+	settings := c.mgr.settings.Get()
+	chatMsgs, _, bErr := c.mgr.buildChatMessages(ctx, sess, settings)
+	if bErr != nil {
+		return
+	}
+	chatMsgs = append(chatMsgs, engine.ChatMessage{
+		Role:    "user",
+		Content: "You have reached your research/tool budget. Do not call any more tools. Synthesize all findings gathered so far with exact file paths, symbol names, line numbers, and any remaining gaps.",
+	})
+	out, ok := c.streamSynthesisAssistant(ctx, sess, settings, chatMsgs)
+	if !ok {
+		return
+	}
+	if _, pErr := c.mgr.persistAssistantMessage(ctx, run, agentRun.ChildSessionID, out); pErr == nil && pausedMaxSteps {
+		_ = c.mgr.store.UpdateSessionStatus(ctx, sess.ID, store.SessionIdle, store.PauseReasonNone, nil)
+	}
+}
+
+func (c *subagentCoordinator) childNeedsSynthesis(ctx context.Context, childSessionID string) (sess store.Session, pausedMaxSteps, needed bool) {
+	sess, err := c.mgr.store.GetSession(ctx, childSessionID)
+	if err != nil {
+		return store.Session{}, false, false
+	}
+	msgs, partsByMsg, mErr := c.mgr.store.ListMessages(ctx, childSessionID)
+	if mErr != nil {
+		return store.Session{}, false, false
+	}
+	lastText, assistantCount := summarizeChildAssistantMessages(msgs, partsByMsg, nil)
+	pausedMaxSteps = sess.Status == store.SessionPaused && sess.PauseReason == store.PauseReasonMaxSteps
+	if !pausedMaxSteps && (assistantCount < 1 || lastText != "") {
+		return store.Session{}, false, false
+	}
+	return sess, pausedMaxSteps, true
+}
+
+func (c *subagentCoordinator) streamSynthesisAssistant(
+	ctx context.Context,
+	sess store.Session,
+	settings config.Settings,
+	chatMsgs []engine.ChatMessage,
+) (assembledAssistant, bool) {
+	temp, effort := ParseSessionParams(sess.ParamsJSON)
+	if temp == nil {
+		temp = settings.Ergonomic.DefaultTemperature
+	}
+	if effort == "" {
+		effort = settings.Ergonomic.DefaultReasoningEffort
+	}
+	budget := c.mgr.probeContextBudget(ctx)
+	maxTok := resolveStepMaxTokens(sess.ParamsJSON, budget)
+	req := engine.ChatRequest{
+		Model:           stringValue(sess.ModelID),
+		Messages:        chatMsgs,
+		Tools:           nil,
+		Stream:          true,
+		Temperature:     temp,
+		MaxTokens:       &maxTok,
+		ReasoningEffort: effort,
+		CachePrompt:     true,
+		CacheSalt:       sess.CacheSalt,
+		SessionID:       sess.QwgSessionID,
+		RequestID:       "req_" + store.NewID(),
+	}
+	var textBuf, reasBuf strings.Builder
+	var out assembledAssistant
+	if err := c.mgr.engine.StreamChat(ctx, req, func(ch engine.ChatChunk) error {
+		if ch.RequestID != "" {
+			out.requestID = ch.RequestID
+		}
+		if ch.ReasoningDelta != "" {
+			reasBuf.WriteString(ch.ReasoningDelta)
+		}
+		if ch.TextDelta != "" {
+			textBuf.WriteString(ch.TextDelta)
+		}
+		if ch.Usage != nil {
+			u := *ch.Usage
+			out.usage = &u
+		}
+		return nil
+	}); err != nil || strings.TrimSpace(textBuf.String()) == "" {
+		return assembledAssistant{}, false
+	}
+	out.reasoning = reasBuf.String()
+	out.content = textBuf.String()
+	return out, true
 }
 
 // StopSubagent cancels one active child subagent by run ID and returns its updated record.

@@ -23,6 +23,10 @@ type busyTransport interface {
 	IsBusy() bool
 }
 
+type aliveTransport interface {
+	IsAlive() bool
+}
+
 type resettableTransport interface {
 	Reset()
 }
@@ -80,6 +84,15 @@ func (c *Client) IsBusy() bool {
 		return bt.IsBusy()
 	}
 	return false
+}
+
+// IsAlive reports whether a stateful subprocess transport is still running.
+// Stateless transports (such as HTTP) always return true.
+func (c *Client) IsAlive() bool {
+	if at, ok := c.transport.(aliveTransport); ok {
+		return at.IsAlive()
+	}
+	return true
 }
 
 // Reset clears cached initialization state so the next call re-handshakes with the server.

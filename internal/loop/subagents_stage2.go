@@ -73,6 +73,8 @@ func (c *subagentCoordinator) prepareChildWorkspaceAndSession(
 	if spec.Fork {
 		sysPrompt = parentSess.SystemPrompt
 		cacheSalt = parentSess.CacheSalt
+	} else if parentSess.CacheSalt != "" {
+		cacheSalt = parentSess.CacheSalt + ":role:" + string(spec.Role)
 	}
 
 	childSess, err := c.mgr.store.CreateSession(ctx, store.Session{

@@ -145,3 +145,58 @@ func TestReadFile_SessionBlobOwnership(t *testing.T) {
 		t.Fatalf("expected unowned blob read to fail")
 	}
 }
+
+func TestEditFileAliasesAndAbsWorkspacePaths(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "ws")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	jail, err := sandbox.OpenWorkspaceJail(wsDir, filepath.Join(tmp, "scratch", testUUIDv7), filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("OpenWorkspaceJail: %v", err)
+	}
+	t.Cleanup(func() { _ = jail.Close() })
+	wsDir = jail.WorkspacePath()
+	blobs := newMemBlobStore()
+	env := ExecEnv{SessionID: testUUIDv7, WorkspaceRoot: wsDir, Jail: jail}
+
+	targetFile := filepath.Join(wsDir, "sample.txt")
+	if err := os.WriteFile(targetFile, []byte("hello world\nsecond line\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// edit_file accepts old_text/new_text aliases + workspace-confined absolute path.
+	if _, err := executeEditFile(t.Context(), env, blobs, json.RawMessage(`{"path":`+jsonQuote(targetFile)+`,"old_text":"hello","new_text":"hi"}`)); err != nil {
+		t.Fatalf("edit_file top-level aliases + abs path: %v", err)
+	}
+	if _, err := executeEditFile(t.Context(), env, blobs, json.RawMessage(`{"path":"sample.txt","edits":[{"old_text":"second","new_text":"2nd"}]}`)); err != nil {
+		t.Fatalf("edit_file edits[] aliases: %v", err)
+	}
+	got, err := os.ReadFile(targetFile)
+	if err != nil || string(got) != "hi world\n2nd line\n" {
+		t.Fatalf("edited content = (%q, %v)", string(got), err)
+	}
+
+	// read_file and search_files accept exact workspace root and nested abs paths.
+	rOut, err := executeReadFile(t.Context(), env, blobs, json.RawMessage(`{"path":`+jsonQuote(targetFile)+`}`))
+	if err != nil || !strings.Contains(string(rOut.Raw), "hi world") {
+		t.Fatalf("read_file abs path = (%q, %v)", string(rOut.Raw), err)
+	}
+	sOut, err := executeSearchFiles(t.Context(), env, json.RawMessage(`{"mode":"content","pattern":"2nd line","path":`+jsonQuote(wsDir)+`}`))
+	if err != nil || !strings.Contains(string(sOut.Raw), "sample.txt") {
+		t.Fatalf("search_files abs root = (%q, %v)", string(sOut.Raw), err)
+	}
+
+	// Outside-workspace absolute paths remain rejected.
+	outside := filepath.Join(t.TempDir(), "other.txt")
+	if _, err := executeReadFile(t.Context(), env, blobs, json.RawMessage(`{"path":`+jsonQuote(outside)+`}`)); !errors.Is(err, sandbox.ErrPathEscaped) {
+		t.Fatalf("read_file outside err = %v, want ErrPathEscaped", err)
+	}
+}
+
+func jsonQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
