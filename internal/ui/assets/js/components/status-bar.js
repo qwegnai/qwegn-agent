@@ -101,8 +101,10 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
     h("option", { value: "auto", disabled: true, hidden: true, text: "Auto (Disk)" }),
     h("option", { value: "read-only", text: "Read-Only" }),
     h("option", { value: "ask", text: "Ask Every Action" }),
-    h("option", { value: "sandbox-auto", text: "Sandbox Auto" })
+    h("option", { value: "sandbox-auto", text: "Sandbox Auto" }),
+    h("option", { value: "full-access", text: "Full Access" })
   );
+  modeSelect.title = "Session approval mode. Full Access requires locked.allow_full_access=true in ~/.qwg/agent/settings.json (disk opt-in).";
 
   const autoDiskBadge = h(
     "span",
@@ -248,7 +250,10 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
 
     const session = state.activeSession;
     const mode = session?.approval_mode || state.settings?.ergonomic?.default_approval_mode || "sandbox-auto";
-    modeSelect.value = mode;
+    const fullAccessAllowed = state.settings?.locked?.allow_full_access === true;
+    const faOpt = modeSelect.querySelector('option[value="full-access"]');
+    if (faOpt) faOpt.disabled = !fullAccessAllowed;
+    modeSelect.value = mode === "full-access" && !fullAccessAllowed ? "ask" : mode;
     const isBusy = state.modeUpdating || !session;
     modeSelect.disabled = isBusy;
     autoDiskBadge.hidden = mode !== "auto";

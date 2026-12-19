@@ -846,6 +846,7 @@ func buildSessionSummaryDTO(
 		"title":                      sess.Title,
 		"workspace_root":             sess.WorkspacePath,
 		"git_branch":                 config.ReadGitBranch(sess.WorkspacePath),
+		"git_worktree":               config.ReadGitWorktreeName(sess.WorkspacePath),
 		"vault_authorized":           vaultAuthorized,
 		"approval_mode":              string(sess.ApprovalMode),
 		"status":                     string(sess.Status),

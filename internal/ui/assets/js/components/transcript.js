@@ -436,6 +436,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     const isActiveTurn = session?.status === "running" || session?.status === "awaiting_approval";
     const hasInput = Boolean(composerInput.value.trim() || pendingAttachments.length > 0 || pendingContextRefs.length > 0);
     composerDock.updateApprovals(state);
+    composerDock.updateContext(state.activeSession);
     stopBtn.hidden = !isActiveTurn;
     sendBtn.hidden = false;
     sendBtn.textContent = isActiveTurn ? "Queue" : "Send";

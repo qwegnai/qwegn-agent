@@ -51,7 +51,8 @@ export function createComposerDock(ctx) {
     hidden: true,
   });
 
-  const el = h("div", { className: "agent-composer-dock" }, approvalDockEl, statusStripEl);
+  const contextPillEl = h("div", { id: "agent-session-context", className: "agent-session-context", hidden: true });
+  const el = h("div", { className: "agent-composer-dock" }, contextPillEl, approvalDockEl, statusStripEl);
 
   function clearApprovals() {
     for (const fn of cleanups) fn();
@@ -109,12 +110,38 @@ export function createComposerDock(ctx) {
     }
   }
 
+  // updateContext renders the persistent session repository indicator (branch or
+  // linked worktree) above the composer; hidden for non-git workspaces.
+  function updateContext(session) {
+    const branch = String(session?.git_branch || "").trim();
+    const worktree = String(session?.git_worktree || "").trim();
+    const workspace = String(session?.workspace_root || "").trim();
+    if (!branch || !workspace) {
+      contextPillEl.hidden = true;
+      contextPillEl.replaceChildren();
+      contextPillEl.removeAttribute("title");
+      return;
+    }
+    const label = worktree ? `${branch} · wt:${worktree}` : branch;
+    const tip = workspace + (worktree ? ` · worktree: ${worktree}` : "");
+    contextPillEl.hidden = false;
+    contextPillEl.title = tip;
+    contextPillEl.setAttribute("aria-label", `Session repository: ${tip}`);
+    contextPillEl.replaceChildren(
+      h("span", { className: "agent-session-context-glyph", "aria-hidden": "true", text: "⎇" }),
+      h("span", { className: "agent-session-context-text mono", text: label })
+    );
+  }
+
   return {
     el,
     updateApprovals,
     updateStatus,
+    updateContext,
     destroy() {
       clearApprovals();
+      contextPillEl.hidden = true;
+      contextPillEl.replaceChildren();
     },
   };
 }

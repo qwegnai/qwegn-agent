@@ -61,3 +61,45 @@ func TestReadGitBranch(t *testing.T) {
 		t.Fatalf("ReadGitBranch(worktree) = %q, want main", got)
 	}
 }
+
+func TestReadGitWorktreeName(t *testing.T) {
+	t.Parallel()
+
+	// Main checkout (.git directory) -> "".
+	main := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(main, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadGitWorktreeName(main); got != "" {
+		t.Fatalf("ReadGitWorktreeName(main checkout) = %q, want empty", got)
+	}
+
+	// Non-git path -> "".
+	plain := t.TempDir()
+	if got := ReadGitWorktreeName(plain); got != "" {
+		t.Fatalf("ReadGitWorktreeName(non-git) = %q, want empty", got)
+	}
+
+	// Linked worktree (.git pointer file) -> worktree name from the gitdir path.
+	wt := t.TempDir()
+	repo := t.TempDir()
+	gitdir := filepath.Join(repo, ".git", "worktrees", "feature-x")
+	if err := os.MkdirAll(gitdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+gitdir+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadGitWorktreeName(wt); got != "feature-x" {
+		t.Fatalf("ReadGitWorktreeName(worktree) = %q, want feature-x", got)
+	}
+
+	// Pointer without a worktrees segment -> basename fallback.
+	wt2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wt2, ".git"), []byte("gitdir: /elsewhere/wt-main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadGitWorktreeName(wt2); got != "wt-main" {
+		t.Fatalf("ReadGitWorktreeName(fallback) = %q, want wt-main", got)
+	}
+}

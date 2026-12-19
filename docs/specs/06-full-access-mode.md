@@ -41,6 +41,10 @@ destructive-operation sniff.
 * `IsUIAllowed()` stays false (like `auto`); the settings select shows the option
   disabled with a title explaining the disk opt-in unless it is already active
   from disk.
+* The status-bar session mode selector (`#agent-mode-select`) also lists
+  "Full Access", disabled unless `locked.allow_full_access=true` is on disk;
+  if the disk key is removed mid-session the selector displays the effective
+  fallback (`ask`), matching the evaluator's fail-closed behavior.
 
 ### 2.2 run_shell evaluation order (`internal/policy/evaluator.go`)
 

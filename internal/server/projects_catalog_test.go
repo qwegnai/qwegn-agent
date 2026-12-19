@@ -77,6 +77,9 @@ func TestProjectsPresetsSkillsMCPAndMentionsRoutes(t *testing.T) {
 	if sessOut.Session["workspace_root"] != ws || sessOut.Session["preset_id"] != "architect-planner" || sessOut.Session["approval_mode"] != "ask" || sessOut.Session["git_branch"] != "feat/compact-ui" {
 		t.Fatalf("session did not inherit project fields: %+v", sessOut.Session)
 	}
+	if _, ok := sessOut.Session["git_worktree"]; !ok {
+		t.Fatalf("session DTO missing git_worktree field: %+v", sessOut.Session)
+	}
 
 	// 3. Presets + Skills + MCP Servers
 	prResp := env.doReq(t, http.MethodGet, "/v1/agent/presets", "", nil)

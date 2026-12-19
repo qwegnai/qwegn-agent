@@ -59,6 +59,50 @@ func resolveGitHeadPath(dir string) (string, bool) {
 	return "", false
 }
 
+// ReadGitWorktreeName returns the linked-worktree name for workspacePath when
+// its .git is a gitdir pointer file, or "" for main checkouts and non-git paths.
+func ReadGitWorktreeName(workspacePath string) string {
+	trimmed := strings.TrimSpace(workspacePath)
+	if trimmed == "" {
+		return ""
+	}
+	if expanded, err := ExpandTilde(trimmed); err == nil {
+		trimmed = expanded
+	}
+	gitPath := filepath.Join(trimmed, ".git")
+	info, err := os.Stat(gitPath)
+	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
+		return "" // main checkout or missing .git
+	}
+	raw, err := os.ReadFile(gitPath) //nolint:gosec // gitdir pointer inside workspace
+	if err != nil {
+		return ""
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		rest, ok := strings.CutPrefix(line, "gitdir:")
+		if !ok {
+			continue
+		}
+		gitDir := strings.TrimSpace(rest)
+		if gitDir == "" {
+			return ""
+		}
+		if !filepath.IsAbs(gitDir) {
+			gitDir = filepath.Join(trimmed, gitDir)
+		}
+		clean := filepath.Clean(gitDir)
+		marker := filepath.Join(".git", "worktrees") + string(filepath.Separator)
+		if _, after, found := strings.Cut(clean, marker); found {
+			if name, _, _ := strings.Cut(after, string(filepath.Separator)); name != "" {
+				return name
+			}
+		}
+		return filepath.Base(clean)
+	}
+	return ""
+}
+
 func parseGitHEAD(raw string) string {
 	line := strings.TrimSpace(raw)
 	if line == "" {

@@ -258,6 +258,18 @@
 }
 .agent-composer-status-elapsed { font-size: 11px; color: var(--agent-ink-muted, #8b94a5); }
 
+.agent-session-context {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 14px 0;
+}
+
+.agent-session-context-glyph { font-size: 11px; color: var(--agent-ink-muted, #8b94a5); }
+.agent-session-context-text { font-size: 11px; color: var(--agent-ink-muted, #8b94a5); }
+
 .agent-mode-segment {
   background: var(--bg-elevated, #0e1014);
   padding: 2px;
