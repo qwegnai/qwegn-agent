@@ -96,6 +96,13 @@ func (m *Manager) executePreparedToolCall(
 }
 
 func (m *Manager) emitPolicyEvalWarnings(sessID, toolName string, evalReq policy.EvalRequest, evalRes policy.EvalResult) {
+	// An interactive approval card already carries the guard verdict, confidence,
+	// host/degraded/red-line badges, and risk summary for this tool run, so a
+	// policy-eval warning splash would only duplicate the card. Keep warnings
+	// for deny and allow outcomes, where no card is shown.
+	if evalRes.Decision == policy.DecisionAsk {
+		return
+	}
 	if evalRes.SandboxFallbackCode != "" {
 		m.emitWarning(sessID, evalRes.SandboxFallbackCode, evalRes.SandboxFallbackReason, map[string]any{
 			"tool_name": toolName,
