@@ -63,6 +63,7 @@ export function createComposerDock(ctx) {
   }
 
   function updateApprovals(state) {
+    updateContext(state.activeSession);
     if (!state.activeSession || !(state.approvalsById instanceof Map)) {
       if (renderedKey !== "") clearApprovals();
       return;
@@ -137,7 +138,6 @@ export function createComposerDock(ctx) {
     el,
     updateApprovals,
     updateStatus,
-    updateContext,
     destroy() {
       clearApprovals();
       contextPillEl.hidden = true;
