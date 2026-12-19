@@ -505,11 +505,13 @@ func (c *subagentCoordinator) handleContinue(
 	}, nil
 }
 
+// toolsMaxStepsForContinue resolves an explicit step cap for a continued child
+// turn; 0 means unbounded (run until the goal is complete).
 func toolsMaxStepsForContinue(tasks []tools.DelegateTaskSpec) int {
 	if len(tasks) > 0 && tasks[0].MaxSteps > 0 {
 		return tasks[0].MaxSteps
 	}
-	return 12
+	return 0
 }
 
 func (c *subagentCoordinator) executeChildTurn(

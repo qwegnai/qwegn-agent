@@ -17,18 +17,8 @@ import (
 )
 
 const (
-	// DefaultAutopilotMaxSteps is the default autonomous turn step budget when Autopilot is enabled.
-	DefaultAutopilotMaxSteps = 100
-	// MinAutopilotMaxSteps is the lower bound for per-session autopilot_max_steps.
+	// MinAutopilotMaxSteps is the lower bound for per-session autopilot_max_steps overrides.
 	MinAutopilotMaxSteps = 10
-	// MaxAutopilotMaxSteps is the upper bound for per-session autopilot_max_steps.
-	MaxAutopilotMaxSteps = 200
-	// DefaultAutopilotMaxMinutes is the default autonomous turn wall-clock budget in minutes.
-	DefaultAutopilotMaxMinutes = 20
-	// MinAutopilotMaxMinutes is the lower bound for per-session autopilot_max_minutes.
-	MinAutopilotMaxMinutes = 1
-	// MaxAutopilotMaxMinutes is the upper bound for per-session autopilot_max_minutes.
-	MaxAutopilotMaxMinutes = 120
 
 	defaultAutopilotMaxCompactions    = 3
 	defaultAutopilotMaxVerifyNudges   = 2
@@ -40,10 +30,11 @@ const (
 )
 
 // AutopilotConfig captures resolved per-session Supervised Autopilot budgets and flags.
+// Autonomous execution is unbounded in turns and wall-clock time: the agent keeps
+// iterating until the goal is complete or the tool-error circuit breaker pauses the turn.
 type AutopilotConfig struct {
 	Enabled           bool
 	MaxSteps          int
-	MaxDuration       time.Duration
 	MaxCompactions    int
 	MaxVerifyNudges   int
 	SuperviseInterval int
@@ -53,8 +44,6 @@ type AutopilotConfig struct {
 // ResolveSessionAutopilot decodes and bounds Autopilot parameters from sessions.params_json.
 func ResolveSessionAutopilot(paramsJSON string) AutopilotConfig {
 	cfg := AutopilotConfig{
-		MaxSteps:          DefaultAutopilotMaxSteps,
-		MaxDuration:       DefaultAutopilotMaxMinutes * time.Minute,
 		MaxCompactions:    defaultAutopilotMaxCompactions,
 		MaxVerifyNudges:   defaultAutopilotMaxVerifyNudges,
 		SuperviseInterval: defaultAutopilotSuperviseInterval,
@@ -64,33 +53,27 @@ func ResolveSessionAutopilot(paramsJSON string) AutopilotConfig {
 		return cfg
 	}
 	var parsed struct {
-		Autopilot           bool `json:"autopilot"`
-		AutopilotMaxSteps   *int `json:"autopilot_max_steps"`
-		AutopilotMaxMinutes *int `json:"autopilot_max_minutes"`
+		Autopilot         bool `json:"autopilot"`
+		AutopilotMaxSteps *int `json:"autopilot_max_steps"`
 	}
 	if err := json.Unmarshal([]byte(paramsJSON), &parsed); err != nil {
 		return cfg
 	}
 	cfg.Enabled = parsed.Autopilot
+	// 0 (default) means unbounded: the turn ends only on goal completion or the
+	// repeated-tool-error circuit breaker. Explicit positive caps stay floor-clamped.
 	if parsed.AutopilotMaxSteps != nil && *parsed.AutopilotMaxSteps > 0 {
-		cfg.MaxSteps = min(max(*parsed.AutopilotMaxSteps, MinAutopilotMaxSteps), MaxAutopilotMaxSteps)
-	}
-	if parsed.AutopilotMaxMinutes != nil && *parsed.AutopilotMaxMinutes > 0 {
-		mins := min(max(*parsed.AutopilotMaxMinutes, MinAutopilotMaxMinutes), MaxAutopilotMaxMinutes)
-		cfg.MaxDuration = time.Duration(mins) * time.Minute
+		cfg.MaxSteps = max(*parsed.AutopilotMaxSteps, MinAutopilotMaxSteps)
 	}
 	return cfg
 }
 
-// ResolveEffectiveMaxSteps returns the session's active step cap (Autopilot or Goal budget when enabled).
+// ResolveEffectiveMaxSteps returns the session's optional step cap (0 = unbounded).
 func ResolveEffectiveMaxSteps(paramsJSON string, settings config.Settings) int {
 	if ap := ResolveSessionAutopilot(paramsJSON); ap.Enabled || ResolveSessionGoalMode(paramsJSON) {
 		return ap.MaxSteps
 	}
-	if settings.Ergonomic.MaxStepsPerTurn > 0 {
-		return settings.Ergonomic.MaxStepsPerTurn
-	}
-	return config.DefaultMaxStepsPerTurn
+	return settings.Ergonomic.MaxStepsPerTurn
 }
 
 // ResolveSessionPlanMode returns whether read-only Plan Mode is enabled in params_json.
@@ -139,7 +122,6 @@ type autopilotState struct {
 	goalMode           bool
 	goalNudges         int
 	startedAt          time.Time
-	deadline           time.Time
 	lastOutputAt       time.Time
 	hasEdits           bool
 	verifiedAfterEdit  bool
@@ -163,7 +145,6 @@ func newAutopilotState(cfg AutopilotConfig, now time.Time) *autopilotState {
 	return &autopilotState{
 		cfg:          cfg,
 		startedAt:    now,
-		deadline:     now.Add(cfg.MaxDuration),
 		lastOutputAt: now,
 	}
 }
@@ -310,17 +291,16 @@ func (s *autopilotState) needsVerification(mode config.ApprovalMode, step, maxSt
 		s.hasEdits &&
 		!s.verifiedAfterEdit &&
 		s.verifyNudges < s.cfg.MaxVerifyNudges &&
-		step < maxSteps &&
 		mode != config.ModeReadOnly
 }
 
 func autopilotSystemPromptSection() string {
 	return `<autopilot_protocol>
 You are running in Supervised Autopilot mode inside a workspace-jailed macOS sandbox:
-- Work autonomously end-to-end until the user's goal is complete and verified.
+- Work autonomously end-to-end until the user's goal is complete and verified. There is no turn or time limit: keep iterating with as many tool calls and steps as the task requires, and never stop early or defer work because of perceived budget constraints.
 - Always run the repository's build, lint, or test checks (or inspect your output directly) after editing files and before reporting completion.
 - Never repeat an identical failing tool call or command without inspecting the root cause and changing your approach.
-- Use ask_user when genuinely blocked by ambiguous requirements or when an action needs an explicit user decision.
+- Only interrupt to seek user input via ask_user when tools keep failing sequentially (repeated identical failures you cannot resolve) or when genuinely blocked by ambiguous requirements or an explicit user decision.
 - All Seatbelt sandbox boundaries and qwg_guard safety rules remain strictly enforced.
 </autopilot_protocol>`
 }
@@ -339,7 +319,8 @@ func goalModeSystemPromptSection() string {
 You are running in iterative Goal Mode:
 - First decompose the objective into clear, verifiable checklist steps using update_plan (include a final verification step).
 - As you progress, keep checklist item statuses updated via update_plan (in_progress -> done, or blocked if stuck).
-- Iterate until every checklist item is done and workspace edits pass build/lint/test verification, or escalate via ask_user if genuinely blocked.
+- Iterate as long as needed — there is no turn or time limit — until every checklist item is done and workspace edits pass build/lint/test verification.
+- Escalate via ask_user only if tools keep failing sequentially or you are genuinely blocked.
 </goal_protocol>`
 }
 
@@ -354,13 +335,12 @@ func refreshStepLimits(run *activeRun, settings config.Settings, explicitMaxStep
 	return steps, maxErrs
 }
 
+// resolveTurnLimits resolves the optional step cap (<= 0 means unbounded) and the
+// repeated-tool-error circuit breaker threshold for a turn.
 func resolveTurnLimits(settings config.Settings, maxSteps int) (steps, maxErrs int) {
 	steps = maxSteps
 	if steps <= 0 {
 		steps = settings.Ergonomic.MaxStepsPerTurn
-	}
-	if steps <= 0 {
-		steps = config.DefaultMaxStepsPerTurn
 	}
 	maxErrs = settings.Ergonomic.MaxConsecutiveToolErrors
 	if maxErrs <= 0 {
@@ -393,25 +373,6 @@ func (m *Manager) initTurnLimitsAndAutopilot(
 		run.ap.goalMode = goalMode
 	}
 	return maxSteps, maxConsecErrors
-}
-
-func (m *Manager) checkAutopilotTimeBudget(run *activeRun, step, maxSteps, budget int, lastUsage *engine.ChatUsage) bool {
-	if run == nil || run.ap == nil {
-		return false
-	}
-	now := m.nowFn().UTC()
-	if !now.After(run.ap.deadline) {
-		return false
-	}
-	mins := max(1, int(run.ap.cfg.MaxDuration.Minutes()))
-	detail := fmt.Sprintf("Autopilot paused after reaching its %d-minute time budget (step %d/%d).", mins, step, maxSteps)
-	m.emitWarning(run.sessionID, "AUTOPILOT_BUDGET_TIME", detail, map[string]any{
-		"step":        step,
-		"max_steps":   maxSteps,
-		"max_minutes": mins,
-	})
-	m.finishPausedWithDetail(run, store.PauseReasonMaxSteps, "autopilot_timeout", detail, step, maxSteps, budget, lastUsage)
-	return true
 }
 
 func (m *Manager) maybeContinueAutopilotVerification(
@@ -451,7 +412,7 @@ func (m *Manager) maybeContinueGoalPlan(
 	sess store.Session,
 	step, maxSteps int,
 ) bool {
-	if !run.ap.goalMode || run.ap.goalNudges >= defaultGoalMaxContinuations || step >= maxSteps || sess.ApprovalMode == config.ModeReadOnly {
+	if !run.ap.goalMode || run.ap.goalNudges >= defaultGoalMaxContinuations || sess.ApprovalMode == config.ModeReadOnly {
 		return false
 	}
 	plan, hasPlan, err := m.store.GetSessionPlan(ctx, sess.ID)

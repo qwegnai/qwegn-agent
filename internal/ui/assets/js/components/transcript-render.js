@@ -372,10 +372,11 @@ export function formatTurnStatusText(session, liveTurn, messages, questionsById)
       : session.params?.autopilot
         ? "Autopilot"
         : "Running";
-  const defaultMax = session.params?.autopilot || session.params?.goal_mode ? 100 : 25;
   const base = session.status === "awaiting_approval"
     ? (hasPendingQ ? "Awaiting input…" : "Awaiting approval…")
-    : `${modePrefix} (step ${session.step_count || 1}/${session.max_steps || defaultMax})…`;
+    : session.max_steps
+      ? `${modePrefix} (step ${session.step_count || 1}/${session.max_steps})…`
+      : `${modePrefix} (step ${session.step_count || 1})…`;
   return { base, elapsed, text: elapsed ? `${base} · ${elapsed}` : base };
 }
 

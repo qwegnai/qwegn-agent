@@ -60,11 +60,10 @@ func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal 
 		}
 		settings = m.settings.Get()
 		maxSteps, maxConsecErrors = refreshStepLimits(run, settings, explicitMaxSteps, maxSteps)
-		if step > maxSteps {
+		// maxSteps <= 0 means unbounded: an autonomous turn runs until the goal is
+		// complete or the repeated-tool-error circuit breaker pauses it.
+		if maxSteps > 0 && step > maxSteps {
 			m.finishCompleted(run, store.SessionPaused, store.PauseReasonMaxSteps, "max_steps", maxSteps, maxSteps, budget, lastUsage)
-			return
-		}
-		if m.checkAutopilotTimeBudget(run, step, maxSteps, budget, lastUsage) {
 			return
 		}
 		resetRunStep(run, step)

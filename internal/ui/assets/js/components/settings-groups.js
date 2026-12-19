@@ -29,7 +29,7 @@ const WEB_PROVIDER_OPTIONS = [
 ];
 
 const RUNTIME_SPECS = [
-  { key: "max_steps_per_turn", id: "agent-set-max-steps", errId: "agent-err-max-steps", label: "Max Steps / Turn (1–100)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "1", max: "100", step: "1" }, def: 25, min: 1, max: 100, int: true },
+  { key: "max_steps_per_turn", id: "agent-set-max-steps", errId: "agent-err-max-steps", label: "Max Steps / Turn (0 = unlimited)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "0", max: "100", step: "1" }, def: 0, min: 0, max: 100, int: true },
   { key: "max_consecutive_tool_errors", id: "agent-set-max-errors", errId: "agent-err-max-errors", label: "Max Consecutive Tool Errors (1–10)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "1", max: "10", step: "1" }, def: 3, min: 1, max: 10, int: true },
   { key: "compaction_threshold_ratio", id: "agent-set-compact-pct", errId: "agent-err-compact-pct", label: "Compaction Threshold (% 50–90)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "50", max: "90", step: "1" }, def: 75, min: 50, max: 90, int: true, ratio: true },
   { key: "tool_timeout_seconds", id: "agent-set-timeout", errId: "agent-err-timeout", label: "Tool Timeout (seconds 5–600)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "5", max: "600", step: "1" }, def: 60, min: 5, max: 600, int: true },

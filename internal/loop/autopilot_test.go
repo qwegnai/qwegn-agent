@@ -142,23 +142,28 @@ func TestResolveSessionAutopilotBounds(t *testing.T) {
 	t.Parallel()
 
 	def := loop.ResolveSessionAutopilot("")
-	if def.Enabled || def.MaxSteps != loop.DefaultAutopilotMaxSteps || def.MaxDuration != loop.DefaultAutopilotMaxMinutes*time.Minute {
-		t.Fatalf("unexpected default autopilot config: %+v", def)
+	if def.Enabled || def.MaxSteps != 0 {
+		t.Fatalf("unexpected default autopilot config (want unbounded): %+v", def)
 	}
 
-	clampedLow := loop.ResolveSessionAutopilot(`{"autopilot":true,"autopilot_max_steps":2,"autopilot_max_minutes":1}`)
-	if !clampedLow.Enabled || clampedLow.MaxSteps != loop.MinAutopilotMaxSteps || clampedLow.MaxDuration != time.Minute {
+	clampedLow := loop.ResolveSessionAutopilot(`{"autopilot":true,"autopilot_max_steps":2}`)
+	if !clampedLow.Enabled || clampedLow.MaxSteps != loop.MinAutopilotMaxSteps {
 		t.Fatalf("unexpected clamped-low config: %+v", clampedLow)
 	}
 
-	clampedHigh := loop.ResolveSessionAutopilot(`{"autopilot":true,"autopilot_max_steps":999,"autopilot_max_minutes":999}`)
-	if clampedHigh.MaxSteps != loop.MaxAutopilotMaxSteps || clampedHigh.MaxDuration != loop.MaxAutopilotMaxMinutes*time.Minute {
-		t.Fatalf("unexpected clamped-high config: %+v", clampedHigh)
+	unbounded := loop.ResolveSessionAutopilot(`{"autopilot":true,"autopilot_max_steps":0}`)
+	if !unbounded.Enabled || unbounded.MaxSteps != 0 {
+		t.Fatalf("expected explicit unbounded config, got: %+v", unbounded)
+	}
+
+	capped := loop.ResolveSessionAutopilot(`{"autopilot":true,"autopilot_max_steps":999}`)
+	if capped.MaxSteps != 999 {
+		t.Fatalf("expected explicit cap 999, got: %+v", capped)
 	}
 
 	cfg := config.DefaultSettings("")
-	if got := loop.ResolveEffectiveMaxSteps(`{"autopilot":true}`, cfg); got != loop.DefaultAutopilotMaxSteps {
-		t.Fatalf("expected %d effective max steps, got %d", loop.DefaultAutopilotMaxSteps, got)
+	if got := loop.ResolveEffectiveMaxSteps(`{"autopilot":true}`, cfg); got != 0 {
+		t.Fatalf("expected 0 (unbounded) effective max steps, got %d", got)
 	}
 	if got := loop.ResolveEffectiveMaxSteps(`{"autopilot":false}`, cfg); got != cfg.Ergonomic.MaxStepsPerTurn {
 		t.Fatalf("expected %d default max steps, got %d", cfg.Ergonomic.MaxStepsPerTurn, got)
@@ -462,28 +467,32 @@ checkSup:
 	}
 }
 
-func TestAutopilotWallClockBudgetAndReadOnlySafetyInvariant(t *testing.T) {
+func TestAutopilotNoTimeBudgetAndReadOnlySafetyInvariant(t *testing.T) {
 	t.Parallel()
 
 	var clockMu sync.Mutex
 	curTime := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
 	engTime := &fakeSupervisedEngine{
 		fakeEngine: &fakeEngine{
-			chatHandler: func(_ context.Context, _ int, _ engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
-				// Advance deterministic clock past 1-minute budget after first step.
+			chatHandler: func(_ context.Context, callNum int, _ engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+				// Advance deterministic clock far beyond any former time budget:
+				// Autopilot must never pause on wall-clock time, only finish on goal.
 				clockMu.Lock()
-				curTime = curTime.Add(90 * time.Second)
+				curTime = curTime.Add(60 * time.Minute)
 				clockMu.Unlock()
-				return onChunk(engine.ChatChunk{
-					ToolCallDeltas: []engine.ToolCallDelta{{
-						Index: 0, ID: "tc_1", Type: "function",
-						Function: engine.ToolCallFunction{
-							Name:      "search_files",
-							Arguments: `{"pattern":"*"}`,
-						},
-					}},
-					FinishReason: "tool_calls",
-				})
+				if callNum <= 2 {
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "tc_1", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "run_shell",
+								Arguments: `{"command":"echo ok"}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				}
+				return onChunk(engine.ChatChunk{TextDelta: "Finished after long run.", FinishReason: "stop"})
 			},
 		},
 	}
@@ -492,7 +501,7 @@ func TestAutopilotWallClockBudgetAndReadOnlySafetyInvariant(t *testing.T) {
 		t,
 		engTime,
 		config.ModeSandboxAuto,
-		`{"autopilot":true,"autopilot_max_minutes":1}`,
+		`{"autopilot":true}`,
 		loop.WithClock(func() time.Time {
 			clockMu.Lock()
 			defer clockMu.Unlock()
@@ -500,11 +509,11 @@ func TestAutopilotWallClockBudgetAndReadOnlySafetyInvariant(t *testing.T) {
 		}),
 	)
 	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "long task"}); err != nil {
-		t.Fatalf("StartTurn time budget: %v", err)
+		t.Fatalf("StartTurn unbounded: %v", err)
 	}
-	paused := waitForSessionStatus(t, h.st, h.sess.ID, store.SessionPaused)
-	if paused.PauseReason != store.PauseReasonMaxSteps {
-		t.Fatalf("expected PauseReasonMaxSteps on wall-clock timeout, got %q", paused.PauseReason)
+	done := waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+	if done.PauseReason != store.PauseReasonNone {
+		t.Fatalf("expected no time-budget pause, got %q", done.PauseReason)
 	}
 
 	// Read-only mode must still deny edit_file even when autopilot=true.

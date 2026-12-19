@@ -84,7 +84,7 @@ func TestSessionAutopilotParamsPatchAndValidation(t *testing.T) {
 	}
 
 	okResp := env.doReq(t, http.MethodPatch, "/v1/agent/sessions/"+sess.ID,
-		`{"params":{"autopilot":true,"autopilot_max_steps":60,"autopilot_max_minutes":15,"plan_mode":true,"plan_return_mode":"sandbox-auto","goal_mode":false,"reasoning_effort":"auto"}}`, nil)
+		`{"params":{"autopilot":true,"autopilot_max_steps":60,"plan_mode":true,"plan_return_mode":"sandbox-auto","goal_mode":false,"reasoning_effort":"auto"}}`, nil)
 	rawOK, err := io.ReadAll(okResp.Body)
 	_ = okResp.Body.Close()
 	if err != nil {
@@ -126,15 +126,12 @@ func TestSessionAutopilotParamsPatchAndValidation(t *testing.T) {
 		} `json:"session"`
 	}
 	_ = json.Unmarshal(rawGoal, &goalBody)
-	if goalBody.Session.MaxSteps != loop.DefaultAutopilotMaxSteps {
-		t.Fatalf("expected goal_mode max_steps=%d, got %d", loop.DefaultAutopilotMaxSteps, goalBody.Session.MaxSteps)
+	if goalBody.Session.MaxSteps != 0 {
+		t.Fatalf("expected goal_mode unbounded max_steps=0, got %d", goalBody.Session.MaxSteps)
 	}
 
 	for _, badBody := range []string{
 		`{"params":{"autopilot":true,"autopilot_max_steps":5}}`,
-		`{"params":{"autopilot":true,"autopilot_max_steps":500}}`,
-		`{"params":{"autopilot":true,"autopilot_max_minutes":0}}`,
-		`{"params":{"autopilot":true,"autopilot_max_minutes":500}}`,
 		`{"params":{"plan_mode":true,"plan_return_mode":"auto"}}`,
 		`{"params":{"plan_mode":true,"plan_return_mode":"bogus"}}`,
 	} {

@@ -13,11 +13,12 @@ import (
 )
 
 const (
-	maxDelegateTasks         = 8
-	maxDelegateGoalChars     = 4000
-	maxDelegateContextChars  = 8000
-	defaultDelegateMaxSteps  = 12
-	maxDelegateSteps         = 25
+	maxDelegateTasks        = 8
+	maxDelegateGoalChars    = 4000
+	maxDelegateContextChars = 8000
+	// defaultDelegateMaxSteps 0 means subagents run unbounded until their goal is
+	// complete (or the repeated-tool-error circuit breaker stops the child turn).
+	defaultDelegateMaxSteps  = 0
 	maxDelegateNodeKeyLength = 64
 )
 
@@ -49,7 +50,7 @@ func delegateTaskToolDef() engine.ToolDef {
 		Function: engine.ToolFunction{
 			Name:        "delegate_task",
 			Description: "Delegate isolated subagent tasks or a sequential/parallel DAG (research/coder/verifier) with optional isolated worktree clones, Radix KV fork, and JSON output_schema; or list, stop, continue, steer, merge, and discard subagents.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["spawn","list","stop","continue","steer","merge","discard"],"description":"Lifecycle action (default 'spawn')"},"group":{"type":"string","description":"Optional batch/group identifier for barrier join or filtering"},"wait":{"type":"boolean","description":"Wait synchronously until spawned tasks finish (default true)"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","required":["goal"],"properties":{"id":{"type":"string","description":"Unique node key within batch for depends_on edges"},"goal":{"type":"string","description":"Concrete objective and deliverable"},"context":{"type":"string","description":"Focused background facts passed to child"},"role":{"type":"string","enum":["research","coder","verifier"],"description":"research (default, read-only), verifier (read-only), or coder"},"depends_on":{"type":"array","items":{"type":"string"},"description":"Upstream task ids in this batch that must succeed first"},"max_steps":{"type":"integer","minimum":1,"maximum":25},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"inherit (shared read-only or sequential coder) or worktree (isolated CoW clone allowing parallel coders)"},"fork":{"type":"boolean","description":"Clone parent active conversation and CacheSalt to maximize Radix KV prefix reuse"},"output_schema":{"type":"object","description":"Optional JSON Schema enforced on child completion (with 1 bounded retry)"}},"additionalProperties":false}},"subagent_id":{"type":"string","description":"Target subagent run ID for stop, continue, steer, merge, or discard"},"message":{"type":"string","description":"Follow-up instruction for continue or live steer"},"force":{"type":"boolean","description":"Overwrite parent workspace conflicts during merge"}},"additionalProperties":false}`),
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["spawn","list","stop","continue","steer","merge","discard"],"description":"Lifecycle action (default 'spawn')"},"group":{"type":"string","description":"Optional batch/group identifier for barrier join or filtering"},"wait":{"type":"boolean","description":"Wait synchronously until spawned tasks finish (default true)"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","required":["goal"],"properties":{"id":{"type":"string","description":"Unique node key within batch for depends_on edges"},"goal":{"type":"string","description":"Concrete objective and deliverable"},"context":{"type":"string","description":"Focused background facts passed to child"},"role":{"type":"string","enum":["research","coder","verifier"],"description":"research (default, read-only), verifier (read-only), or coder"},"depends_on":{"type":"array","items":{"type":"string"},"description":"Upstream task ids in this batch that must succeed first"},"max_steps":{"type":"integer","minimum":0,"description":"Optional step cap for the child agent; 0 or omitted means unbounded (run until the goal is complete)"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"inherit (shared read-only or sequential coder) or worktree (isolated CoW clone allowing parallel coders)"},"fork":{"type":"boolean","description":"Clone parent active conversation and CacheSalt to maximize Radix KV prefix reuse"},"output_schema":{"type":"object","description":"Optional JSON Schema enforced on child completion (with 1 bounded retry)"}},"additionalProperties":false}},"subagent_id":{"type":"string","description":"Target subagent run ID for stop, continue, steer, merge, or discard"},"message":{"type":"string","description":"Follow-up instruction for continue or live steer"},"force":{"type":"boolean","description":"Overwrite parent workspace conflicts during merge"}},"additionalProperties":false}`),
 		},
 	}
 }
@@ -202,8 +203,6 @@ func normalizeOneTaskSpec(idx int, in delegateTaskInSpec, seen map[string]struct
 	steps := in.MaxSteps
 	if steps <= 0 {
 		steps = defaultDelegateMaxSteps
-	} else if steps > maxDelegateSteps {
-		steps = maxDelegateSteps
 	}
 
 	deps := dedupeNonEmptyStrings(in.DependsOn)

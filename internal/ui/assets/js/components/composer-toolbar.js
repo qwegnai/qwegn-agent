@@ -118,7 +118,7 @@ export async function toggleSessionAutopilot({ store, api, bridge, rootEl }) {
       ? "Autopilot disabled for this chat"
       : sess.approval_mode === "read-only"
         ? "Autopilot enabled (Read-Only mode — switch Mode to Sandbox Auto to allow edits & checks)"
-        : "Autopilot enabled (100 steps · 20m budget · verified & supervised)";
+        : "Autopilot enabled (unlimited steps & time · runs until goal complete · verified & supervised)";
     announce(rootEl, msg);
     bridge?.showToast?.(msg, false);
   } catch (err) {

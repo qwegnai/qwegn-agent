@@ -327,16 +327,15 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 type sessionParamsInput struct {
-	Temperature         *float64 `json:"temperature"`
-	ReasoningEffort     string   `json:"reasoning_effort"`
-	MaxTokens           *int     `json:"max_tokens,omitempty"`
-	WebEnabled          *bool    `json:"web_enabled,omitempty"`
-	Autopilot           *bool    `json:"autopilot,omitempty"`
-	AutopilotMaxSteps   *int     `json:"autopilot_max_steps,omitempty"`
-	AutopilotMaxMinutes *int     `json:"autopilot_max_minutes,omitempty"`
-	PlanMode            *bool    `json:"plan_mode,omitempty"`
-	PlanReturnMode      string   `json:"plan_return_mode,omitempty"`
-	GoalMode            *bool    `json:"goal_mode,omitempty"`
+	Temperature       *float64 `json:"temperature"`
+	ReasoningEffort   string   `json:"reasoning_effort"`
+	MaxTokens         *int     `json:"max_tokens,omitempty"`
+	WebEnabled        *bool    `json:"web_enabled,omitempty"`
+	Autopilot         *bool    `json:"autopilot,omitempty"`
+	AutopilotMaxSteps *int     `json:"autopilot_max_steps,omitempty"`
+	PlanMode          *bool    `json:"plan_mode,omitempty"`
+	PlanReturnMode    string   `json:"plan_return_mode,omitempty"`
+	GoalMode          *bool    `json:"goal_mode,omitempty"`
 }
 
 type createSessionRequest struct {
@@ -863,11 +862,8 @@ func validateSessionNumericParams(in *sessionParamsInput) error {
 	if in.MaxTokens != nil && (*in.MaxTokens < 1 || *in.MaxTokens > 131072) {
 		return errors.New("params.max_tokens must be between 1 and 131072")
 	}
-	if in.AutopilotMaxSteps != nil && (*in.AutopilotMaxSteps < loop.MinAutopilotMaxSteps || *in.AutopilotMaxSteps > loop.MaxAutopilotMaxSteps) {
-		return fmt.Errorf("params.autopilot_max_steps must be between %d and %d", loop.MinAutopilotMaxSteps, loop.MaxAutopilotMaxSteps)
-	}
-	if in.AutopilotMaxMinutes != nil && (*in.AutopilotMaxMinutes < loop.MinAutopilotMaxMinutes || *in.AutopilotMaxMinutes > loop.MaxAutopilotMaxMinutes) {
-		return fmt.Errorf("params.autopilot_max_minutes must be between %d and %d", loop.MinAutopilotMaxMinutes, loop.MaxAutopilotMaxMinutes)
+	if in.AutopilotMaxSteps != nil && *in.AutopilotMaxSteps != 0 && *in.AutopilotMaxSteps < loop.MinAutopilotMaxSteps {
+		return fmt.Errorf("params.autopilot_max_steps must be 0 (unbounded) or at least %d", loop.MinAutopilotMaxSteps)
 	}
 	return nil
 }

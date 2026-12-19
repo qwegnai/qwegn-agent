@@ -19,7 +19,9 @@ const (
 	// CurrentSettingsVersion is the supported on-disk settings.json schema version.
 	CurrentSettingsVersion = 1
 
-	DefaultMaxStepsPerTurn                = 25
+	// DefaultMaxStepsPerTurn is the default turn step cap; 0 means unbounded
+	// (the agent runs until the goal is complete or tool errors repeat).
+	DefaultMaxStepsPerTurn                = 0
 	DefaultMaxConsecutiveToolErrors       = 3
 	DefaultCompactionThresholdRatio       = 0.75
 	DefaultToolTimeoutSeconds             = 60
@@ -377,8 +379,8 @@ func validateErgonomicUIAndEnv(e ErgonomicSettings) error {
 }
 
 func validateErgonomicLimits(e ErgonomicSettings) error {
-	if e.MaxStepsPerTurn < 1 || e.MaxStepsPerTurn > 100 {
-		return fmt.Errorf("%w: max_steps_per_turn must be 1..100", ErrInvalidSetting)
+	if e.MaxStepsPerTurn < 0 || e.MaxStepsPerTurn > 100 {
+		return fmt.Errorf("%w: max_steps_per_turn must be 0 (unbounded) or 1..100", ErrInvalidSetting)
 	}
 	if e.MaxConsecutiveToolErrors < 1 || e.MaxConsecutiveToolErrors > 10 {
 		return fmt.Errorf("%w: max_consecutive_tool_errors must be 1..10", ErrInvalidSetting)

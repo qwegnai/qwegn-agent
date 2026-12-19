@@ -351,11 +351,11 @@ export function createAgentStore() {
         state.liveTurn = null;
         state.lastTurnCompletedAt = data.ts || new Date().toISOString();
         if (state.activeSession) {
-          const isPaused = data.finish_reason === "max_steps" || data.finish_reason === "repeated_tool_errors" || data.finish_reason === "autopilot_timeout" || data.finish_reason === "autopilot_escalated" || data.finish_reason === "autopilot_compaction_limit";
+          const isPaused = data.finish_reason === "max_steps" || data.finish_reason === "repeated_tool_errors" || data.finish_reason === "autopilot_escalated" || data.finish_reason === "autopilot_compaction_limit";
           state.activeSession = {
             ...state.activeSession,
             status: isPaused ? "paused" : data.finish_reason === "error" ? "error" : "idle",
-            pause_reason: isPaused ? (data.finish_reason === "max_steps" || data.finish_reason === "autopilot_timeout" || data.finish_reason === "autopilot_compaction_limit" ? "max_steps" : "repeated_tool_errors") : null,
+            pause_reason: isPaused ? (data.finish_reason === "max_steps" || data.finish_reason === "autopilot_compaction_limit" ? "max_steps" : "repeated_tool_errors") : null,
             pause_detail: isPaused ? (data.pause_detail || null) : null,
             step_count: data.step_count ?? state.activeSession.step_count,
           };

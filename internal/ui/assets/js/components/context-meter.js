@@ -268,8 +268,7 @@ export function createContextMeter(container, store, api, bridge, callbacks) {
         pausedTextEl.textContent = "Paused after consecutive identical tool errors.";
       } else {
         const steps = session.step_count ?? 0;
-        const maxSteps = session.max_steps ?? (session.params?.autopilot ? 100 : 25);
-        pausedTextEl.textContent = `Paused after reaching ${steps}/${maxSteps} tool steps.`;
+        pausedTextEl.textContent = `Paused after reaching ${steps} tool steps.`;
       }
       continueBtn.setAttribute("aria-disabled", continuing ? "true" : "false");
     }
