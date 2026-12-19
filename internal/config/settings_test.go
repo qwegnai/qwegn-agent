@@ -95,6 +95,23 @@ func TestDecodeSettingsPatch(t *testing.T) {
 		}
 	})
 
+	t.Run("allow_full_access is the only PATCH-able locked key", func(t *testing.T) {
+		t.Parallel()
+
+		patch, err := DecodeSettingsPatch([]byte(`{"allow_full_access": true}`))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if patch.AllowFullAccess == nil || !*patch.AllowFullAccess {
+			t.Fatalf("expected AllowFullAccess=true, got %+v", patch)
+		}
+
+		// Nested locked objects stay rejected even when they only carry allow_full_access.
+		if _, err := DecodeSettingsPatch([]byte(`{"locked": {"allow_full_access": true}}`)); !errors.Is(err, ErrLockedSetting) {
+			t.Errorf("nested locked patch err = %v, want ErrLockedSetting", err)
+		}
+	})
+
 	t.Run("unknown fields and trailing JSON rejected", func(t *testing.T) {
 		t.Parallel()
 

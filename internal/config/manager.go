@@ -136,9 +136,8 @@ func (m *Manager) PatchErgonomic(ctx context.Context, patch SettingsPatch) (Sett
 	if patch.DefaultApprovalMode != nil && *patch.DefaultApprovalMode == ModeAuto {
 		return Settings{}, fmt.Errorf("%w: default_approval_mode=auto requires disk opt-in", ErrLockedSetting)
 	}
-	if patch.DefaultApprovalMode != nil && *patch.DefaultApprovalMode == ModeFullAccess {
-		return Settings{}, fmt.Errorf("%w: default_approval_mode=full-access requires disk opt-in", ErrLockedSetting)
-	}
+	// default_approval_mode=full-access is gated by ValidateErgonomic against the
+	// patch-merged locked keys below (disk opt-in, possibly unlocked by the same patch).
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -152,15 +151,22 @@ func (m *Manager) PatchErgonomic(ctx context.Context, patch SettingsPatch) (Sett
 
 	merged := applyErgonomicPatch(base.Ergonomic, patch)
 
-	if err := ValidateErgonomic(merged, base.Locked); err != nil {
+	// Apply locked-key overrides from the patch before validating, so an atomic
+	// {"allow_full_access":true,"default_approval_mode":"full-access"} patch sees
+	// the unlocked key.
+	next := cloneSettings(base)
+	next.Ergonomic = merged
+	if patch.AllowFullAccess != nil {
+		next.Locked.AllowFullAccess = *patch.AllowFullAccess
+	}
+
+	if err := ValidateErgonomic(merged, next.Locked); err != nil {
 		return Settings{}, err
 	}
-	if err := ValidateLocked(base.Locked); err != nil {
+	if err := ValidateLocked(next.Locked); err != nil {
 		return Settings{}, err
 	}
 
-	next := cloneSettings(base)
-	next.Ergonomic = merged
 	next.UpdatedAt = m.now().UTC()
 	if err := m.writeAtomic(next); err != nil {
 		return Settings{}, err

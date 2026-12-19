@@ -96,7 +96,7 @@ export function formatLockedValue(key, value) {
   return JSON.stringify(value);
 }
 
-export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, onDirtyChange, onSandboxBlocked }) {
+export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, onDirtyChange, onSandboxBlocked, onRequestFullAccessConfirm }) {
   const layoutCards = [
     ["agent-layout-kw", "knowledge_work", "Knowledge Work", "Simplified interface for research, writing, and everyday tasks."],
     ["agent-layout-se", "software_engineering", "Software Engineering", "Full interface for coding, developer tools, and managing agents."],
@@ -138,6 +138,8 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
   let sandboxLocked = true;
   let sandboxLockReason = "Decision Model is not loaded. Seatbelt remains enforced.";
   const sandboxSwitch = createSwitchInput("agent-set-sandbox-enabled", "agent-sandbox-lock-reason");
+  const fullAccessSwitch = createSwitchInput("agent-set-full-access", "agent-full-access-note");
+  let fullAccessConfirmed = false;
   const sandboxReasonText = h("p", { id: "agent-sandbox-lock-reason", className: "agent-sandbox-lock-text" });
   const loadDecisionBtn = h("button", {
     id: "agent-sandbox-load-model-btn",
@@ -236,6 +238,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
       autoNoteEl,
       h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("label", { for: "agent-set-approval-mode", className: "agent-setting-row-title", text: "This computer" }), h("span", { className: "agent-setting-row-desc", text: "Default action posture for new local chats." })), modeSelect),
       h("label", { for: "agent-set-sandbox-enabled", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Enforce Seatbelt Sandbox" }), h("span", { className: "agent-setting-row-desc", text: "Default every chat to the sandbox. Turn off to start new chats in Host Mode (outside Seatbelt), always screened by the Decision Model." })), sandboxSwitch),
+      h("label", { for: "agent-set-full-access", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Full Access (Unsandboxed)" }), h("span", { id: "agent-full-access-note", className: "agent-setting-row-desc", text: "Disk policy key locked.allow_full_access. Unlocking it allows Full Access sessions to run commands outside Seatbelt with no Decision Model rails. Destructive commands still require approval; red-lines stay enforced." })), fullAccessSwitch),
       sandboxBannerWrap,
       h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("label", { for: "agent-set-remote-mode", className: "agent-setting-row-title", text: "Remote" }), h("span", { id: "agent-remote-note", className: "agent-setting-row-desc", text: "Blocked (403 REMOTE_FORBIDDEN); local loopback/UDS only." })), remoteSelect),
       advancedDetails
@@ -284,6 +287,32 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
     onDirtyChange();
   });
 
+  fullAccessSwitch.addEventListener("change", () => {
+    if (!fullAccessSwitch.checked) {
+      fullAccessConfirmed = true;
+      // Re-locking while full-access is the disk default would fail validation;
+      // downgrade the default-mode select so the save carries a coherent patch.
+      if (modeSelect.value === "full-access") modeSelect.value = "sandbox-auto";
+      onDirtyChange();
+      return;
+    }
+    if (fullAccessConfirmed) {
+      onDirtyChange();
+      return;
+    }
+    // Turning Full Access ON is a security escalation: require explicit confirmation.
+    onRequestFullAccessConfirm?.(
+      () => {
+        fullAccessConfirmed = true;
+        onDirtyChange();
+      },
+      () => {
+        fullAccessSwitch.checked = false;
+        onDirtyChange();
+      }
+    );
+  });
+
   let lastCapState = null;
   function syncSandboxBannerText(capState, effectiveChecked) {
     lastCapState = capState;
@@ -325,14 +354,20 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
     // disabled unless it is already active from disk, and explain the opt-in.
     const fullAccessOpt = modeSelect.querySelector('option[value="full-access"]');
     if (fullAccessOpt) {
-      fullAccessOpt.disabled = erg.default_approval_mode !== "full-access";
-      fullAccessOpt.title = "Set locked.allow_full_access=true in ~/.qwg/agent/settings.json, then set default_approval_mode=full-access there too.";
+      const faUnlocked = locked.allow_full_access === true;
+      fullAccessOpt.disabled = !faUnlocked && erg.default_approval_mode !== "full-access";
+      fullAccessOpt.title = faUnlocked
+        ? "Unlocked on disk (locked.allow_full_access=true)."
+        : "Unlock it with the Full Access toggle above, or set locked.allow_full_access=true in ~/.qwg/agent/settings.json.";
     }
     if (modeSelect.value === "full-access" && fullAccessOpt && fullAccessOpt.disabled) modeSelect.value = "sandbox-auto";
 
     const checked = !cap.override_allowed || erg.sandbox_enabled !== false;
     sandboxSwitch.checked = checked;
     syncSandboxBannerText(cap, checked);
+
+    fullAccessSwitch.checked = locked.allow_full_access === true;
+    fullAccessConfirmed = fullAccessSwitch.checked;
 
     const webAllowed = locked.allow_web_tools !== false;
     webLockedNoteEl.hidden = webAllowed;
@@ -367,7 +402,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
     replaceContent(lockedListEl, dlNodes);
   }
 
-  function readPatch(orig) {
+  function readPatch(orig, lockedOrig = {}) {
     const patch = {};
     const layout = layoutCards.find((c) => c.input.checked)?.input.value;
     if (layout && layout !== (orig.interface_layout || "software_engineering")) patch.interface_layout = layout;
@@ -381,6 +416,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
     if (!sandboxLocked && sandboxSwitch.checked !== (orig.sandbox_enabled !== false)) {
       patch.sandbox_enabled = sandboxSwitch.checked;
     }
+    if (fullAccessSwitch.checked !== Boolean(lockedOrig.allow_full_access)) patch.allow_full_access = fullAccessSwitch.checked;
     if (defaultWebInput.checked !== Boolean(orig.default_web_tools)) patch.default_web_tools = defaultWebInput.checked;
     if (webProviderSelect.value !== (orig.web_search_provider || "auto")) patch.web_search_provider = webProviderSelect.value;
     for (const [key, { spec, input }] of fields.entries()) {

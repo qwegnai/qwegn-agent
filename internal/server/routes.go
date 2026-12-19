@@ -210,6 +210,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	prevFullAccess := s.settings.Get().Locked.AllowFullAccess
 	updated, err := s.settings.PatchErgonomic(r.Context(), patch)
 	if err != nil {
 		if errors.Is(err, config.ErrLockedSetting) {
@@ -218,6 +219,11 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
 		return
+	}
+	if patch.AllowFullAccess != nil && *patch.AllowFullAccess != prevFullAccess {
+		// Audit trail: allow_full_access is the only PATCH-able locked key and it
+		// unlocks unsandboxed execution, so every flip is logged.
+		s.logger.Warn("allow_full_access toggled via settings API", "from", prevFullAccess, "to", *patch.AllowFullAccess)
 	}
 	probeCtx, cancel := context.WithTimeout(r.Context(), healthProbeTimeout)
 	defer cancel()

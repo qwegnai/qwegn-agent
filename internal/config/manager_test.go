@@ -117,6 +117,76 @@ func TestManager_InitPatchAndPreserveDiskLockedEdits(t *testing.T) {
 	}
 }
 
+func TestManager_PatchAllowFullAccessToggle(t *testing.T) {
+	t.Parallel()
+
+	mgr, err := NewManager(filepath.Join(t.TempDir(), "agent-data"))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if mgr.Get().Locked.AllowFullAccess {
+		t.Fatalf("allow_full_access must default to false")
+	}
+
+	// Toggling the key via patch persists to disk and returns the updated snapshot.
+	unlocked := true
+	patched, err := mgr.PatchErgonomic(t.Context(), SettingsPatch{AllowFullAccess: &unlocked})
+	if err != nil {
+		t.Fatalf("PatchErgonomic(allow_full_access=true): %v", err)
+	}
+	if !patched.Locked.AllowFullAccess {
+		t.Fatalf("expected Locked.AllowFullAccess=true, got %+v", patched.Locked)
+	}
+	raw, err := os.ReadFile(mgr.Path())
+	if err != nil {
+		t.Fatalf("read settings.json: %v", err)
+	}
+	var onDisk map[string]any
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	lockedMap, _ := onDisk["locked"].(map[string]any)
+	if lockedMap["allow_full_access"] != true {
+		t.Fatalf("allow_full_access not persisted to disk: %+v", onDisk["locked"])
+	}
+
+	// With the key unlocked, the full-access default mode is accepted.
+	fullAccess := ModeFullAccess
+	patched, err = mgr.PatchErgonomic(t.Context(), SettingsPatch{DefaultApprovalMode: &fullAccess})
+	if err != nil {
+		t.Fatalf("PatchErgonomic(full-access after unlock): %v", err)
+	}
+	if patched.Ergonomic.DefaultApprovalMode != ModeFullAccess {
+		t.Fatalf("expected full-access default, got %q", patched.Ergonomic.DefaultApprovalMode)
+	}
+
+	// An atomic unlock+full-access patch on a fresh manager also succeeds.
+	mgr2, err := NewManager(filepath.Join(t.TempDir(), "agent-data2"))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if _, err := mgr2.PatchErgonomic(t.Context(), SettingsPatch{AllowFullAccess: &unlocked, DefaultApprovalMode: &fullAccess}); err != nil {
+		t.Fatalf("atomic allow_full_access+full-access patch: %v", err)
+	}
+
+	// Re-locking a fresh manager (default mode untouched) persists false again.
+	mgr3, err := NewManager(filepath.Join(t.TempDir(), "agent-data3"))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if _, err := mgr3.PatchErgonomic(t.Context(), SettingsPatch{AllowFullAccess: &unlocked}); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+	locked := false
+	relocked, err := mgr3.PatchErgonomic(t.Context(), SettingsPatch{AllowFullAccess: &locked})
+	if err != nil {
+		t.Fatalf("re-lock: %v", err)
+	}
+	if relocked.Locked.AllowFullAccess {
+		t.Fatalf("expected AllowFullAccess=false after re-lock")
+	}
+}
+
 func TestManager_PatchUnrelatedErgonomicFieldWhileDiskAutoModeActive(t *testing.T) {
 	t.Parallel()
 

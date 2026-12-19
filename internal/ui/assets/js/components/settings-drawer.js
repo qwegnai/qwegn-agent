@@ -11,6 +11,8 @@ import { buildMainSettingsGroups } from "./settings-groups.js";
 import { createSettingsSubviews } from "./settings-subviews.js";
 
 export function createSettingsDrawer(container, store, api, bridge, callbacks) {
+  let fullAccessConfirmOnConfirm = null;
+  let fullAccessConfirmOnCancel = null;
   let snapshot = null;
   let isDirty = false;
   let saving = false;
@@ -107,6 +109,12 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
       formErrorEl.textContent = reason;
       announceLocal(reason, "assertive");
     },
+    onRequestFullAccessConfirm: (onConfirm, onCancel) => {
+      fullAccessConfirmOnConfirm = onConfirm;
+      fullAccessConfirmOnCancel = onCancel;
+      fullAccessConfirmDialog.returnValue = "";
+      fullAccessConfirmDialog.showModal();
+    },
   });
 
   const mainViewEl = h("div", { id: "agent-settings-main-view", className: "agent-settings-view", dataset: { active: "true" } }, ...mainGroups.groups);
@@ -143,6 +151,33 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
 
   container.replaceChildren(dialogEl);
   bindInterestTriggers(dialogEl);
+
+  // Full Access escalation confirmation (nested modal inside the drawer dialog).
+  const fullAccessConfirmDialog = h(
+    "dialog",
+    {
+      id: "agent-confirm-full-access",
+      className: "agent-dialog agent-confirm-full-access-dialog",
+      closedby: "closerequest",
+      "aria-labelledby": "agent-confirm-full-access-title",
+    },
+    h("h1", { id: "agent-confirm-full-access-title", className: "agent-modal-title", text: "Enable Full Access?" }),
+    h("p", {
+      className: "agent-modal-body",
+      text: "This unlocks the disk policy key locked.allow_full_access. Full Access sessions run commands outside Seatbelt with no Decision Model rails. Destructive commands (rm -rf, git push, sudo) still raise approval cards, and hard red-lines stay enforced. Any local process can change this key through the settings API.",
+    }),
+    h(
+      "form",
+      { method: "dialog", className: "agent-modal-foot" },
+      h("button", { type: "submit", value: "cancel", className: "btn btn-sm", autofocus: true, text: "Cancel" }),
+      h("button", { type: "submit", value: "confirm", className: "btn btn-danger btn-sm", text: "Enable Full Access" })
+    )
+  );
+  dialogEl.appendChild(fullAccessConfirmDialog);
+  fullAccessConfirmDialog.addEventListener("close", () => {
+    if (fullAccessConfirmDialog.returnValue === "confirm") fullAccessConfirmOnConfirm?.();
+    else fullAccessConfirmOnCancel?.();
+  });
 
   const probePopover = document.createElement("div");
   probePopover.popover = "hint";
@@ -194,7 +229,7 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
 
   function buildChangedPatch() {
     if (!snapshot?.ergonomic) return {};
-    const patch = mainGroups.readPatch(snapshot.ergonomic);
+    const patch = mainGroups.readPatch(snapshot.ergonomic, snapshot.locked || {});
     if (Object.keys(envDelta.set).length > 0) patch.shell_env_vars_set = envDelta.set;
     if (envDelta.del.length > 0) patch.shell_env_vars_delete = envDelta.del;
     return patch;

@@ -247,7 +247,7 @@ const (
     ModeAsk         ApprovalMode = "ask"
     ModeSandboxAuto ApprovalMode = "sandbox-auto"
     ModeAuto        ApprovalMode = "auto" // Disk/CLI opt-in only; rejected by HTTP PATCH.
-    ModeFullAccess  ApprovalMode = "full-access" // Disk opt-in only (locked.allow_full_access); forces Host scope, skips Decision rails.
+    ModeFullAccess  ApprovalMode = "full-access" // Opt-in via locked.allow_full_access (disk edit or confirmed Web UI toggle); forces Host scope, skips Decision rails.
 )
 
 func (m ApprovalMode) Valid() bool
@@ -274,7 +274,7 @@ type ToolRules struct {
 type LockedSettings struct {
     EngineURL             string    `json:"engine_url"`              // Loopback only
     AllowAutoMode         bool      `json:"allow_auto_mode"`         // Must be true on disk to use ModeAuto
-    AllowFullAccess       bool      `json:"allow_full_access"`       // Must be true on disk to use ModeFullAccess (spec 06)
+    AllowFullAccess       bool      `json:"allow_full_access"`       // Must be true (disk edit or confirmed Web UI toggle) to use ModeFullAccess (spec 06)
     ShellEnvAllowlist     []string  `json:"shell_env_allowlist"`     // Explicit host env keys passed into Seatbelt
     ToolRules             ToolRules `json:"tool_rules"`
     AllowedWorkspaceRoots []string  `json:"allowed_workspace_roots"` // Optional allowlist beyond safe-root denylist

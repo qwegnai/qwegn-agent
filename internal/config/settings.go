@@ -214,8 +214,12 @@ type SettingsPatch struct {
 	DefaultQueueMode         *string           `json:"default_queue_mode,omitempty"`
 	ComposerSendKey          *string           `json:"composer_send_key,omitempty"`
 	SandboxEnabled           *bool             `json:"sandbox_enabled,omitempty"`
-	ShellEnvVarsSet          map[string]string `json:"shell_env_vars_set,omitempty"`
-	ShellEnvVarsDelete       []string          `json:"shell_env_vars_delete,omitempty"`
+	// AllowFullAccess maps to the disk policy key locked.allow_full_access. It is
+	// the only locked key intentionally PATCH-able (Web UI toggle with an explicit
+	// confirmation dialog); the server audit-logs every change.
+	AllowFullAccess    *bool             `json:"allow_full_access,omitempty"`
+	ShellEnvVarsSet    map[string]string `json:"shell_env_vars_set,omitempty"`
+	ShellEnvVarsDelete []string          `json:"shell_env_vars_delete,omitempty"`
 }
 
 // LockedKeys returns a defensive copy of the disk-locked setting key names.

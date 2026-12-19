@@ -29,18 +29,22 @@ destructive-operation sniff.
 ### 2.1 New approval mode
 
 * `ModeFullAccess = "full-access"` (`internal/config/settings.go`).
-* Disk opt-in only: `locked.allow_full_access=true` (default false).
-* HTTP `PATCH /v1/agent/settings` rejects `default_approval_mode=full-access`
-  (403 `SETTING_LOCKED`), mirroring `auto`; `ValidateErgonomic` rejects it on disk
-  loads without the locked key.
+* Opt-in only: `locked.allow_full_access=true` (default false), set either by a
+  disk edit or by the Agent Settings drawer toggle — the only PATCH-able locked
+  key; the UI requires an explicit confirmation modal and the server audit-logs
+  every flip (`allow_full_access toggled via settings API`).
+* HTTP `PATCH /v1/agent/settings` accepts `default_approval_mode=full-access`
+  only when `locked.allow_full_access=true` is already on disk or unlocked by
+  the same patch; otherwise 403 `SETTING_LOCKED`. `ValidateErgonomic` enforces
+  the gate on disk loads without the locked key.
 * Session creation/PATCH `approval_mode=full-access` is rejected with 403
   `SETTING_LOCKED` unless `locked.allow_full_access=true`
   (`validateApprovalModeInput`).
 * The evaluator fails closed: without the disk key, `full-access` degrades to
   `ask` (`resolveModeWithLocks`).
 * `IsUIAllowed()` stays false (like `auto`); the settings select shows the option
-  disabled with a title explaining the disk opt-in unless it is already active
-  from disk.
+  enabled once `locked.allow_full_access=true` (disk edit or confirmed drawer
+  toggle), otherwise disabled with a title explaining the opt-in.
 * The status-bar session mode selector (`#agent-mode-select`) also lists
   "Full Access", disabled unless `locked.allow_full_access=true` is on disk;
   if the disk key is removed mid-session the selector displays the effective
@@ -79,8 +83,9 @@ parallel tool batches behave identically.
 
 * **Unscreened execution:** non-destructive commands run with the user's full host
   privileges and no model review. Accepted because it requires an explicit
-  two-key disk opt-in (`locked.allow_full_access=true` + the session choosing the
-  mode) and the destructive sniff covers irreversible operations.
+  two-key opt-in (`locked.allow_full_access=true` — set on disk or via the
+  confirmed drawer toggle — plus the session choosing the mode) and the
+  destructive sniff covers irreversible operations.
 * **Sniff reuse:** the destructive set is the Autopilot high-risk regex list
   (`internal/policy/autopilot_policy.go`), keeping one curated definition; extending
   it affects both Autopilot and Full Access.
@@ -94,6 +99,8 @@ parallel tool batches behave identically.
   allow with zero guard calls, destructive sniff Ask (git push, rm .git), red-line
   Deny, ask-rule precedence, host-disk-lock fail-closed, EvaluateBatch parity.
 * `internal/config`: `ValidateErgonomic` full-access gating (locked/unlocked),
-  `PatchErgonomic` rejects `default_approval_mode=full-access` (disk opt-in only).
+  `PatchErgonomic` gates `default_approval_mode=full-access` on the unlocked key
+  (disk or same-patch atomic unlock), and the `allow_full_access` toggle
+  persists to disk (`TestManager_PatchAllowFullAccessToggle`).
 * `internal/server`: settings PATCH 403 for full-access; session creation 403
   (`TestCreateSession_FullAccessLockedRejected`).

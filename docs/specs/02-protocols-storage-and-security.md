@@ -45,7 +45,7 @@ Matches Qwegn's OpenAI-compatible `{"error": {...}}` envelope (`QWHttpServer+Rou
 | `401` | `authentication_error` | `UNAUTHORIZED` | Missing/invalid UDS `agent_token`, standalone token, or `QWServer` `apiKey` |
 | `403` | `permission_error` | `REMOTE_FORBIDDEN` | Non-loopback TCP peer (UI enters `403-remote` state) |
 | `403` | `permission_error` | `ORIGIN_FORBIDDEN` | Failed `Host`, exact-port `Origin`, or `Sec-Fetch-Site` gate |
-| `403` | `permission_error` | `SETTING_LOCKED` | `PATCH /v1/agent/settings` includes a disk-locked key or `auto` mode |
+| `403` | `permission_error` | `SETTING_LOCKED` | `PATCH /v1/agent/settings` includes a disk-locked key (except `allow_full_access`) or `auto` mode |
 | `403` | `permission_error` | `WORKSPACE_DENIED` | Workspace violates safe-root denylist or `allowed_workspace_roots` |
 | `404` | `not_found_error` | `SESSION_NOT_FOUND`, `TOOL_RUN_NOT_FOUND`, `APPROVAL_NOT_FOUND`, `BLOB_NOT_FOUND`, `ROUTE_NOT_FOUND` | Unknown resource |
 | `409` | `conflict_error` | `SESSION_BUSY` | New turn, compaction, undo, or workspace change while `running`/`awaiting_approval` |
@@ -167,7 +167,7 @@ Matches Qwegn's OpenAI-compatible `{"error": {...}}` envelope (`QWHttpServer+Rou
 }
 ```
 
-`PATCH /v1/agent/settings` accepts a flat JSON object containing **only** keys from `ergonomic` (partial merge; omitted keys stay unchanged). `default_temperature` is tri-state: omitted keeps current value, explicit `null` clears back to engine default, float `0.0..2.0` sets override. Sending `"default_approval_mode": "auto"` or any key in `locked_keys` fails with `403 SETTING_LOCKED`.
+`PATCH /v1/agent/settings` accepts a flat JSON object containing **only** keys from `ergonomic` (partial merge; omitted keys stay unchanged). `default_temperature` is tri-state: omitted keeps current value, explicit `null` clears back to engine default, float `0.0..2.0` sets override. Sending `"default_approval_mode": "auto"` or any key in `locked_keys` fails with `403 SETTING_LOCKED`. **Exception:** `allow_full_access` (the `locked` key with a Web UI toggle) is accepted as a flat patch key and maps to `locked.allow_full_access`; the drawer requires an explicit confirmation modal and the server audit-logs every flip. `default_approval_mode=full-access` is accepted only when that key is unlocked on disk or by the same patch.
 
 #### `POST /v1/agent/workspaces/validate`
 
