@@ -134,9 +134,18 @@ export function createContextMeter(container, store, api, bridge, callbacks) {
   container.replaceChildren(stripEl);
 
   const onCompactClick = async () => {
-    if (compactBtn.getAttribute("aria-disabled") === "true" || compactingLocally) return;
+    if (compactingLocally || store.getState().compacting) {
+      bridge?.showToast?.("Compaction already in progress.", false);
+      return;
+    }
     const session = store.getState().activeSession;
     if (!session) return;
+    if (compactBtn.getAttribute("aria-disabled") === "true") {
+      const msg = "Compact Now is unavailable while a turn is running or awaiting approval.";
+      bridge?.showToast?.(msg, false);
+      announce(callbacks.rootEl, msg);
+      return;
+    }
 
     compactingLocally = true;
     compactBtn.setAttribute("aria-disabled", "true");
@@ -144,9 +153,15 @@ export function createContextMeter(container, store, api, bridge, callbacks) {
     try {
       const res = await api.compactSession(session.id);
       store.applyCompactionResult(res);
-      const before = formatTokens(res?.prompt_tokens_before || 0, bridge);
-      const after = formatTokens(res?.prompt_tokens_after || 0, bridge);
-      announce(callbacks.rootEl, `Context compacted from ${before} to ${after} tokens`);
+      if (res?.noop) {
+        const msg = "Nothing to compact — no additional token savings available.";
+        bridge?.showToast?.(msg, false);
+        announce(callbacks.rootEl, msg);
+      } else {
+        const before = formatTokens(res?.prompt_tokens_before || 0, bridge);
+        const after = formatTokens(res?.prompt_tokens_after || 0, bridge);
+        announce(callbacks.rootEl, `Context compacted from ${before} to ${after} tokens`);
+      }
     } catch (err) {
       const msg = err?.message || "Compaction failed.";
       bridge?.showToast?.(msg, true);

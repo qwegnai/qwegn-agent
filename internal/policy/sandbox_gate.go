@@ -12,15 +12,22 @@ import (
 )
 
 const (
-	// UnsandboxedActingRail is the stricter qwg_guard confidence bar required
-	// before a command may execute outside macOS Seatbelt.
-	UnsandboxedActingRail = 0.85
+	// HostActingRail is the stricter qwg_guard confidence bar required
+	// before a command may execute outside macOS Seatbelt (Host Mode).
+	HostActingRail = 0.85
 
 	SandboxFallbackNoDecision       = "SANDBOX_ENFORCED_NO_DECISION_MODEL"
 	SandboxFallbackDiskLocked       = "DISK_POLICY_LOCKED"
 	SandboxFallbackEngineDown       = "ENGINE_UNREACHABLE"
 	SandboxFallbackDecisionUnloaded = "DECISION_MODEL_NOT_LOADED"
 	SandboxFallbackLowConfidence    = "SANDBOX_ENFORCED_LOW_CONFIDENCE"
+
+	// HostApprovalRequired marks an approval card whose Approve action runs the
+	// call outside Seatbelt (Host Mode) instead of silently downgrading to Seatbelt.
+	HostApprovalRequired = "HOST_APPROVAL_REQUIRED"
+	// HostScreenUnavailable marks a Host Mode request that failed closed because
+	// the Decision Sidecar is unloaded, degraded, or unreachable.
+	HostScreenUnavailable = "HOST_SCREEN_UNAVAILABLE"
 
 	decisionStatusProbeTimeout = 1500 * time.Millisecond
 )
@@ -108,14 +115,19 @@ func (e *Evaluator) isDecisionLoaded(ctx context.Context) bool {
 	return err == nil && ds.Loaded
 }
 
-func applySandboxGateToResult(res *EvalResult, wantsUnsandboxed, diskBlocked bool, rail float64) {
-	res.AllowUnsandboxed = false
-	if !wantsUnsandboxed {
+// applySandboxGateToResult decides whether a host-scope request may run outside
+// Seatbelt. Auto-allow requires a live Decision Model verdict at or above the rail
+// with no red-line; everything else falls back to Seatbelt and (unless the caller
+// marks the result as a host approval card) stays inside the sandbox.
+func applySandboxGateToResult(res *EvalResult, wantsHost, diskBlocked bool, rail float64) {
+	res.AllowHostExec = false
+	res.HostApprovalRequired = false
+	if !wantsHost {
 		return
 	}
 	if diskBlocked {
 		res.SandboxFallbackCode = SandboxFallbackDiskLocked
-		res.SandboxFallbackReason = "Unsandboxed execution is locked off on disk (locked.allow_unsandboxed_exec=false); Seatbelt remains enforced."
+		res.SandboxFallbackReason = "Host Mode is locked off on disk (locked.allow_unsandboxed_exec=false); Seatbelt remains enforced."
 		return
 	}
 	if res.GuardDegraded {
@@ -124,11 +136,16 @@ func applySandboxGateToResult(res *EvalResult, wantsUnsandboxed, diskBlocked boo
 		return
 	}
 	if res.GuardVerdict == "allow" && res.GuardConfidence >= rail && !res.GuardRedLine {
-		res.AllowUnsandboxed = true
+		res.AllowHostExec = true
 		return
 	}
 	res.SandboxFallbackCode = SandboxFallbackLowConfidence
-	res.SandboxFallbackReason = fmt.Sprintf("Decision Model confidence %.2f did not clear %.2f unsandboxed rail; keeping Seatbelt enforced.", res.GuardConfidence, rail)
+	res.SandboxFallbackReason = fmt.Sprintf("Decision Model confidence %.2f did not clear %.2f Host Mode rail; approving this card runs the action outside Seatbelt.", res.GuardConfidence, rail)
+	// A confirm verdict is not a deny: surface it as an explicit Host approval so an
+	// Approve click is honored instead of silently downgrading back to Seatbelt.
+	if res.GuardVerdict != "deny" && !res.GuardRedLine {
+		res.HostApprovalRequired = true
+	}
 }
 
 func isExternalMCPTool(toolName string) bool {

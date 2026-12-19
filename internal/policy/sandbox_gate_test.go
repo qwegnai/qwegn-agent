@@ -64,15 +64,15 @@ func TestEvaluator_DecisionModelSandboxGate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Evaluate: %v", err)
 		}
-		if res.AllowUnsandboxed {
-			t.Fatalf("expected AllowUnsandboxed=false when sidecar degraded")
+		if res.AllowHostExec {
+			t.Fatalf("expected AllowHostExec=false when sidecar degraded")
 		}
 		if res.SandboxFallbackCode != SandboxFallbackNoDecision {
 			t.Fatalf("SandboxFallbackCode = %q, want %q", res.SandboxFallbackCode, SandboxFallbackNoDecision)
 		}
 	})
 
-	t.Run("requires 0.85 confidence rail before allowing unsandboxed", func(t *testing.T) {
+	t.Run("requires 0.85 confidence rail before allowing host execution", func(t *testing.T) {
 		t.Parallel()
 		lowGuard := &stubGuard{resp: engine.GuardResponse{Decision: "allow", Confidence: 0.80, ModelDecision: &allow}}
 		evalLow, _ := NewEvaluator(stubSettings{s: base}, lowGuard)
@@ -81,8 +81,8 @@ func TestEvaluator_DecisionModelSandboxGate(t *testing.T) {
 			ToolName: "run_shell",
 			Command:  "git status",
 		})
-		if err != nil || resLow.AllowUnsandboxed || lowGuard.calls != 1 {
-			t.Fatalf("expected fast-allow bypass skipped and AllowUnsandboxed=false at 0.80, got (%+v, calls=%d, err=%v)", resLow, lowGuard.calls, err)
+		if err != nil || resLow.AllowHostExec || lowGuard.calls != 1 {
+			t.Fatalf("expected fast-allow bypass skipped and AllowHostExec=false at 0.80, got (%+v, calls=%d, err=%v)", resLow, lowGuard.calls, err)
 		}
 		if resLow.SandboxFallbackCode != SandboxFallbackLowConfidence {
 			t.Fatalf("SandboxFallbackCode = %q, want %q", resLow.SandboxFallbackCode, SandboxFallbackLowConfidence)
@@ -95,12 +95,12 @@ func TestEvaluator_DecisionModelSandboxGate(t *testing.T) {
 			ToolName: "run_shell",
 			Command:  "echo ok",
 		})
-		if err != nil || !resHigh.AllowUnsandboxed || resHigh.Decision != DecisionAllow {
-			t.Fatalf("expected AllowUnsandboxed=true at 0.91, got (%+v, err=%v)", resHigh, err)
+		if err != nil || !resHigh.AllowHostExec || resHigh.Decision != DecisionAllow {
+			t.Fatalf("expected AllowHostExec=true at 0.91, got (%+v, err=%v)", resHigh, err)
 		}
 	})
 
-	t.Run("disk ceiling blocks unsandboxed even at 0.99 confidence", func(t *testing.T) {
+	t.Run("disk ceiling blocks host execution even at 0.99 confidence", func(t *testing.T) {
 		t.Parallel()
 		locked := base
 		locked.Locked.AllowUnsandboxedExec = false
@@ -112,7 +112,7 @@ func TestEvaluator_DecisionModelSandboxGate(t *testing.T) {
 			ToolName: "run_shell",
 			Command:  "echo ok",
 		})
-		if err != nil || res.AllowUnsandboxed || res.SandboxFallbackCode != SandboxFallbackDiskLocked {
+		if err != nil || res.AllowHostExec || res.SandboxFallbackCode != SandboxFallbackDiskLocked {
 			t.Fatalf("expected disk lock override, got (%+v, err=%v)", res, err)
 		}
 	})

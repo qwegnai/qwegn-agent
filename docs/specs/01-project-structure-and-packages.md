@@ -1118,7 +1118,7 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error)
 func (m *Manager) StartTurn(ctx context.Context, sessionID string, req TurnRequest) (TurnInfo, error)
 func (m *Manager) ContinuePaused(ctx context.Context, sessionID string, extraSteps int) (TurnInfo, error)
 func (m *Manager) StopSession(ctx context.Context, sessionID string) error
-func (m *Manager) CompactNow(ctx context.Context, sessionID string, keepTailCount int) (store.Compaction, error)
+func (m *Manager) CompactNow(ctx context.Context, sessionID string, keepTailCount int) (store.Compaction, bool, error) // bool = noop (retained tail only, or no savings); compaction runs detached from ctx (manager lifecycle), so client disconnects never discard the commit
 func (m *Manager) ResolveApproval(ctx context.Context, approvalID string, res policy.Resolution) (store.ApprovalView, error)
 func (m *Manager) UndoToolRun(ctx context.Context, toolRunID string, force bool) (tools.UndoResult, error)
 func (m *Manager) SessionSnapshot(ctx context.Context, sessionID string) (SessionSnapshot, error)

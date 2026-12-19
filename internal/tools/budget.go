@@ -165,12 +165,14 @@ type ExecEnv struct {
 	AgentDataDir            string // Canonical ~/.qwg/ (passed to Seatbelt deny).
 	RealHomeDir             string // Canonical user $HOME (passed to Seatbelt sensitive denies).
 	Jail                    *sandbox.WorkspaceJail
+	ExecutionScope          config.ExecutionScope // Host Mode boundary for this session.
+	AdditionalRoots         []string              // User-attached extra roots (canonical absolute paths).
 	EnvAllowlist            []string
 	EnvVars                 map[string]string
 	SandboxExtraReadPaths   []string
 	SandboxExtraWritePaths  []string
 	AllowBackgroundLoopback bool
-	AllowUnsandboxed        bool
+	AllowHostExec           bool
 	Processes               ProcessController
 	WebToolsEnabled         bool
 	WebSearchProvider       string

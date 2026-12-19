@@ -373,6 +373,12 @@ type Manager struct {
 
 	wg sync.WaitGroup
 
+	// shutdownCh is closed exactly once by Shutdown. Detached manual compaction work
+	// cancels itself via a watcher goroutine when this closes (spec 01 §5: never store
+	// context.Context in structs).
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
+
 	mu             sync.Mutex
 	closed         bool
 	activeRuns     map[string]*activeRun
@@ -461,6 +467,7 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error) {
 		latchedEfforts: make(map[string]latchedEffortEntry),
 		wsLocks:        make(map[string]*sync.RWMutex),
 		queues:         make(map[string][]*QueuedMessage),
+		shutdownCh:     make(chan struct{}),
 	}
 	m.subagents = newSubagentCoordinator(m)
 	for _, opt := range opts {
@@ -773,21 +780,43 @@ func (m *Manager) StopSession(ctx context.Context, sessionID string) (bool, erro
 }
 
 // CompactNow runs manual atomic-group compaction while sessionID is idle or paused.
-func (m *Manager) CompactNow(ctx context.Context, sessionID string, keepTailCount int) (store.Compaction, error) {
+// The bool return reports a noop: the session fit entirely inside the retained tail, so no
+// compactions row was persisted and no message was summarized or dropped.
+// The heavy compaction work runs on the manager lifecycle context instead of the caller's
+// request context, so an HTTP client disconnect mid-compaction (e.g. the qwegine proxy's
+// 30 s read timeout) can never abort or silently discard the commit; the result still
+// reaches the UI via the compaction.completed SSE event and session hydration.
+func (m *Manager) CompactNow(ctx context.Context, sessionID string, keepTailCount int) (store.Compaction, bool, error) {
 	if !m.tryReserveSession(sessionID) {
-		return store.Compaction{}, ErrSessionBusy
+		return store.Compaction{}, false, ErrSessionBusy
 	}
 	defer m.releaseSession(sessionID)
 
 	sess, err := m.store.GetSession(ctx, sessionID)
 	if err != nil {
-		return store.Compaction{}, err
+		return store.Compaction{}, false, err
 	}
 	if sess.Status == store.SessionRunning || sess.Status == store.SessionAwaitingApproval {
-		return store.Compaction{}, ErrSessionBusy
+		return store.Compaction{}, false, ErrSessionBusy
 	}
 	budget := m.probeContextBudget(ctx)
-	return m.compactSession(ctx, sess, keepTailCount, "manual", budget)
+	// Detach the heavy compaction work from the caller's request context so an HTTP
+	// client disconnect (qwegine proxy read timeout) can never abort or silently discard
+	// the commit; the result still reaches the UI via the compaction.completed SSE event
+	// and session hydration. The work is still cancelled on Shutdown via shutdownCh.
+	workCtx, cancelWork := context.WithCancel(context.Background())
+	watchDone := make(chan struct{})
+	go func() {
+		select {
+		case <-m.shutdownCh:
+			cancelWork()
+		case <-watchDone:
+		}
+	}()
+	comp, isNoop, cErr := m.compactSession(workCtx, sess, keepTailCount, "manual", budget)
+	close(watchDone)
+	cancelWork()
+	return comp, isNoop, cErr
 }
 
 // ActiveRunCount returns the number of sessions currently executing turns.
@@ -873,6 +902,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	}
 	m.mu.Unlock()
 	m.subagents.CancelAll()
+	m.shutdownOnce.Do(func() { close(m.shutdownCh) })
 
 	done := make(chan struct{})
 	go func() {

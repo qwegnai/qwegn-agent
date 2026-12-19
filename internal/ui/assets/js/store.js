@@ -3,9 +3,7 @@
  * and deterministic reducers for all 17 /v1/agent/sessions/:id/events SSE event types.
  */
 
-import { applyMessageCreatedSse, applyPlanSse, applyProcessSse, applyQuestionSse, applyQueueSse, applySubagentSse, appendLiveOutput, hydratePlanAndQuestions, rebuildRecentWorkspaces, syncActiveSessionFromSettings } from "./store-live.js";
-
-const MAX_WARNINGS = 8;
+import { applyMessageCreatedSse, applyPlanSse, applyProcessSse, applyQuestionSse, applyQueueSse, applySubagentSse, applyWarningSse, appendLiveOutput, hydratePlanAndQuestions, rebuildRecentWorkspaces, syncActiveSessionFromSettings } from "./store-live.js";
 
 export function createAgentStore() {
   const state = {
@@ -120,6 +118,12 @@ export function createAgentStore() {
 
   function applyCompactionResult(result) {
     if (!result) return;
+    if (result.noop) {
+      // Nothing was compacted or persisted: do not badge transcript messages or list a phantom compaction.
+      state.compacting = false;
+      emit("context");
+      return;
+    }
     if (result.compaction && !state.compactions.some((c) => c.id === result.compaction.id)) {
       state.compactions.push(result.compaction);
     }
@@ -143,26 +147,7 @@ export function createAgentStore() {
   }
 
   function handleWarningEvent(data) {
-    const code = String(data.code || "");
-    if (code === "SIDECAR_DEGRADED" || code === "SANDBOX_ENFORCED_NO_DECISION_MODEL") {
-      state.sidecarWarning = {
-        message: data.message || "Decision model unavailable; Seatbelt sandbox enforced.",
-        details: data.details || null,
-      };
-      emit("health");
-      if (code === "SANDBOX_ENFORCED_NO_DECISION_MODEL") { state.warnings = [...state.warnings.slice(-(MAX_WARNINGS - 1)), { code, message: data.message || code, ts: data.ts || new Date().toISOString() }]; emit("warning"); }
-      return;
-    }
-    if (code === "VAULT_UNAUTHORIZED" && state.activeSession) {
-      state.activeSession = { ...state.activeSession, vault_authorized: false };
-      emit("workspace");
-      return;
-    }
-    state.warnings = [
-      ...state.warnings.slice(-(MAX_WARNINGS - 1)),
-      { code, message: data.message || code, details: data.details || null, ts: data.ts || new Date().toISOString() },
-    ];
-    emit("warning");
+    for (const reason of applyWarningSse(state, data)) emit(reason);
   }
 
   function applySseEvent(eventName, data) {

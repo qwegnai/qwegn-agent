@@ -42,7 +42,11 @@
   &.is-skill { border-color: rgba(167, 139, 250, 0.35); color: #ddd6fe; background: rgba(167, 139, 250, 0.1); }
   &.is-mcp { border-color: rgba(52, 211, 153, 0.35); color: #a7f3d0; background: rgba(52, 211, 153, 0.1); }
   &.is-chat { border-color: rgba(251, 191, 36, 0.35); color: #fde68a; background: rgba(251, 191, 36, 0.1); }
+  &.is-folder { border-color: rgba(52, 211, 153, 0.35); color: #a7f3d0; background: rgba(52, 211, 153, 0.1); }
 }
+
+/* Session-attached extra folders (Host Mode Tier A multi-root) */
+.agent-attached-roots { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 
 /* Compact Expandable Pills (Tool Calls + Reasoning + Bursts) */
 details.agent-compact-pill {

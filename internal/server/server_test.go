@@ -133,9 +133,9 @@ func (f *fakeLoop) StopSession(ctx context.Context, sessionID string) (bool, err
 	return true, nil
 }
 
-func (f *fakeLoop) CompactNow(ctx context.Context, sessionID string, _ int) (store.Compaction, error) {
+func (f *fakeLoop) CompactNow(ctx context.Context, sessionID string, _ int) (store.Compaction, bool, error) {
 	if _, err := f.st.GetSession(ctx, sessionID); err != nil {
-		return store.Compaction{}, err
+		return store.Compaction{}, false, err
 	}
 	return store.Compaction{
 		ID:               store.NewID(),
@@ -145,7 +145,7 @@ func (f *fakeLoop) CompactNow(ctx context.Context, sessionID string, _ int) (sto
 		TokensBefore:     2000,
 		TokensAfter:      600,
 		CreatedAt:        time.Now().UTC(),
-	}, nil
+	}, false, nil
 }
 
 func (f *fakeLoop) ResolveApproval(ctx context.Context, approvalID string, decision store.ApprovalStatus) (store.ApprovalView, error) {

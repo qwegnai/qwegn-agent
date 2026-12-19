@@ -45,7 +45,7 @@ type LoopController interface {
 	StartTurn(ctx context.Context, sessionID string, req loop.TurnRequest) (loop.TurnInfo, error)
 	ContinuePaused(ctx context.Context, sessionID string, extraSteps int) (loop.TurnInfo, error)
 	StopSession(ctx context.Context, sessionID string) (bool, error)
-	CompactNow(ctx context.Context, sessionID string, keepTailCount int) (store.Compaction, error)
+	CompactNow(ctx context.Context, sessionID string, keepTailCount int) (store.Compaction, bool, error)
 	ResolveApproval(ctx context.Context, approvalID string, decision store.ApprovalStatus) (store.ApprovalView, error)
 	AnswerQuestion(ctx context.Context, questionID, answer, selectedOption string) (store.UserQuestion, error)
 	StopSubagent(ctx context.Context, runID string) (store.AgentRun, error)

@@ -15,6 +15,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 )
 
@@ -50,23 +51,27 @@ func executeDownloadFile(ctx context.Context, env ExecEnv, rt *webRuntime, rawAr
 	if env.Jail == nil || env.Jail.WorkspaceRoot() == nil {
 		return Output{}, ErrNoWorkspace
 	}
+	var args downloadFileArgs
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return Output{}, err
+	}
+	if strings.TrimSpace(args.DestPath) == "" {
+		return Output{}, fmt.Errorf("%w: download_file requires dest_path", ErrInvalidArgs)
+	}
 
-	root := env.Jail.WorkspaceRoot()
-	plan, err := buildDownloadPlan(root, env, rawArgs)
+	target, err := env.Jail.Resolve(args.DestPath, true)
+	if err != nil {
+		return Output{}, err
+	}
+	root := target.Root
+	plan, err := buildDownloadPlan(root, env, args, target)
 	if err != nil {
 		return Output{}, err
 	}
 	return performDownload(ctx, root, env, rt, plan)
 }
 
-func buildDownloadPlan(root *os.Root, env ExecEnv, rawArgs json.RawMessage) (validatedDownloadPlan, error) {
-	var args downloadFileArgs
-	if err := decodeStrictArgs(rawArgs, &args); err != nil {
-		return validatedDownloadPlan{}, err
-	}
-	if strings.TrimSpace(args.DestPath) == "" {
-		return validatedDownloadPlan{}, fmt.Errorf("%w: download_file requires dest_path", ErrInvalidArgs)
-	}
+func buildDownloadPlan(root *os.Root, env ExecEnv, args downloadFileArgs, target sandbox.ResolvedTarget) (validatedDownloadPlan, error) {
 	expectedSHA, err := normalizeExpectedSHA256(args.ExpectedSHA256)
 	if err != nil {
 		return validatedDownloadPlan{}, err
@@ -75,18 +80,18 @@ func buildDownloadPlan(root *os.Root, env ExecEnv, rawArgs json.RawMessage) (val
 	if err != nil {
 		return validatedDownloadPlan{}, err
 	}
-	clean, err := prepareDownloadDestination(root, args.DestPath, args.Overwrite)
+	clean, err := prepareDownloadDestination(root, target.RelPath, args.Overwrite)
 	if err != nil {
 		return validatedDownloadPlan{}, err
 	}
-	target, err := validatePublicURL(args.URL, env.WebDomainAllowlist, env.WebDomainDenylist)
+	targetURL, err := validatePublicURL(args.URL, env.WebDomainAllowlist, env.WebDomainDenylist)
 	if err != nil {
 		return validatedDownloadPlan{}, err
 	}
 	return validatedDownloadPlan{
 		cleanDest:   clean,
-		targetURL:   target.String(),
-		targetHost:  target.Host,
+		targetURL:   targetURL.String(),
+		targetHost:  targetURL.Host,
 		expectedSHA: expectedSHA,
 		limit:       limit,
 	}, nil

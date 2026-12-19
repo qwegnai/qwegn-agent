@@ -6,11 +6,12 @@
 import { makeClientId } from "../dom.js";
 import { announce } from "../platform.js";
 import { activateGoalMode, toggleSessionPlanMode } from "./composer-toolbar.js";
+import { addSessionFolder } from "./host-mode.js";
 
 /**
- * Parses leading "/plan <task>" or "/goal <task>" slash commands from user input.
+ * Parses leading "/plan <task>", "/goal <task>", or "/add-dir <path>" slash commands.
  * @param {string} raw
- * @returns {{ mode: "plan" | "goal" | "", prompt: string }}
+ * @returns {{ mode: "plan" | "goal" | "adddir" | "", prompt: string }}
  */
 export function parseComposerSlashPrefix(raw) {
   const trimmed = String(raw || "").trim();
@@ -18,6 +19,8 @@ export function parseComposerSlashPrefix(raw) {
   if (planMatch) return { mode: "plan", prompt: (planMatch[1] || "").trim() };
   const goalMatch = trimmed.match(/^\/goal(?:\s+([\s\S]*))?$/i);
   if (goalMatch) return { mode: "goal", prompt: (goalMatch[1] || "").trim() };
+  const addDirMatch = trimmed.match(/^\/add-dir(?:\s+([\s\S]*))?$/i);
+  if (addDirMatch) return { mode: "adddir", prompt: (addDirMatch[1] || "").trim() };
   return { mode: "", prompt: trimmed };
 }
 
@@ -38,6 +41,24 @@ export async function submitComposerOrQueue(opts) {
   const parsed = parseComposerSlashPrefix(draft.text);
   let text = parsed.prompt;
   if (!text && draft.attachments.length === 0 && draft.refs.length === 0 && !parsed.mode) return;
+
+  if (parsed.mode === "adddir") {
+    if (!text) {
+      bridge?.showToast?.("Usage: /add-dir <absolute folder path>", true);
+      return;
+    }
+    if (isBusy) {
+      bridge?.showToast?.("Stop the active turn before attaching folders.", true);
+      return;
+    }
+    clearDraft();
+    try {
+      await addSessionFolder({ store, api, bridge, rootEl: callbacks.rootEl, path: text });
+    } finally {
+      updateComposer(store.getState());
+    }
+    return;
+  }
 
   if (isBusy) {
     if (draft.attachments.length > 0) {

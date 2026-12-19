@@ -246,3 +246,40 @@ export function syncActiveSessionFromSettings(state, settings, upsertSessionSumm
   upsertSessionSummary(state.activeSession, true);
   return true;
 }
+
+const MAX_WARNINGS = 8;
+
+// Warning codes that raise the persistent Decision-sidecar / Seatbelt banner.
+const SIDECAR_BANNER_CODES = new Set([
+  "SIDECAR_DEGRADED", "SANDBOX_ENFORCED_NO_DECISION_MODEL", "HOST_SCREEN_UNAVAILABLE", "DISK_POLICY_LOCKED",
+]);
+// Subset that also lands in the dismissible warning list.
+const SIDECAR_WARNING_CODES = new Set([
+  "SANDBOX_ENFORCED_NO_DECISION_MODEL", "HOST_SCREEN_UNAVAILABLE", "DISK_POLICY_LOCKED",
+]);
+
+// applyWarningSse folds one SSE warning event into state and returns the emit reasons.
+export function applyWarningSse(state, data) {
+  const code = String(data.code || "");
+  if (SIDECAR_BANNER_CODES.has(code)) {
+    state.sidecarWarning = {
+      message: data.message || "Decision model unavailable; Seatbelt sandbox enforced.",
+      details: data.details || null,
+    };
+    const reasons = ["health"];
+    if (SIDECAR_WARNING_CODES.has(code)) {
+      state.warnings = [...state.warnings.slice(-(MAX_WARNINGS - 1)), { code, message: data.message || code, ts: data.ts || new Date().toISOString() }];
+      reasons.push("warning");
+    }
+    return reasons;
+  }
+  if (code === "VAULT_UNAUTHORIZED" && state.activeSession) {
+    state.activeSession = { ...state.activeSession, vault_authorized: false };
+    return ["workspace"];
+  }
+  state.warnings = [
+    ...state.warnings.slice(-(MAX_WARNINGS - 1)),
+    { code, message: data.message || code, details: data.details || null, ts: data.ts || new Date().toISOString() },
+  ];
+  return ["warning"];
+}

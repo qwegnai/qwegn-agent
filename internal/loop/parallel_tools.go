@@ -4,14 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/qwegnai/qwegn-agent/internal/engine"
 	"github.com/qwegnai/qwegn-agent/internal/policy"
-	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
 )
@@ -87,7 +85,7 @@ func findParallelBatchEnd(items []preparedToolCall, start int) int {
 	return end
 }
 
-func (m *Manager) prepareStepWave(ctx context.Context, run *activeRun, sess store.Session, toolCalls []engine.ToolCall) []preparedToolCall {
+func (m *Manager) prepareStepWave(ctx context.Context, run *activeRun, sess store.Session, toolCalls []engine.ToolCall, userGoal string) []preparedToolCall {
 	prepared := make([]preparedToolCall, len(toolCalls))
 	rules, _ := m.store.ListSessionAllowRules(ctx, sess.ID)
 
@@ -100,7 +98,7 @@ func (m *Manager) prepareStepWave(ctx context.Context, run *activeRun, sess stor
 			p.tool = tool
 			p.known = known
 			if known {
-				req := m.buildPolicyEvalRequestWithRules(sess, tool, tc, rules)
+				req := m.buildPolicyEvalRequestWithRules(sess, tool, tc, rules, userGoal)
 				p.evalReq = req
 				evalIndices = append(evalIndices, i)
 				evalReqs = append(evalReqs, req)
@@ -170,7 +168,7 @@ func (m *Manager) runStepToolsMulti(
 		}
 		if needsEval || freshSess.ApprovalMode != waveSess.ApprovalMode || freshSess.ParamsJSON != waveSess.ParamsJSON {
 			waveSess = freshSess
-			wave = m.prepareStepWave(ctx, run, waveSess, toolCalls[idx:])
+			wave = m.prepareStepWave(ctx, run, waveSess, toolCalls[idx:], userGoal)
 			waveBase = idx
 			needsEval = false
 		}
@@ -239,14 +237,20 @@ func (m *Manager) executeParallelToolBatch(
 	consecToolErrors *int,
 ) (paused, stopped bool) {
 	slots := m.createParallelToolSlots(ctx, run, sess, assistantMsgID, items)
-	jail, err := sandbox.OpenWorkspaceJail(
-		sess.WorkspacePath,
-		filepath.Join(m.dataDir, "scratch", sess.ID),
-		filepath.Join(m.dataDir, "blobs"),
-	)
+	settings := m.settings.Get()
+	// The batch shares one jail, so widen it when any slot was cleared for host execution.
+	batchHostExec := false
+	for _, it := range items {
+		if it.evalRes.AllowHostExec {
+			batchHostExec = true
+			break
+		}
+	}
+	bundle, err := OpenSessionJailBundle(sess.WorkspacePath, sess.ID, m.dataDir, settings, sess.ParamsJSON, batchHostExec)
 	if err != nil {
 		return m.failParallelBatchJail(ctx, run, sess.ID, slots, err, maxConsecErrors, consecToolErrors)
 	}
+	jail := bundle.Jail
 	defer func() { _ = jail.Close() }()
 
 	if sess.WorkspacePath != "" {
@@ -256,7 +260,7 @@ func (m *Manager) executeParallelToolBatch(
 	}
 
 	batchExec, hasBatchExec := m.tools.(batchToolExecutor)
-	m.runParallelWorkers(ctx, run, sess, jail, userGoal, maxSteps, budget, slots, batchExec, hasBatchExec)
+	m.runParallelWorkers(ctx, run, sess, bundle, userGoal, maxSteps, budget, slots, batchExec, hasBatchExec)
 
 	if ctx.Err() == nil && hasBatchExec {
 		finalizeParallelRawSlots(ctx, batchExec, userGoal, slots)
@@ -351,7 +355,7 @@ func (m *Manager) runParallelWorkers(
 	ctx context.Context,
 	run *activeRun,
 	sess store.Session,
-	jail *sandbox.WorkspaceJail,
+	bundle SessionJailBundle,
 	userGoal string,
 	maxSteps, budget int,
 	slots []parallelItemSlot,
@@ -382,7 +386,7 @@ func (m *Manager) runParallelWorkers(
 			}
 
 			throttler := newOutputThrottler(m.hub, sess.ID, run.turnID, slot.toolRun.ID, m.nowFn)
-			env := m.buildToolExecEnv(run, sess, slot.toolRun, jail, settings, userGoal, maxSteps, budget, slot.item.evalRes.AllowUnsandboxed, throttler)
+			env := m.buildToolExecEnv(run, sess, slot.toolRun, bundle, settings, userGoal, maxSteps, budget, slot.item.evalRes.AllowHostExec, throttler)
 			if hasBatchExec {
 				slot.rawOut, slot.execErr = batchExec.ExecuteRaw(ctx, env, slot.item.tc.Function.Name, json.RawMessage(slot.item.tc.Function.Arguments))
 			} else {

@@ -13,6 +13,8 @@ const BUILTIN_COMMANDS = [
   { name: "/delegate", desc: "Prefill a delegate_task subagent/DAG prompt without switching preset" },
   { name: "/stop-agents", desc: "Stop all active queued or running subagents in this conversation" },
   { name: "/web", desc: "Toggle web search, fetch & download for this conversation" },
+  { name: "/host", desc: "Toggle Host Mode: run outside the Seatbelt sandbox (/host on|off)" },
+  { name: "/add-dir", desc: "Attach an extra folder to this session (/add-dir <path>)" },
   { name: "/autopilot", desc: "Toggle supervised Autopilot execution (budgets, verify & supervise)" },
   { name: "/compact", desc: "Losslessly summarize older turns to reclaim context" },
   { name: "/reload-skills", desc: "Rescan project & global SKILL.md files without restarting" },

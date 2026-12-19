@@ -337,6 +337,51 @@ type sessionParamsInput struct {
 	PlanMode            *bool    `json:"plan_mode,omitempty"`
 	PlanReturnMode      string   `json:"plan_return_mode,omitempty"`
 	GoalMode            *bool    `json:"goal_mode,omitempty"`
+	// ExecutionScope is the Host Mode boundary axis: "sandbox" (default) or "host".
+	ExecutionScope string `json:"execution_scope,omitempty"`
+	// AdditionalRoots are user-attached extra folders readable/writable inside Seatbelt.
+	AdditionalRoots []string `json:"additional_roots,omitempty"`
+}
+
+// validateHostScopeInput enforces the Host Mode gates on session params: the scope
+// must be a known value, every additional root must pass the workspace denylists,
+// and host scope requires the disk opt-in plus a live Decision Model.
+func (s *Server) validateHostScopeInput(w http.ResponseWriter, r *http.Request, in *sessionParamsInput, settings config.Settings) bool {
+	if in == nil {
+		return true
+	}
+	scope, err := config.ParseExecutionScope(in.ExecutionScope)
+	if err != nil {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		return false
+	}
+	for _, raw := range in.AdditionalRoots {
+		if _, rootErr := config.ValidateAdditionalRoot(raw); rootErr != nil {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", config.ErrCodeExternalPathDenied, rootErr.Error(), nil)
+			return false
+		}
+	}
+	if !scope.IsHost() {
+		return true
+	}
+	if !settings.Locked.AllowUnsandboxedExec {
+		writeAPIError(w, r, http.StatusForbidden, "permission_error", config.ErrCodeHostScopeLocked,
+			"Host Mode requires locked.allow_unsandboxed_exec=true in settings.json.", nil)
+		return false
+	}
+	if s.engine == nil {
+		writeAPIError(w, r, http.StatusForbidden, "permission_error", config.ErrCodeHostScreenUnavailable,
+			"Host Mode requires a live Decision Model; the engine client is not connected.", nil)
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(r.Context(), healthProbeTimeout)
+	defer cancel()
+	capState := loop.EvaluateSandboxOverrideCapability(probeCtx, s.engine, settings)
+	if !capState.OverrideAllowed {
+		writeAPIError(w, r, http.StatusForbidden, "permission_error", capState.ReasonCode, capState.Reason, nil)
+		return false
+	}
+	return true
 }
 
 type createSessionRequest struct {
@@ -421,6 +466,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	paramsJSON, ok := encodeCreateSessionParams(w, r, req.Params, settings)
 	if !ok {
+		return
+	}
+	if !s.validateHostScopeInput(w, r, req.Params, settings) {
 		return
 	}
 
@@ -590,6 +638,9 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	settings := s.settings.Get()
+	if !s.validateHostScopeInput(w, r, req.Params, settings) {
+		return
+	}
 	patch, ok := buildValidatedSessionPatch(w, r, settings, req.Title, req.ProjectID, req.PresetID, req.WorkspaceRoot, req.CreateIfMissing, req.ApprovalMode, req.SystemPrompt, req.Params, req.Archived)
 	if !ok {
 		return

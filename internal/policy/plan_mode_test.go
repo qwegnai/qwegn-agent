@@ -50,7 +50,7 @@ func TestPlanModeWithDecisionModel(t *testing.T) {
 		Mutating: true,
 		Command:  "python3 -c 'print(1+1)'",
 	})
-	if err != nil || res.Decision != DecisionAllow || res.AllowUnsandboxed {
+	if err != nil || res.Decision != DecisionAllow || res.AllowHostExec {
 		t.Fatalf("expected decision-cleared shell to be allowed sandboxed, got (%+v, %v)", res, err)
 	}
 

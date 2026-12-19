@@ -2,6 +2,7 @@ package loop
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
@@ -86,6 +87,7 @@ type ApprovalDTO struct {
 	ArgsPreview       string   `json:"args_preview"`
 	Decision          string   `json:"decision"`
 	CanApproveSession bool     `json:"can_approve_session"`
+	HostApproval      bool     `json:"host_approval"`
 	RiskSummary       string   `json:"risk_summary"`
 	GuardVerdict      string   `json:"guard_verdict"`
 	GuardConfidence   *float64 `json:"guard_confidence"`
@@ -199,6 +201,15 @@ func ToToolRunDTO(r store.ToolRun) ToolRunDTO {
 	}
 }
 
+// IsHostApprovalReason reports whether a guard reason marks a Host Mode escalation
+// (the tool_runs.guard_reason prefixes written by buildInitialToolRun).
+func IsHostApprovalReason(reason *string) bool {
+	if reason == nil {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(*reason)), "[host")
+}
+
 // ToApprovalDTO converts a store.ApprovalView into a canonical ApprovalDTO.
 func ToApprovalDTO(a store.ApprovalView) ApprovalDTO {
 	return ApprovalDTO{
@@ -209,6 +220,7 @@ func ToApprovalDTO(a store.ApprovalView) ApprovalDTO {
 		ArgsPreview:       a.ArgsPreview,
 		Decision:          string(a.Decision),
 		CanApproveSession: a.CanApproveSession,
+		HostApproval:      IsHostApprovalReason(a.GuardReason),
 		RiskSummary:       a.RiskSummary,
 		GuardVerdict:      string(a.GuardVerdict),
 		GuardConfidence:   a.GuardConfidence,

@@ -278,7 +278,7 @@ func (m *Manager) maybeAutoCompact(ctx context.Context, sessionID string, budget
 	}
 	threshold := int(float64(budget) * ratio)
 	if refreshed.LastPromptTokens >= threshold && threshold > 0 {
-		if _, cErr := m.compactSession(ctx, refreshed, defaultKeepTailCount, "auto_75pct", budget); cErr != nil {
+		if _, _, cErr := m.compactSession(ctx, refreshed, defaultKeepTailCount, "auto_75pct", budget); cErr != nil {
 			m.logger.Warn("auto-compaction failed", "session_id", refreshed.ID, "error", cErr)
 			return false
 		}
@@ -296,7 +296,7 @@ func (m *Manager) runLLMStepWithOverflowRetry(
 ) (assembledAssistant, error) {
 	assembled, err := m.streamOneAssistantStep(ctx, run, sess, settings, budget)
 	if err != nil && errors.Is(err, engine.ErrContextLengthExceeded) {
-		if _, cErr := m.compactSession(ctx, sess, defaultKeepTailCount, "context_overflow", budget); cErr == nil {
+		if _, _, cErr := m.compactSession(ctx, sess, defaultKeepTailCount, "context_overflow", budget); cErr == nil {
 			run.mu.Lock()
 			run.reasoning.Reset()
 			run.content.Reset()

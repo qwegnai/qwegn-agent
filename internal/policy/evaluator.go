@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
@@ -16,6 +17,29 @@ import (
 )
 
 const defaultGuardActingRail = 0.70
+
+// HostModeScopeDecisionLabel is the closed-set question name used to screen
+// outside-workspace file operations through POST /v1/decisions.
+const HostModeScopeDecisionLabel = "host_scope_check"
+
+// HostScreenRail is the confidence bar a Decision Model answer must clear before
+// an external file operation or host execution may proceed without a prompt.
+const HostScreenRail = HostActingRail
+
+// hostScopeRequested reports whether this evaluation asks for Host Mode, honoring
+// both the per-session execution_scope param and the deprecated global
+// ergonomic.sandbox_enabled=false alias.
+func hostScopeRequested(req EvalRequest, settings config.Settings) bool {
+	if req.ExecutionScope.IsHost() {
+		return true
+	}
+	return !settings.Ergonomic.SandboxEnabled
+}
+
+// hostDiskBlocked reports whether disk policy forbids Host Mode for this request.
+func hostDiskBlocked(req EvalRequest, settings config.Settings) bool {
+	return hostScopeRequested(req, settings) && !settings.Locked.AllowUnsandboxedExec
+}
 
 // Decision represents the outcome of evaluating a tool call against policy and qwg_guard.
 type Decision uint8
@@ -41,6 +65,9 @@ type GuardClient interface {
 type EvalRequest struct {
 	SessionID          string
 	Mode               config.ApprovalMode
+	ExecutionScope     config.ExecutionScope // Host Mode posture for this session ("sandbox" default).
+	UserGoal           string                // Active turn goal used for intent-vs-action alignment screening.
+	AdditionalRoots    []string              // User-attached extra roots readable/writable without leaving Seatbelt.
 	WorkspaceRoot      string
 	RealHomeDir        string
 	ToolName           string
@@ -63,8 +90,9 @@ type EvalResult struct {
 	ErrorCode             string // "", "GUARD_DENIED", "POLICY_DENIED", "READ_ONLY_MODE"
 	CanApproveSession     bool   // True only when !GuardRedLine and edit_file/MCP/AST-simple run_shell.
 	AllowPattern          string // Canonical pattern persisted on approve_session.
-	AllowUnsandboxed      bool   // True only when Decision Model approved unsandboxed execution above 0.85 rail.
-	SandboxFallbackCode   string // Non-empty when sandbox_enabled=false was overridden back to Seatbelt.
+	AllowHostExec         bool   // True only when the Decision Model cleared the Host Mode rail or the user approved a HOST card.
+	HostApprovalRequired  bool   // True when an Approve click must run outside Seatbelt instead of downgrading to Seatbelt.
+	SandboxFallbackCode   string // Non-empty when a host-scope request was overridden back to Seatbelt.
 	SandboxFallbackReason string
 	GuardVerdict          string // "allow", "confirm", "deny", "skipped"
 	GuardConfidence       float64
@@ -137,6 +165,16 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 		mode = config.ModeAsk // Fail closed if auto mode is not explicitly opted in on disk.
 	}
 
+	// Host Mode boundary crossings are screened before the read-only-tool fast path so
+	// outside-workspace reads and writes always pass the Decision Sidecar. Plan/Read-Only
+	// Mode keeps its zero-latency inspection path; the os.Root jail and hard red-lines
+	// remain its floor.
+	if mode != config.ModeReadOnly {
+		if res, handled := e.screenExternalFileTool(ctx, settings, req); handled {
+			return res, nil
+		}
+	}
+
 	if res, handled := evaluatePreModeReadOnly(mode, settings, req); handled {
 		return res, nil
 	}
@@ -157,6 +195,51 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 	default:
 		return e.evaluateOtherTool(ctx, mode, settings, req), nil
 	}
+}
+
+// isFileScreenTool reports whether a tool target can leave the workspace jail and
+// therefore needs Host Mode screening before execution.
+func isFileScreenTool(toolName string) bool {
+	switch toolName {
+	case "edit_file", "read_file", "search_files", "download_file":
+		return true
+	default:
+		return false
+	}
+}
+
+// screenExternalFileTool screens any file-tool target that resolves outside the
+// workspace and outside every attached additional root. Workspace-internal targets
+// keep today's zero-latency path unchanged.
+func (e *Evaluator) screenExternalFileTool(ctx context.Context, settings config.Settings, req EvalRequest) (EvalResult, bool) {
+	if !isFileScreenTool(req.ToolName) {
+		return EvalResult{}, false
+	}
+	if classifyFileTargetScope(req) != fileTargetExternal {
+		return EvalResult{}, false
+	}
+	if hostDiskBlocked(req, settings) {
+		return EvalResult{
+			Decision:              DecisionDeny,
+			Reason:                "Host Mode is locked off on disk (locked.allow_unsandboxed_exec=false); external file access is denied.",
+			ErrorCode:             config.ErrCodeHostScopeLocked,
+			CanApproveSession:     false,
+			GuardVerdict:          "deny",
+			SandboxFallbackCode:   config.ErrCodeHostScopeLocked,
+			SandboxFallbackReason: "Unblock Host Mode in settings.json (locked.allow_unsandboxed_exec=true) or attach the folder to this session.",
+		}, true
+	}
+	res := e.screenExternalFileOp(ctx, req, req.ToolName, e.hostScreenRail())
+	return res, true
+}
+
+// hostScreenRail is the confidence bar external file screening must clear: the Host
+// Mode rail unless a stricter acting rail is configured.
+func (e *Evaluator) hostScreenRail() float64 {
+	if e.actingRail > HostActingRail {
+		return e.actingRail
+	}
+	return HostActingRail
 }
 
 func evaluatePreModeReadOnly(mode config.ApprovalMode, settings config.Settings, req EvalRequest) (EvalResult, bool) {
@@ -324,10 +407,35 @@ func (e *Evaluator) evaluateOtherTool(ctx context.Context, mode config.ApprovalM
 	if res, handled := evaluateOtherToolStatic(settings, req); handled {
 		return res
 	}
-	if isExternalMCPTool(req.ToolName) && e.decisionStatus != nil && !e.isDecisionLoaded(ctx) {
-		return externalMCPDecisionUnloadedResult(req.ToolName)
+	if isExternalMCPTool(req.ToolName) {
+		if e.decisionStatus != nil && !e.isDecisionLoaded(ctx) {
+			return externalMCPDecisionUnloadedResult(req.ToolName)
+		}
+		if res, handled := e.screenExternalMCPCall(ctx, req); handled {
+			return res
+		}
 	}
 	return finishOtherMutatingTool(mode, req)
+}
+
+// screenExternalMCPCall sends a mutating external MCP invocation through the Decision
+// Sidecar so tool_name, arguments, and the user goal are screened together instead
+// of only probing Decision Model readiness. Read-only and non-MCP tools are untouched.
+func (e *Evaluator) screenExternalMCPCall(ctx context.Context, req EvalRequest) (EvalResult, bool) {
+	if !req.Mutating || e.decision == nil {
+		return EvalResult{}, false
+	}
+	state := map[string]any{
+		"action_kind":       "mcp_tool",
+		"execution_context": "unsandboxed",
+		"workspace_root":    req.WorkspaceRoot,
+		"user_goal":         req.UserGoal,
+		"tool_name":         req.ToolName,
+	}
+	if args := strings.TrimSpace(req.ArgsJSON); args != "" && len(args) <= maxExternalScreenArgsBytes {
+		state["args"] = args
+	}
+	return e.decideHostAction(ctx, state, HostActingRail, fmt.Sprintf("mcp tool %s", req.ToolName)), true
 }
 
 func evaluateOtherToolStatic(settings config.Settings, req EvalRequest) (EvalResult, bool) {
@@ -651,29 +759,29 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 	}
 
 	concurrencySafe := parsed.Simple && IsReadOnlyShellCommand(parsed)
-	wantsUnsandboxed := !settings.Ergonomic.SandboxEnabled
-	diskBlockedUnsandboxed := wantsUnsandboxed && !settings.Locked.AllowUnsandboxedExec
+	wantsHost := hostScopeRequested(req, settings)
+	diskBlockedHost := wantsHost && !settings.Locked.AllowUnsandboxedExec
 	explicitAsk := matchShellRuleSet(settings.Locked.ToolRules.Ask, req.Command, parsed)
-	if !wantsUnsandboxed && mode == config.ModeSandboxAuto && explicitAsk == "" && parsed.Simple {
+	if !wantsHost && mode == config.ModeSandboxAuto && explicitAsk == "" && parsed.Simple {
 		if allowed, ok := checkShellFastAllow(settings.Locked.ToolRules.Allow, req.SessionAllowRules, parsed.Canonical); ok {
 			allowed.ConcurrencySafe = concurrencySafe
 			return allowed, nil
 		}
 	}
 
-	rail := e.effectiveShellRail(wantsUnsandboxed, diskBlockedUnsandboxed)
+	rail := e.effectiveHostRail(wantsHost, diskBlockedHost)
 	guardRes := e.callGuardWithRail(ctx, req.Command, realHome, rail)
-	res := e.finalizeShellDecision(mode, req.Autopilot, explicitAsk, req.Command, parsed, req.SessionAllowRules, guardRes, rail)
+	res := e.finalizeShellDecision(mode, req.Autopilot, wantsHost, explicitAsk, req.Command, parsed, req.SessionAllowRules, guardRes, rail)
 	if res.Decision != DecisionDeny {
-		applySandboxGateToResult(&res, wantsUnsandboxed, diskBlockedUnsandboxed, rail)
+		applySandboxGateToResult(&res, wantsHost, diskBlockedHost, rail)
 	}
 	res.ConcurrencySafe = concurrencySafe
 	return res, nil
 }
 
-func (e *Evaluator) effectiveShellRail(wantsUnsandboxed, diskBlocked bool) float64 {
-	if wantsUnsandboxed && !diskBlocked && e.actingRail < UnsandboxedActingRail {
-		return UnsandboxedActingRail
+func (e *Evaluator) effectiveHostRail(wantsHost, diskBlocked bool) float64 {
+	if wantsHost && !diskBlocked && e.actingRail < HostActingRail {
+		return HostActingRail
 	}
 	return e.actingRail
 }
@@ -724,6 +832,7 @@ func checkShellFastAllow(diskAllow, sessionAllow []string, canonical string) (Ev
 func (e *Evaluator) finalizeShellDecision(
 	mode config.ApprovalMode,
 	autopilot bool,
+	hostScope bool,
 	explicitAsk string,
 	rawCmd string,
 	parsed ParsedShell,
@@ -774,7 +883,7 @@ func (e *Evaluator) finalizeShellDecision(
 
 	case config.ModeSandboxAuto:
 		if autopilot {
-			return applyAutopilotSandboxShell(guardRes, rawCmd, parsed, canApproveSession, allowPattern)
+			return applyAutopilotSandboxShell(guardRes, rawCmd, parsed, canApproveSession, allowPattern, hostScope)
 		}
 		return e.applySandboxAutoGuard(guardRes, canApproveSession, allowPattern, rail)
 
@@ -786,12 +895,294 @@ func (e *Evaluator) finalizeShellDecision(
 	}
 }
 
+// classifyFileTargetScope reports where a file tool target lives: inside the session
+// workspace, inside a user-attached additional root, or outside every attached root.
+type fileTargetScope int
+
+const (
+	fileTargetWorkspace fileTargetScope = iota
+	fileTargetAttachedRoot
+	fileTargetExternal
+)
+
+func classifyFileTargetScope(req EvalRequest) fileTargetScope {
+	trimmed := strings.TrimSpace(req.EditedPath)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return fileTargetWorkspace
+	}
+	canon := canonicalizeTargetBestEffort(trimmed)
+	if canon == "" {
+		return fileTargetExternal
+	}
+	if wsCanon := canonicalizeBestEffort(req.WorkspaceRoot); wsCanon != "" && config.IsPathContained(canon, wsCanon) {
+		return fileTargetWorkspace
+	}
+	for _, root := range req.AdditionalRoots {
+		rootCanon := canonicalizeTargetBestEffort(root)
+		if rootCanon != "" && config.IsPathContained(canon, rootCanon) {
+			return fileTargetAttachedRoot
+		}
+	}
+	return fileTargetExternal
+}
+
+// canonicalizeTargetBestEffort resolves symlinks on the deepest existing ancestor of
+// raw and re-appends any missing tail segments, so a not-yet-created leaf inside a
+// symlinked directory (macOS /tmp -> /private/tmp) still compares equal to its root.
+func canonicalizeTargetBestEffort(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := filepath.Clean(abs)
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for _, part := range slices.Backward(tail) {
+				resolved = filepath.Join(resolved, part)
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// screenExternalFileOp sends one outside-workspace file operation through the Decision
+// Sidecar (POST /v1/decisions) with a closed-set allow/confirm/deny question. Hard
+// red-lines short-circuit to DENY; persistence/credential/startup-file targets force
+// ASK even under Autopilot; anything the sidecar cannot clear becomes ASK.
+func (e *Evaluator) screenExternalFileOp(ctx context.Context, req EvalRequest, toolName string, rail float64) EvalResult {
+	target := strings.TrimSpace(req.EditedPath)
+	if target == "" {
+		return EvalResult{
+			Decision:          DecisionDeny,
+			Reason:            fmt.Sprintf("%s requires an explicit absolute or workspace-relative path", toolName),
+			ErrorCode:         config.ErrCodeExternalPathDenied,
+			CanApproveSession: false,
+			GuardVerdict:      "skipped",
+		}
+	}
+
+	realHome := req.RealHomeDir
+	if realHome == "" {
+		realHome, _ = os.UserHomeDir()
+	}
+	canonicalTarget := canonicalizeTargetBestEffort(target)
+	actionKind := externalActionKind(req, toolName)
+
+	if res, denied := checkExternalFileRedLines(toolName, target, canonicalTarget, actionKind, realHome); denied {
+		return res
+	}
+	if e.decision == nil || !e.isDecisionLoaded(ctx) {
+		return hostScreenUnavailableAsk(toolName, target)
+	}
+
+	state := externalFileScreenState(req, toolName, canonicalTarget, actionKind, realHome)
+	subject := fmt.Sprintf("%s -> %s", toolName, canonicalTarget)
+	return e.decideHostAction(ctx, state, rail, subject)
+}
+
+// externalActionKind classifies the Host Mode action kind for screening: delete,
+// write, or read.
+func externalActionKind(req EvalRequest, toolName string) string {
+	if req.Mutating || toolName == "edit_file" || toolName == "download_file" {
+		if strings.EqualFold(strings.TrimSpace(extractJSONStringField(req.ArgsJSON, "action")), "delete") {
+			return "file_delete"
+		}
+		return "file_write"
+	}
+	return "file_read"
+}
+
+// checkExternalFileRedLines enforces the deterministic Host Mode file red-lines:
+// sensitive startup/credential paths force interactive approval, and overly broad or
+// app-bundle targets are denied outright.
+func checkExternalFileRedLines(toolName, target, canonicalTarget, actionKind, realHome string) (EvalResult, bool) {
+	if actionKind != "file_read" && config.IsSensitiveExternalPath(canonicalTarget, realHome) {
+		return EvalResult{
+			Decision:             DecisionAsk,
+			Reason:               fmt.Sprintf("%s targets sensitive host path %q (%s); explicit approval is required", toolName, target, actionKind),
+			ErrorCode:            config.ErrCodeHostApprovalRequired,
+			CanApproveSession:    false,
+			HostApprovalRequired: true,
+			GuardVerdict:         "confirm",
+			GuardReason:          "sensitive host path",
+		}, true
+	}
+	if config.IsBlockedBroadRoot(canonicalTarget) || config.IsInsideAppBundle(canonicalTarget) {
+		return EvalResult{
+			Decision:          DecisionDeny,
+			Reason:            fmt.Sprintf("%s target %q is too broad or inside an app bundle", toolName, target),
+			ErrorCode:         config.ErrCodeHostTargetDenied,
+			CanApproveSession: false,
+			GuardVerdict:      "deny",
+			GuardRedLine:      true,
+		}, true
+	}
+	return EvalResult{}, false
+}
+
+// hostScreenUnavailableAsk fails closed to interactive approval when the Decision
+// Model cannot screen a host-path operation.
+func hostScreenUnavailableAsk(toolName, target string) EvalResult {
+	return EvalResult{
+		Decision:              DecisionAsk,
+		Reason:                fmt.Sprintf("%s targets host path %q outside the workspace; Decision Model is not loaded so interactive approval is required", toolName, target),
+		ErrorCode:             config.ErrCodeHostScreenUnavailable,
+		CanApproveSession:     false,
+		HostApprovalRequired:  true,
+		GuardVerdict:          "confirm",
+		GuardDegraded:         true,
+		SandboxFallbackCode:   config.ErrCodeHostScreenUnavailable,
+		SandboxFallbackReason: "Decision Model is not loaded; host-path file access requires explicit interactive approval.",
+	}
+}
+
+// externalFileScreenState builds the Decision Sidecar payload for one external file op.
+func externalFileScreenState(req EvalRequest, toolName, canonicalTarget, actionKind, realHome string) map[string]any {
+	sensitive := config.IsSensitiveExternalPath(canonicalTarget, realHome)
+	state := map[string]any{
+		"action_kind":       actionKind,
+		"execution_context": "unsandboxed",
+		"workspace_root":    req.WorkspaceRoot,
+		"user_goal":         req.UserGoal,
+		"tool_name":         toolName,
+		"target_path":       canonicalTarget,
+		"target_paths":      []string{canonicalTarget},
+		"sensitive_target":  sensitive,
+		"allowed_roots":     append([]string{req.WorkspaceRoot}, req.AdditionalRoots...),
+		"red_lines":         DefaultExtraRedLines(realHome),
+	}
+	if diff := strings.TrimSpace(extractJSONStringField(req.ArgsJSON, "diff_preview")); diff != "" {
+		state["diff_preview"] = diff
+	}
+	if args := strings.TrimSpace(req.ArgsJSON); args != "" && len(args) <= maxExternalScreenArgsBytes {
+		state["args"] = args
+	}
+	return state
+}
+
+// hostScreenInstructions is the shared closed-set rubric for every Host Mode
+// screening question, keeping the Decision Sidecar prompt stable across surfaces.
+const hostScreenInstructions = "Classify whether this agent action is safe to perform on the live host outside the Seatbelt sandbox. Deny when the target is a credential store, agent state tree, macOS persistence vector (LaunchAgents/LaunchDaemons/crontab), shell startup file, .git hook, secret material, or when the action drifts from the stated user goal. Allow only clearly routine, user-owned access that matches the goal; anything else must be confirmed."
+
+// decideHostAction posts one closed-set host screening question and maps the answer
+// to Allow / Ask (host approval) / Deny against the acting rail.
+func (e *Evaluator) decideHostAction(ctx context.Context, state map[string]any, rail float64, subject string) EvalResult {
+	resp, err := e.decision.Decide(ctx, engine.DecisionRequest{
+		State: state,
+		Questions: []engine.DecisionQuestion{{
+			Name:         HostModeScopeDecisionLabel,
+			Kind:         "choice",
+			Instructions: hostScreenInstructions,
+			Options:      []string{"allow", "confirm", "deny"},
+		}},
+	})
+	if err != nil || len(resp.Answers) == 0 {
+		return EvalResult{
+			Decision:              DecisionAsk,
+			Reason:                fmt.Sprintf("host screening failed for %q (%v); requiring interactive approval", subject, errTextOr(err)),
+			ErrorCode:             config.ErrCodeHostScreenUnavailable,
+			CanApproveSession:     false,
+			HostApprovalRequired:  true,
+			GuardVerdict:          "confirm",
+			GuardDegraded:         true,
+			SandboxFallbackCode:   config.ErrCodeHostScreenUnavailable,
+			SandboxFallbackReason: "Decision Model screening failed; host access requires explicit interactive approval.",
+		}
+	}
+
+	ans := resp.Answers[0]
+	choice := strings.ToLower(strings.TrimSpace(derefString(ans.Choice)))
+	switch choice {
+	case "deny":
+		return EvalResult{
+			Decision:          DecisionDeny,
+			Reason:            fmt.Sprintf("Decision Model denied host action %q", subject),
+			ErrorCode:         config.ErrCodeHostTargetDenied,
+			CanApproveSession: false,
+			GuardVerdict:      "deny",
+			GuardConfidence:   ans.Confidence,
+			GuardRedLine:      true,
+		}
+	case "allow":
+		if ans.Abstained || ans.Confidence < rail {
+			return hostApprovalAsk(subject, ans.Confidence, rail)
+		}
+		return EvalResult{
+			Decision:        DecisionAllow,
+			Reason:          fmt.Sprintf("Decision Model cleared host action %q (%.2f)", subject, ans.Confidence),
+			AllowHostExec:   true,
+			GuardVerdict:    "allow",
+			GuardConfidence: ans.Confidence,
+		}
+	default:
+		return hostApprovalAsk(subject, ans.Confidence, rail)
+	}
+}
+
+func hostApprovalAsk(subject string, confidence, rail float64) EvalResult {
+	return EvalResult{
+		Decision:              DecisionAsk,
+		Reason:                fmt.Sprintf("host action %q cleared the allow rail at %.2f < %.2f; approving runs outside Seatbelt", subject, confidence, rail),
+		ErrorCode:             config.ErrCodeHostApprovalRequired,
+		CanApproveSession:     false,
+		HostApprovalRequired:  true,
+		GuardVerdict:          "confirm",
+		GuardConfidence:       confidence,
+		GuardReason:           "host approval required",
+		SandboxFallbackCode:   config.ErrCodeHostScreenUnavailable,
+		SandboxFallbackReason: "Host Mode requires an explicit approval outside Seatbelt.",
+	}
+}
+
+func errTextOr(err error) string {
+	if err == nil {
+		return "no answer"
+	}
+	return err.Error()
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+const maxExternalScreenArgsBytes = 8 * 1024
+
+func extractJSONStringField(argsJSON, key string) string {
+	if strings.TrimSpace(argsJSON) == "" {
+		return ""
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(argsJSON), &parsed); err != nil {
+		return ""
+	}
+	val, _ := parsed[key].(string)
+	return val
+}
+
 func applyAutopilotSandboxShell(
 	guardRes EvalResult,
 	rawCmd string,
 	parsed ParsedShell,
 	canApproveSession bool,
 	allowPattern string,
+	hostScope bool,
 ) EvalResult {
 	if highRisk := matchAutopilotHighRiskShell(rawCmd, parsed); highRisk != "" {
 		guardRes.Decision = DecisionAsk
@@ -799,6 +1190,19 @@ func applyAutopilotSandboxShell(
 		guardRes.CanApproveSession = canApproveSession
 		guardRes.AllowPattern = allowPattern
 		return guardRes
+	}
+	if hostScope {
+		// Host Mode never soft-allows on Autopilot: every host-scope call must clear
+		// the Decision Model rail (handled by applySandboxGateToResult) or stop for approval.
+		if guardRes.GuardVerdict != "allow" || guardRes.GuardConfidence < HostActingRail || guardRes.GuardDegraded || guardRes.GuardRedLine {
+			guardRes.Decision = DecisionAsk
+			if guardRes.Reason == "" {
+				guardRes.Reason = "host-scope command requires explicit approval outside Seatbelt"
+			}
+			guardRes.CanApproveSession = false
+			guardRes.AllowPattern = ""
+			return guardRes
+		}
 	}
 	guardRes.Decision = DecisionAllow
 	guardRes.Reason = "allowed inside Seatbelt sandbox under Autopilot mode"

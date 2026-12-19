@@ -12,6 +12,7 @@ import { submitComposerOrQueue } from "./composer-actions.js";
 import { createComposerDraftStore, DEFAULT_COMPOSER_PLACEHOLDER } from "./composer-drafts.js";
 import { createComposerPalettes } from "./composer-palette.js";
 import { activateGoalMode, createComposerToolbar, toggleSessionAutopilot, toggleSessionPlanMode, toggleSessionWebAccess } from "./composer-toolbar.js";
+import { addSessionFolder, toggleSessionHostMode } from "./host-mode.js";
 import { renderQuestionCard } from "./question-card.js";
 import { createQueueTray } from "./queue-tray.js";
 import { createSessionPanels } from "./session-panels.js";
@@ -19,9 +20,10 @@ import { renderToolCard } from "./tool-card.js";
 import { renderInlineWarning } from "./warning-review.js";
 import {
   buildMessageActionsFooter, collectMediaAttachments, computeTurnDurationsByMsgId, createLiveTurnArticle,
-  executeUndoLastTurn, findFinalAssistantMsgIds, formatTurnStatusText, handleSlashCommand, mountQuestionCards,
+  executeUndoLastTurn, findFinalAssistantMsgIds, formatTurnStatusText, mountQuestionCards,
   patchLiveToolOutputs, patchUndoBusyGuardsDOM, renderEmptyConversationStage, renderMarkdownInto, renderMessagePartsGrouped,
 } from "./transcript-render.js";
+import { handleSlashCommand } from "./slash-commands.js";
 
 const SCROLL_LATCH_PX = 48;
 
@@ -90,6 +92,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     onToggleWeb: () => runToolbarToggle("web", toggleSessionWebAccess),
     onTogglePlan: () => runToolbarToggle("plan", toggleSessionPlanMode),
     onToggleAutopilot: () => runToolbarToggle("autopilot", toggleSessionAutopilot),
+    onToggleHost: () => runToolbarToggle("host", toggleSessionHostMode),
     onOpenPresets: () => palettes?.openPresets(),
   });
   const queueTray = createQueueTray({
@@ -185,6 +188,8 @@ export function createTranscript(container, store, api, bridge, callbacks) {
         onTogglePlan: () => runToolbarToggle("plan", toggleSessionPlanMode),
         onEnableGoal: () => runToolbarToggle("goal", activateGoalMode),
         onToggleAutopilot: () => runToolbarToggle("autopilot", toggleSessionAutopilot),
+        onToggleHost: () => runToolbarToggle("host", toggleSessionHostMode),
+        onAddFolder: (path) => addSessionFolder({ store, api, bridge, rootEl: callbacks.rootEl, path }),
         clearRefs: () => { pendingContextRefs = []; renderContextChips(); persistActiveDraft(); updateComposerState(store.getState()); },
       });
     },
@@ -435,7 +440,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     sendBtn.disabled = !session || sendingSessionIds.has(session.id) || !hasInput;
     effortSelect.disabled = !session;
     effortSelect.value = session?.params?.reasoning_effort || "inherit";
-    toolbar.update({ session, settings: state.settings, presets: state.presets });
+    toolbar.update({ session, settings: state.settings, presets: state.presets, storeState: state });
     syncLiveElapsed(state);
   }
 

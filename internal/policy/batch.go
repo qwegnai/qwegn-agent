@@ -19,16 +19,16 @@ type BatchGuardClient interface {
 }
 
 type pendingShellEval struct {
-	index            int
-	req              EvalRequest
-	mode             config.ApprovalMode
-	realHome         string
-	parsed           ParsedShell
-	explicitAsk      string
-	wantsUnsandboxed bool
-	diskBlocked      bool
-	rail             float64
-	concurrencySafe  bool
+	index           int
+	req             EvalRequest
+	mode            config.ApprovalMode
+	realHome        string
+	parsed          ParsedShell
+	explicitAsk     string
+	wantsHost       bool
+	diskBlocked     bool
+	rail            float64
+	concurrencySafe bool
 }
 
 type pendingExtMCPEval struct {
@@ -72,7 +72,7 @@ func (e *Evaluator) EvaluateBatch(ctx context.Context, reqs []EvalRequest) ([]Ev
 		results:  make([]EvalResult, len(reqs)),
 	}
 	for i, req := range reqs {
-		if err := e.classifyBatchItem(state, i, req); err != nil {
+		if err := e.classifyBatchItem(ctx, state, i, req); err != nil {
 			return nil, err
 		}
 	}
@@ -87,7 +87,7 @@ func (e *Evaluator) EvaluateBatch(ctx context.Context, reqs []EvalRequest) ([]Ev
 	if err := e.resolvePendingReadOnly(ctx, state, decisionChecked, decisionLoaded); err != nil {
 		return nil, err
 	}
-	resolvePendingExtMCP(state, decisionChecked, decisionLoaded)
+	resolvePendingExtMCP(e, ctx, state, decisionChecked, decisionLoaded)
 	e.resolvePendingShells(ctx, state, decisionChecked, decisionLoaded)
 	return state.results, nil
 }
@@ -102,8 +102,15 @@ func (e *Evaluator) resolveEffectiveMode(settings config.Settings, mode config.A
 	return mode
 }
 
-func (e *Evaluator) classifyBatchItem(state *batchEvalState, idx int, req EvalRequest) error {
+func (e *Evaluator) classifyBatchItem(ctx context.Context, state *batchEvalState, idx int, req EvalRequest) error {
 	mode := e.resolveEffectiveMode(state.settings, req.Mode)
+	// Mirror Evaluate: screen Host Mode file targets before the read-only-tool fast path.
+	if mode != config.ModeReadOnly {
+		if res, handled := e.screenExternalFileTool(ctx, state.settings, req); handled {
+			state.results[idx] = res
+			return nil
+		}
+	}
 	if res, handled := evaluatePreModeReadOnly(mode, state.settings, req); handled {
 		state.results[idx] = res
 		return nil
@@ -172,10 +179,10 @@ func (e *Evaluator) classifyBatchShell(state *batchEvalState, idx int, mode conf
 	}
 
 	concurrencySafe := parsed.Simple && IsReadOnlyShellCommand(parsed)
-	wantsUnsandboxed := !state.settings.Ergonomic.SandboxEnabled
-	diskBlocked := wantsUnsandboxed && !state.settings.Locked.AllowUnsandboxedExec
+	wantsHost := hostScopeRequested(req, state.settings)
+	diskBlocked := wantsHost && !state.settings.Locked.AllowUnsandboxedExec
 	explicitAsk := matchShellRuleSet(state.settings.Locked.ToolRules.Ask, req.Command, parsed)
-	if !wantsUnsandboxed && mode == config.ModeSandboxAuto && explicitAsk == "" && parsed.Simple {
+	if !wantsHost && mode == config.ModeSandboxAuto && explicitAsk == "" && parsed.Simple {
 		if allowed, ok := checkShellFastAllow(state.settings.Locked.ToolRules.Allow, req.SessionAllowRules, parsed.Canonical); ok {
 			allowed.ConcurrencySafe = concurrencySafe
 			state.results[idx] = allowed
@@ -184,16 +191,16 @@ func (e *Evaluator) classifyBatchShell(state *batchEvalState, idx int, mode conf
 	}
 
 	state.shellPending = append(state.shellPending, pendingShellEval{
-		index:            idx,
-		req:              req,
-		mode:             mode,
-		realHome:         realHome,
-		parsed:           parsed,
-		explicitAsk:      explicitAsk,
-		wantsUnsandboxed: wantsUnsandboxed,
-		diskBlocked:      diskBlocked,
-		rail:             e.effectiveShellRail(wantsUnsandboxed, diskBlocked),
-		concurrencySafe:  concurrencySafe,
+		index:           idx,
+		req:             req,
+		mode:            mode,
+		realHome:        realHome,
+		parsed:          parsed,
+		explicitAsk:     explicitAsk,
+		wantsHost:       wantsHost,
+		diskBlocked:     diskBlocked,
+		rail:            e.effectiveHostRail(wantsHost, diskBlocked),
+		concurrencySafe: concurrencySafe,
 	})
 	return nil
 }
@@ -209,10 +216,14 @@ func (e *Evaluator) resolvePendingReadOnly(ctx context.Context, state *batchEval
 	return nil
 }
 
-func resolvePendingExtMCP(state *batchEvalState, decisionChecked, decisionLoaded bool) {
+func resolvePendingExtMCP(e *Evaluator, ctx context.Context, state *batchEvalState, decisionChecked, decisionLoaded bool) {
 	for _, p := range state.extMCPPending {
 		if decisionChecked && !decisionLoaded {
 			state.results[p.index] = externalMCPDecisionUnloadedResult(p.req.ToolName)
+			continue
+		}
+		if res, handled := e.screenExternalMCPCall(ctx, p.req); handled {
+			state.results[p.index] = res
 			continue
 		}
 		state.results[p.index] = finishOtherMutatingTool(p.mode, p.req)
@@ -278,9 +289,9 @@ func (e *Evaluator) finalizeUnloadedShell(p pendingShellEval) EvalResult {
 }
 
 func (e *Evaluator) finalizePendingShell(p pendingShellEval, guardRes EvalResult) EvalResult {
-	res := e.finalizeShellDecision(p.mode, p.req.Autopilot, p.explicitAsk, p.req.Command, p.parsed, p.req.SessionAllowRules, guardRes, p.rail)
+	res := e.finalizeShellDecision(p.mode, p.req.Autopilot, p.wantsHost, p.explicitAsk, p.req.Command, p.parsed, p.req.SessionAllowRules, guardRes, p.rail)
 	if res.Decision != DecisionDeny {
-		applySandboxGateToResult(&res, p.wantsUnsandboxed, p.diskBlocked, p.rail)
+		applySandboxGateToResult(&res, p.wantsHost, p.diskBlocked, p.rail)
 	}
 	res.ConcurrencySafe = p.concurrencySafe
 	return res

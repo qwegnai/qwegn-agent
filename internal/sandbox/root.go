@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
 )
 
 var (
@@ -16,7 +19,16 @@ var (
 	ErrTimeout        = errors.New("sandbox: TIMEOUT")
 	ErrPathEscaped    = errors.New("sandbox: PATH_ESCAPED")
 	ErrSymlinkBlocked = errors.New("sandbox: SYMLINK_BLOCKED")
+	ErrHostDenied     = errors.New("sandbox: HOST_TARGET_DENIED")
 )
+
+// ExtraRoot is one kernel-enforced root outside the session workspace, either a
+// disk-configured sandbox extra path or a user-attached additional root.
+type ExtraRoot struct {
+	Path     string // canonical absolute path
+	Root     *os.Root
+	Writable bool
+}
 
 // WorkspaceJail confines file operations via Go 1.27 os.OpenRoot (openat/O_NOFOLLOW).
 type WorkspaceJail struct {
@@ -25,11 +37,24 @@ type WorkspaceJail struct {
 	workspaceRoot *os.Root
 	scratchRoot   *os.Root
 	blobsRoot     *os.Root
+	extraRoots    []ExtraRoot
+	hostScope     bool
 }
 
 // OpenWorkspaceJail opens kernel-enforced os.Root handles for workspace, session scratch, and blobs.
 // Empty workspaceRoot is allowed (WorkspaceRoot() returns nil without error or panic).
 func OpenWorkspaceJail(workspaceRoot, sessionScratchDir, blobsDir string) (*WorkspaceJail, error) {
+	return OpenWorkspaceJailWithRoots(workspaceRoot, sessionScratchDir, blobsDir, nil, nil, false)
+}
+
+// OpenWorkspaceJailWithRoots additionally opens *os.Root handles for extra read/write roots
+// (disk sandbox_extra_*_paths and per-session additional_roots) and, when hostScope is true,
+// permits resolving absolute paths outside every attached root through a validated parent root.
+func OpenWorkspaceJailWithRoots(
+	workspaceRoot, sessionScratchDir, blobsDir string,
+	extraReads, extraWrites []string,
+	hostScope bool,
+) (*WorkspaceJail, error) {
 	if sessionScratchDir == "" || blobsDir == "" {
 		return nil, fmt.Errorf("%w: sessionScratchDir and blobsDir must not be empty", ErrPathEscaped)
 	}
@@ -37,7 +62,7 @@ func OpenWorkspaceJail(workspaceRoot, sessionScratchDir, blobsDir string) (*Work
 		return nil, err
 	}
 
-	j := &WorkspaceJail{}
+	j := &WorkspaceJail{hostScope: hostScope}
 	if workspaceRoot != "" {
 		canon, root, err := openCanonicalRoot(workspaceRoot, "workspace")
 		if err != nil {
@@ -61,7 +86,244 @@ func OpenWorkspaceJail(workspaceRoot, sessionScratchDir, blobsDir string) (*Work
 		return nil, err
 	}
 	j.blobsRoot = blobRoot
+
+	if err := j.openExtraRoots(extraReads, extraWrites); err != nil {
+		_ = j.Close()
+		return nil, err
+	}
 	return j, nil
+}
+
+func (j *WorkspaceJail) openExtraRoots(extraReads, extraWrites []string) error {
+	seen := make(map[string]struct{}, len(extraReads)+len(extraWrites))
+	open := func(raw string, writable bool, validate func(string) (string, error)) error {
+		clean, err := validate(raw)
+		if err != nil {
+			return fmt.Errorf("%w: extra root %q: %w", ErrPathEscaped, raw, err)
+		}
+		if j.workspacePath != "" && config.IsPathContained(clean, j.workspacePath) {
+			return nil // already confined by the workspace root
+		}
+		if _, dup := seen[clean]; dup {
+			return nil
+		}
+		root, err := os.OpenRoot(clean)
+		if err != nil {
+			return fmt.Errorf("%w: open extra root %q: %w", ErrPathEscaped, clean, err)
+		}
+		seen[clean] = struct{}{}
+		j.extraRoots = append(j.extraRoots, ExtraRoot{Path: clean, Root: root, Writable: writable})
+		return nil
+	}
+	for _, p := range extraReads {
+		if err := open(p, false, config.ValidateExtraReadPath); err != nil {
+			return err
+		}
+	}
+	for _, p := range extraWrites {
+		if err := open(p, true, config.ValidateExtraWritePath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ExtraRoots returns the attached extra roots outside the workspace, in attach order.
+func (j *WorkspaceJail) ExtraRoots() []ExtraRoot { return slices.Clone(j.extraRoots) }
+
+// HostScope reports whether this jail may resolve paths outside every attached root.
+func (j *WorkspaceJail) HostScope() bool { return j.hostScope }
+
+// ResolvedTarget describes one file operation target: the kernel-enforced root to operate in,
+// the root-relative path, the canonical absolute path, and whether it left the workspace jail.
+type ResolvedTarget struct {
+	Root      *os.Root
+	RelPath   string
+	Canonical string
+	External  bool
+	Writable  bool
+}
+
+// Resolve maps a tool-supplied path (relative or absolute) onto a confined *os.Root target.
+// Absolute paths resolve against the workspace root, then attached extra roots; when hostScope
+// is set and no attached root matches, the path resolves through a validated external parent root.
+func (j *WorkspaceJail) Resolve(rawPath string, wantWrite bool) (ResolvedTarget, error) {
+	if j == nil {
+		return ResolvedTarget{}, fmt.Errorf("%w: jail is nil", ErrPathEscaped)
+	}
+	trimmed := strings.TrimSpace(rawPath)
+	if strings.ContainsRune(trimmed, '\x00') {
+		return ResolvedTarget{}, fmt.Errorf("%w: path contains NUL byte", ErrPathEscaped)
+	}
+	if !filepath.IsAbs(trimmed) {
+		return j.resolveRelative(trimmed, rawPath)
+	}
+	return j.resolveAbsolute(trimmed, wantWrite)
+}
+
+// resolveRelative maps a workspace-relative path (including "" for the root) onto the
+// workspace *os.Root, preserving NormalizeWorkspacePath's legacy empty-path behavior.
+func (j *WorkspaceJail) resolveRelative(trimmed, rawPath string) (ResolvedTarget, error) {
+	if j.workspaceRoot == nil {
+		if trimmed == "" {
+			return ResolvedTarget{}, fmt.Errorf("%w: empty path requires a workspace root", ErrPathEscaped)
+		}
+		return ResolvedTarget{}, fmt.Errorf("%w: relative path %q requires a workspace root", ErrPathEscaped, rawPath)
+	}
+	if trimmed == "" {
+		return ResolvedTarget{Root: j.workspaceRoot, RelPath: ".", Canonical: j.workspacePath, Writable: true}, nil
+	}
+	rel, err := NormalizeWorkspacePath(j.workspacePath, trimmed)
+	if err != nil {
+		return ResolvedTarget{}, err
+	}
+	return ResolvedTarget{
+		Root:      j.workspaceRoot,
+		RelPath:   rel,
+		Canonical: filepath.Join(j.workspacePath, filepath.FromSlash(rel)),
+		Writable:  true,
+	}, nil
+}
+
+// resolveAbsolute maps an absolute path onto the workspace root, then the attached
+// extra roots, then (Host Mode only) a validated external parent root.
+func (j *WorkspaceJail) resolveAbsolute(canonPath string, wantWrite bool) (ResolvedTarget, error) {
+	canon := canonicalizeTarget(canonPath)
+	if j.workspaceRoot != nil {
+		if rel, err := containedRelPath(j.workspacePath, canon); err == nil {
+			return ResolvedTarget{Root: j.workspaceRoot, RelPath: rel, Canonical: canon, Writable: true}, nil
+		}
+	}
+	if target, found, err := j.resolveExtraRoot(canon, canonPath, wantWrite); err != nil {
+		return ResolvedTarget{}, err
+	} else if found {
+		return target, nil
+	}
+	if !j.hostScope {
+		return ResolvedTarget{}, fmt.Errorf("%w: path %q is outside the workspace and attached roots", ErrPathEscaped, canonPath)
+	}
+	return j.resolveExternalRoot(canonPath, wantWrite)
+}
+
+// resolveExtraRoot matches a canonical absolute path against the attached extra roots.
+func (j *WorkspaceJail) resolveExtraRoot(canon, rawPath string, wantWrite bool) (ResolvedTarget, bool, error) {
+	for _, extra := range j.extraRoots {
+		if !config.IsPathContained(canon, extra.Path) && canon != extra.Path {
+			continue
+		}
+		if wantWrite && !extra.Writable {
+			return ResolvedTarget{}, true, fmt.Errorf("%w: path %q resolves to read-only extra root %q", ErrHostDenied, rawPath, extra.Path)
+		}
+		rel, err := containedRelPath(extra.Path, canon)
+		if err != nil {
+			return ResolvedTarget{}, true, err
+		}
+		return ResolvedTarget{Root: extra.Root, RelPath: rel, Canonical: canon, External: true, Writable: extra.Writable}, true, nil
+	}
+	return ResolvedTarget{}, false, nil
+}
+
+// resolveExternalRoot opens a validated parent-directory *os.Root for a Host Mode target,
+// preserving TOCTOU safety (no raw os.OpenFile on arbitrary paths) and hard red-lines.
+func (j *WorkspaceJail) resolveExternalRoot(rawPath string, wantWrite bool) (ResolvedTarget, error) {
+	root, parentCanon, rel, err := OpenExternalTargetRoot(rawPath, wantWrite)
+	if err != nil {
+		return ResolvedTarget{}, err
+	}
+	canonical := filepath.Join(parentCanon, filepath.FromSlash(rel))
+	if wantWrite && !isOwnedByCurrentUIDPath(canonical) && !isOwnedByCurrentUIDPath(parentCanon) {
+		_ = root.Close()
+		return ResolvedTarget{}, fmt.Errorf("%w: write target %q is not owned by the current user", ErrHostDenied, rawPath)
+	}
+	return ResolvedTarget{Root: root, RelPath: rel, Canonical: canonical, External: true, Writable: wantWrite}, nil
+}
+
+// OpenExternalTargetRoot validates an absolute Host Mode path and returns a short-lived
+// *os.Root anchored at the deepest existing ancestor directory, plus the root-relative target path.
+// Hard red-lines (credential trees, agent state, protected OS prefixes, app bundles) fail closed.
+func OpenExternalTargetRoot(rawPath string, wantWrite bool) (*os.Root, string, string, error) {
+	canonicalTarget, err := canonicalHostTarget(rawPath)
+	if err != nil {
+		return nil, "", "", err
+	}
+	canonicalParent := filepath.Dir(canonicalTarget)
+	if err := checkHostTargetAllowed(rawPath, canonicalParent, canonicalTarget); err != nil {
+		return nil, "", "", err
+	}
+	root, err := os.OpenRoot(canonicalParent)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("%w: open host parent root %q: %w", ErrPathEscaped, canonicalParent, err)
+	}
+	rel, err := containedRelPath(canonicalParent, canonicalTarget)
+	if err != nil {
+		_ = root.Close()
+		return nil, "", "", fmt.Errorf("%w: cannot relativize host target %q: %w", ErrPathEscaped, rawPath, err)
+	}
+	return root, canonicalParent, rel, nil
+}
+
+// canonicalHostTarget expands ~ and resolves the absolute Host Mode target through its
+// deepest existing ancestor, so filepath.Rel never emits an escaping ".." path
+// (macOS /tmp -> /private/tmp).
+func canonicalHostTarget(rawPath string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+		return "", fmt.Errorf("%w: empty or NUL path", ErrPathEscaped)
+	}
+	expanded, err := config.ExpandTilde(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrPathEscaped, err)
+	}
+	abs, err := filepath.Abs(expanded)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrPathEscaped, err)
+	}
+	return resolveExistingAncestor(abs), nil
+}
+
+// checkHostTargetAllowed enforces the Host Mode hard red-lines on a canonical target
+// and its parent, returning a wrapped ErrHostDenied error when the target is refused.
+func checkHostTargetAllowed(rawPath, canonicalParent, canonicalTarget string) error {
+	if config.IsSensitiveExternalPath(canonicalParent, "") || config.IsSensitiveExternalPath(canonicalTarget, "") {
+		return fmt.Errorf("%w: host target %q is a protected credential, agent-state, or persistence path", ErrHostDenied, rawPath)
+	}
+	for _, prefix := range config.BlockedSystemPrefixes() {
+		if config.IsPathContained(canonicalParent, prefix) || config.IsPathContained(canonicalTarget, prefix) {
+			return fmt.Errorf("%w: host target %q is inside protected system path %q", ErrHostDenied, rawPath, prefix)
+		}
+	}
+	if config.IsBlockedBroadRoot(canonicalParent) || config.IsInsideAppBundle(canonicalParent) {
+		return fmt.Errorf("%w: host target %q is too broad or inside an app bundle", ErrHostDenied, rawPath)
+	}
+	return nil
+}
+
+func containedRelPath(rootCanon, targetCanon string) (string, error) {
+	rel, err := filepath.Rel(rootCanon, targetCanon)
+	if err != nil {
+		return "", fmt.Errorf("%w: path %q is outside root %q", ErrPathEscaped, targetCanon, rootCanon)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: path %q escapes root %q", ErrPathEscaped, targetCanon, rootCanon)
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+func canonicalizeTarget(rawPath string) string {
+	clean := filepath.Clean(rawPath)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return resolveExistingAncestor(clean)
+}
+
+func isOwnedByCurrentUIDPath(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Getuid()
 }
 
 func ensureJailDirs(sessionScratchDir, blobsDir string) error {
@@ -118,6 +380,12 @@ func (j *WorkspaceJail) Close() error {
 		return nil
 	}
 	var errs []error
+	for _, extra := range j.extraRoots {
+		if extra.Root != nil {
+			errs = append(errs, extra.Root.Close())
+		}
+	}
+	j.extraRoots = nil
 	if j.workspaceRoot != nil {
 		errs = append(errs, j.workspaceRoot.Close())
 		j.workspaceRoot = nil

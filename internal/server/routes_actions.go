@@ -125,7 +125,7 @@ func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
 		return
 	}
-	comp, err := s.loop.CompactNow(r.Context(), id, req.KeepTailCount)
+	comp, noop, err := s.loop.CompactNow(r.Context(), id, req.KeepTailCount)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
@@ -143,6 +143,7 @@ func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
 		"prompt_tokens_after":  comp.TokensAfter,
 		"fallback_used":        comp.FallbackUsed,
 		"archived_count":       comp.ArchivedCount,
+		"noop":                 noop,
 	})
 }
 

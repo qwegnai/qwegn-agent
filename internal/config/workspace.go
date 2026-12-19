@@ -320,6 +320,23 @@ func checkWorkspacePathPolicy(canonical string, allowedRoots []string) string {
 	return ""
 }
 
+// BlockedSystemPrefixes returns protected OS/system directory prefixes that no
+// workspace, extra root, or Host Mode target may reside inside.
+func BlockedSystemPrefixes() []string {
+	return blockedSystemPrefixes()
+}
+
+// IsBlockedBroadRoot reports whether canonical is one of the intentionally
+// excluded overly-broad filesystem roots (/ , /Users, /tmp, /var, ...).
+func IsBlockedBroadRoot(canonical string) bool {
+	return isBlockedBroadRoot(canonical)
+}
+
+// IsInsideAppBundle reports whether any path component targets a *.app bundle.
+func IsInsideAppBundle(path string) bool {
+	return isInsideAppBundle(path)
+}
+
 func blockedSystemPrefixes() []string {
 	return []string{
 		"/etc",

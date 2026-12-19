@@ -38,7 +38,7 @@ func (m *Manager) executeOneToolCall(
 		return true
 	}
 
-	evalReq := m.buildPolicyEvalRequest(ctx, sess, tool, tc)
+	evalReq := m.buildPolicyEvalRequest(ctx, sess, tool, tc, userGoal)
 	evalRes, err := m.policy.Evaluate(ctx, evalReq)
 	toolErrored, _ := m.executePreparedToolCall(ctx, run, sess, assistantMsgID, userGoal, maxSteps, budget, tc, tool, known, evalReq, evalRes, err)
 	return toolErrored
@@ -82,14 +82,17 @@ func (m *Manager) executePreparedToolCall(
 	if evalRes.Decision == policy.DecisionDeny {
 		return m.finalizeDeniedToolRun(ctx, run, sess.ID, toolRun, evalRes.ErrorCode, evalRes.Reason), false
 	}
+	hostApproved := false
 	if evalRes.Decision == policy.DecisionAsk {
 		triggeredApproval = true
 		if ok, cont := m.handlePendingToolApproval(ctx, run, sess, toolRun, evalRes, maxSteps, budget); !ok {
 			return cont, triggeredApproval
 		}
+		hostApproved = evalRes.HostApprovalRequired
 	}
 
-	return m.runAuthorizedTool(ctx, run, sess, tool, toolRun, tc, userGoal, maxSteps, budget, evalRes.AllowUnsandboxed), triggeredApproval
+	allowHostExec := evalRes.AllowHostExec || (hostApproved && !evalRes.GuardRedLine)
+	return m.runAuthorizedTool(ctx, run, sess, tool, toolRun, tc, userGoal, maxSteps, budget, allowHostExec), triggeredApproval
 }
 
 func (m *Manager) emitPolicyEvalWarnings(sessID, toolName string, evalReq policy.EvalRequest, evalRes policy.EvalResult) {
@@ -105,12 +108,12 @@ func (m *Manager) emitPolicyEvalWarnings(sessID, toolName string, evalReq policy
 	}
 }
 
-func (m *Manager) buildPolicyEvalRequest(ctx context.Context, sess store.Session, tool tools.Tool, tc engine.ToolCall) policy.EvalRequest {
+func (m *Manager) buildPolicyEvalRequest(ctx context.Context, sess store.Session, tool tools.Tool, tc engine.ToolCall, userGoal string) policy.EvalRequest {
 	rules, _ := m.store.ListSessionAllowRules(ctx, sess.ID)
-	return m.buildPolicyEvalRequestWithRules(sess, tool, tc, rules)
+	return m.buildPolicyEvalRequestWithRules(sess, tool, tc, rules, userGoal)
 }
 
-func (m *Manager) buildPolicyEvalRequestWithRules(sess store.Session, tool tools.Tool, tc engine.ToolCall, rules []store.SessionAllowRule) policy.EvalRequest {
+func (m *Manager) buildPolicyEvalRequestWithRules(sess store.Session, tool tools.Tool, tc engine.ToolCall, rules []store.SessionAllowRule, userGoal string) policy.EvalRequest {
 	allowPatterns := make([]string, 0, len(rules))
 	for _, r := range rules {
 		if r.ToolName == tc.Function.Name {
@@ -131,6 +134,9 @@ func (m *Manager) buildPolicyEvalRequestWithRules(sess store.Session, tool tools
 	return policy.EvalRequest{
 		SessionID:          sess.ID,
 		Mode:               sess.ApprovalMode,
+		ExecutionScope:     ResolveSessionExecutionScope(sess.ParamsJSON, settings),
+		UserGoal:           userGoal,
+		AdditionalRoots:    ResolveSessionAdditionalRoots(sess.ParamsJSON),
 		WorkspaceRoot:      sess.WorkspacePath,
 		RealHomeDir:        m.realHomeDir,
 		ToolName:           tc.Function.Name,
@@ -322,7 +328,7 @@ func (m *Manager) runAuthorizedTool(
 	tc engine.ToolCall,
 	userGoal string,
 	maxSteps, budget int,
-	allowUnsandboxed bool,
+	allowHostExec bool,
 ) bool {
 	startedAt := m.nowFn().UTC()
 	toolRun.Status = store.ToolRunRunning
@@ -338,19 +344,16 @@ func (m *Manager) runAuthorizedTool(
 		defer wsLock.Unlock()
 	}
 
-	jail, err := sandbox.OpenWorkspaceJail(
-		sess.WorkspacePath,
-		filepath.Join(m.dataDir, "scratch", sess.ID),
-		filepath.Join(m.dataDir, "blobs"),
-	)
+	settings := m.settings.Get()
+	bundle, err := OpenSessionJailBundle(sess.WorkspacePath, sess.ID, m.dataDir, settings, sess.ParamsJSON, allowHostExec)
 	if err != nil {
 		return m.finalizeToolError(ctx, run, sess.ID, toolRun, tc, "WORKSPACE_ERROR", err.Error())
 	}
+	jail := bundle.Jail
 	defer func() { _ = jail.Close() }()
 
-	settings := m.settings.Get()
 	throttler := newOutputThrottler(m.hub, sess.ID, run.turnID, toolRun.ID, m.nowFn)
-	env := m.buildToolExecEnv(run, sess, toolRun, jail, settings, userGoal, maxSteps, budget, allowUnsandboxed, throttler)
+	env := m.buildToolExecEnv(run, sess, toolRun, bundle, settings, userGoal, maxSteps, budget, allowHostExec, throttler)
 
 	budgeted, execErr := m.tools.Execute(ctx, env, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 	throttler.Flush()
@@ -361,13 +364,14 @@ func (m *Manager) buildToolExecEnv(
 	run *activeRun,
 	sess store.Session,
 	toolRun store.ToolRun,
-	jail *sandbox.WorkspaceJail,
+	bundle SessionJailBundle,
 	settings config.Settings,
 	userGoal string,
 	maxSteps, budget int,
-	allowUnsandboxed bool,
+	allowHostExec bool,
 	throttler *outputThrottler,
 ) tools.ExecEnv {
+	jail := bundle.Jail
 	return tools.ExecEnv{
 		SessionID:               sess.ID,
 		QwgSessionIDs:           EpisodicShardIDs(sess.ID, sess.QwgSessionID),
@@ -377,12 +381,14 @@ func (m *Manager) buildToolExecEnv(
 		AgentDataDir:            m.agentDataDir,
 		RealHomeDir:             m.realHomeDir,
 		Jail:                    jail,
+		ExecutionScope:          bundle.Scope,
+		AdditionalRoots:         bundle.AdditionalRoots,
 		EnvAllowlist:            settings.Locked.ShellEnvAllowlist,
 		EnvVars:                 settings.Ergonomic.ShellEnvVars,
 		SandboxExtraReadPaths:   settings.Locked.SandboxExtraReadPaths,
-		SandboxExtraWritePaths:  settings.Locked.SandboxExtraWritePaths,
+		SandboxExtraWritePaths:  append(append([]string{}, settings.Locked.SandboxExtraWritePaths...), bundle.AdditionalRoots...),
 		AllowBackgroundLoopback: settings.Locked.AllowBackgroundLoopback,
-		AllowUnsandboxed:        allowUnsandboxed,
+		AllowHostExec:           allowHostExec,
 		Processes:               m.processes,
 		WebToolsEnabled:         ResolveSessionWebEnabled(sess.ParamsJSON, settings),
 		WebSearchProvider:       settings.Ergonomic.WebSearchProvider,
@@ -624,6 +630,19 @@ func (m *Manager) appendToolResultMessage(
 	}, []store.MessagePart{part})
 }
 
+// hostReasonPrefix marks Host Mode escalations in the persisted guard reason so the
+// approval card badges them and IsHostApprovalReason can recognize them on reload.
+func hostReasonPrefix(evalRes policy.EvalResult) string {
+	switch {
+	case evalRes.AllowHostExec:
+		return "[host]"
+	case evalRes.HostApprovalRequired:
+		return "[host approval]"
+	default:
+		return ""
+	}
+}
+
 func buildInitialToolRun(
 	sessionID, messageID string,
 	tc engine.ToolCall,
@@ -640,10 +659,10 @@ func buildInitialToolRun(
 		conf = &c
 	}
 	var reason *string
-	if evalRes.AllowUnsandboxed {
-		r := "[unsandboxed]"
+	if prefix := hostReasonPrefix(evalRes); prefix != "" {
+		r := prefix
 		if evalRes.GuardReason != "" {
-			r = "[unsandboxed] " + evalRes.GuardReason
+			r += " " + evalRes.GuardReason
 		}
 		reason = &r
 	} else if evalRes.GuardReason != "" {

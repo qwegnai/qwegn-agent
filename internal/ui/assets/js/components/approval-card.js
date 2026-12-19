@@ -69,6 +69,16 @@ export function renderApprovalCard(approval, ctx) {
     ),
   ];
 
+  if (approval.host_approval === true) {
+    guardBadges.push(
+      h(
+        "span",
+        { className: "agent-guard-badge is-host", title: "Approving runs this action outside the Seatbelt sandbox" },
+        h("span", { "aria-hidden": "true", text: "⚠" }),
+        " Host · Outside Sandbox"
+      )
+    );
+  }
   if (approval.guard_degraded) {
     guardBadges.push(
       h(
@@ -189,7 +199,8 @@ export function renderApprovalCard(approval, ctx) {
   }
 
   if (isPending) {
-    actionsWrap.appendChild(makeActionButton("Approve Once", "approve_once", "btn btn-primary btn-sm"));
+    const approveOnceLabel = approval.host_approval === true ? "Approve Once (Outside Sandbox)" : "Approve Once";
+    actionsWrap.appendChild(makeActionButton(approveOnceLabel, "approve_once", "btn btn-primary btn-sm"));
     if (approval.can_approve_session === true) {
       actionsWrap.appendChild(makeActionButton("Approve Session", "approve_session", "btn btn-sm"));
     }

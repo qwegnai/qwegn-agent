@@ -116,10 +116,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
           return;
         }
         if (eventName === "compaction.completed") {
-          announce(
-            rootEl,
-            `Context compacted from ${data.prompt_tokens_before} to ${data.prompt_tokens_after} tokens`
-          );
+          if (!data.noop) announce(rootEl, `Context compacted from ${data.prompt_tokens_before} to ${data.prompt_tokens_after} tokens`);
         } else if (eventName === "turn.completed") {
           announce(rootEl, "Agent turn completed");
         } else if (eventName === "turn.stopped") {

@@ -541,7 +541,7 @@ func TestCompactionShardRotationAndFallback(t *testing.T) {
 		_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleAssistant}, []store.MessagePart{{Kind: store.PartText, TextBody: &a}})
 	}
 
-	comp, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 2)
+	comp, _, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 2)
 	if err != nil {
 		t.Fatalf("CompactNow: %v", err)
 	}
@@ -564,6 +564,51 @@ func TestCompactionShardRotationAndFallback(t *testing.T) {
 	shards := loop.EpisodicShardIDs(updatedSess.ID, updatedSess.QwgSessionID)
 	if len(shards) != 2 || shards[0] != updatedSess.ID || shards[1] != updatedSess.ID+"_e2" {
 		t.Fatalf("unexpected EpisodicShardIDs: %v", shards)
+	}
+}
+
+// TestCompactNowNoopKeepsTranscriptIntact verifies that manual compaction on a session whose
+// messages all fit inside the retained tail is a noop: nothing is persisted, tokens are unchanged,
+// messages stay active, and CoversThroughSeq never claims new coverage (no false UI badges).
+func TestCompactNowNoopKeepsTranscriptIntact(t *testing.T) {
+	t.Parallel()
+
+	eng := &fakeEngine{contextBudget: 4000}
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+
+	u := "only message"
+	if _, err := h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleUser}, []store.MessagePart{{Kind: store.PartText, TextBody: &u}}); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+
+	comp, noop, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 6)
+	if err != nil {
+		t.Fatalf("CompactNow: %v", err)
+	}
+	if !noop {
+		t.Fatalf("expected noop compaction for single-group session, got %+v", comp)
+	}
+	if comp.CoversThroughSeq != 0 {
+		t.Fatalf("noop compaction must not claim new seq coverage, got %d", comp.CoversThroughSeq)
+	}
+	if comp.TokensBefore != comp.TokensAfter {
+		t.Fatalf("noop tokens must be unchanged: before=%d after=%d", comp.TokensBefore, comp.TokensAfter)
+	}
+	rows, err := h.st.ListCompactions(t.Context(), h.sess.ID)
+	if err != nil {
+		t.Fatalf("ListCompactions: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("noop compaction must not persist a compactions row, got %d", len(rows))
+	}
+	msgs, _, err := h.st.ListMessages(t.Context(), h.sess.ID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	for _, m := range msgs {
+		if m.CompactionState != store.CompactionActive {
+			t.Fatalf("noop compaction must leave messages active, seq=%d state=%q", m.Seq, m.CompactionState)
+		}
 	}
 }
 
@@ -676,7 +721,7 @@ func TestAtomicCompactionNeverSplitsAssistantAndToolPair(t *testing.T) {
 	_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleUser}, []store.MessagePart{{Kind: store.PartText, TextBody: &u2}})
 	_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleAssistant}, []store.MessagePart{{Kind: store.PartText, TextBody: &a2}})
 
-	if _, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 2); err != nil {
+	if _, _, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 2); err != nil {
 		t.Fatalf("CompactNow: %v", err)
 	}
 	msgs, _, err := h.st.ListMessages(t.Context(), h.sess.ID)
@@ -757,7 +802,7 @@ func TestCompactNowBlocksConcurrentStartTurnAndSendsTightEffTail(t *testing.T) {
 
 	compactDone := make(chan error, 1)
 	go func() {
-		_, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 6)
+		_, _, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 6)
 		compactDone <- err
 	}()
 
@@ -1447,6 +1492,103 @@ func TestReasoningContentLatchedEffortEmptyRetryAndOrphanRepair(t *testing.T) {
 	}
 	if !sawOrphanRepair {
 		t.Fatalf("expected orphaned tool_call repair message, got %+v", resumeReq.Messages)
+	}
+}
+
+// TestCompactNowSurvivesCallerCancel verifies manual compaction is detached from the caller's
+// request context: an HTTP client disconnect mid-compaction (qwegine proxy read timeout)
+// must not abort the work — it runs to completion on the manager lifecycle context and commits.
+func TestCompactNowSurvivesCallerCancel(t *testing.T) {
+	t.Parallel()
+
+	inCompact := make(chan struct{})
+	release := make(chan struct{})
+	eng := &fakeEngine{
+		contextBudget: 4000,
+		compactFn: func(_ context.Context, _ int, _ engine.CompactRequest) (engine.CompactResponse, error) {
+			close(inCompact)
+			<-release
+			return engine.CompactResponse{FallbackUsed: true}, nil
+		},
+	}
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+
+	for i := range 4 {
+		u := "user prompt " + string(rune('A'+i))
+		a := "assistant answer " + string(rune('A'+i))
+		_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleUser}, []store.MessagePart{{Kind: store.PartText, TextBody: &u}})
+		_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleAssistant}, []store.MessagePart{{Kind: store.PartText, TextBody: &a}})
+	}
+
+	callerCtx, cancelCaller := context.WithCancel(t.Context())
+	defer cancelCaller()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := h.mgr.CompactNow(callerCtx, h.sess.ID, 2)
+		done <- err
+	}()
+
+	<-inCompact
+	cancelCaller() // simulate the HTTP client / proxy disconnecting mid-compaction
+	close(release)
+
+	if err := <-done; err != nil {
+		t.Fatalf("CompactNow failed after caller cancel: %v", err)
+	}
+	rows, err := h.st.ListCompactions(t.Context(), h.sess.ID)
+	if err != nil {
+		t.Fatalf("ListCompactions: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("expected detached compaction to commit exactly 1 row, got %d", len(rows))
+	}
+}
+
+// TestCompactionSkipsWhenSummaryInflatesContext verifies the minimum-savings guard: when the
+// summarized prompt estimate would not shrink (verbose summary vs tiny folded content),
+// compaction reports a noop and persists nothing.
+func TestCompactionSkipsWhenSummaryInflatesContext(t *testing.T) {
+	t.Parallel()
+
+	verbose := strings.Repeat("verbose summary filler. ", 400) // ~8800 B ≈ 2200 est. tokens
+	eng := &fakeEngine{
+		contextBudget: 100000,
+		chatHandler: func(_ context.Context, _ int, _ engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			return onChunk(engine.ChatChunk{TextDelta: verbose, FinishReason: "stop"})
+		},
+	}
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+
+	for i := range 3 {
+		u := "tiny message " + string(rune('A'+i))
+		_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleUser}, []store.MessagePart{{Kind: store.PartText, TextBody: &u}})
+	}
+
+	comp, noop, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 2)
+	if err != nil {
+		t.Fatalf("CompactNow: %v", err)
+	}
+	if !noop {
+		t.Fatalf("expected noop (no savings) compaction, got %+v", comp)
+	}
+	if comp.TokensBefore != comp.TokensAfter {
+		t.Fatalf("noop tokens must be unchanged: before=%d after=%d", comp.TokensBefore, comp.TokensAfter)
+	}
+	rows, err := h.st.ListCompactions(t.Context(), h.sess.ID)
+	if err != nil {
+		t.Fatalf("ListCompactions: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("no-savings compaction must not persist a row, got %d", len(rows))
+	}
+	msgs, _, err := h.st.ListMessages(t.Context(), h.sess.ID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	for _, m := range msgs {
+		if m.CompactionState != store.CompactionActive {
+			t.Fatalf("no-savings compaction must leave messages active, seq=%d state=%q", m.Seq, m.CompactionState)
+		}
 	}
 }
 

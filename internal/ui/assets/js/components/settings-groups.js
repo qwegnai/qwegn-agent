@@ -234,7 +234,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
       h("legend", { text: "Permissions & Sandbox" }),
       autoNoteEl,
       h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("label", { for: "agent-set-approval-mode", className: "agent-setting-row-title", text: "This computer" }), h("span", { className: "agent-setting-row-desc", text: "Default action posture for new local chats." })), modeSelect),
-      h("label", { for: "agent-set-sandbox-enabled", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Enforce Seatbelt Sandbox" }), h("span", { className: "agent-setting-row-desc", text: "Isolate shell commands inside macOS Seatbelt." })), sandboxSwitch),
+      h("label", { for: "agent-set-sandbox-enabled", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Enforce Seatbelt Sandbox" }), h("span", { className: "agent-setting-row-desc", text: "Default every chat to the sandbox. Turn off to start new chats in Host Mode (outside Seatbelt), always screened by the Decision Model." })), sandboxSwitch),
       sandboxBannerWrap,
       h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("label", { for: "agent-set-remote-mode", className: "agent-setting-row-title", text: "Remote" }), h("span", { id: "agent-remote-note", className: "agent-setting-row-desc", text: "Blocked (403 REMOTE_FORBIDDEN); local loopback/UDS only." })), remoteSelect),
       advancedDetails
@@ -288,7 +288,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
     lastCapState = capState;
     const allowed = Boolean(capState?.override_allowed);
     sandboxLocked = !allowed;
-    sandboxLockReason = capState?.override_reason || "Decision Model is not loaded. Load a Decision Model before disabling the Seatbelt sandbox.";
+    sandboxLockReason = capState?.override_reason || "Decision Model is not loaded. Load a Decision Model before enabling Host Mode.";
     sandboxSwitch.setAttribute("aria-disabled", allowed ? "false" : "true");
     loadDecisionBtn.hidden = allowed || capState?.override_reason_code !== "DECISION_MODEL_NOT_LOADED";
     if (!allowed) {
@@ -296,10 +296,10 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
       sandboxReasonText.textContent = `Sandbox locked ON: ${sandboxLockReason}`;
     } else if (!effectiveChecked) {
       sandboxBannerEl.className = "agent-sandbox-lock-banner is-caution";
-      sandboxReasonText.textContent = "Unsandboxed allowed while Decision Model is loaded (>= 0.85 confidence rail). Seatbelt auto-reenforces if the model unloads or degrades; AST red-lines stay active.";
+      sandboxReasonText.textContent = "Host Mode allowed while the Decision Model is loaded (>= 0.85 confidence rail). Seatbelt auto-reenforces if the model unloads or degrades; hard red-lines and AST red-lines stay active.";
     } else {
       sandboxBannerEl.className = "agent-sandbox-lock-banner";
-      sandboxReasonText.textContent = "Seatbelt sandbox is enforced. Decision Model is loaded, so you may toggle enforcement off if needed.";
+      sandboxReasonText.textContent = "Seatbelt sandbox is enforced. Decision Model is loaded, so you may switch new chats to Host Mode if needed.";
     }
   }
 

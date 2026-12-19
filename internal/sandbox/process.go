@@ -49,7 +49,7 @@ type BackgroundRequest struct {
 	SandboxExtraReadPaths  []string
 	SandboxExtraWritePaths []string
 	AllowLoopback          bool
-	Unsandboxed            bool // Only set by policy after live Decision Model approval.
+	HostExec               bool // Host Mode: only set by policy after live Decision Model approval or explicit user approval.
 	OnChange               func(sessionID string)
 }
 
@@ -375,15 +375,15 @@ func (pm *ProcessManager) launchManagedProcess(req BackgroundRequest, vp validat
 
 	procCtx, procCancel := context.WithCancel(context.Background())
 	var cmd *exec.Cmd
-	if req.Unsandboxed {
-		// #nosec G204 -- reachable only after live Decision Model approval with AST red-lines enforced.
+	if req.HostExec {
+		// #nosec G204 -- reachable only after live Decision Model approval or explicit user approval, with AST red-lines enforced.
 		cmd = exec.CommandContext(procCtx, "/bin/sh", "-c", "--", req.Command)
 	} else {
 		// #nosec G204 -- fixed /usr/bin/sandbox-exec wrapping validated inline Seatbelt profile.
 		cmd = exec.CommandContext(procCtx, pm.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
 	}
 	cmd.Dir = vp.workspace
-	cmd.Env = buildScrubbedEnv(vp.scratchEnv, vp.extraReads, req.EnvAllowlist, req.EnvVars)
+	cmd.Env = buildCommandEnv(vp, req.HostExec, req.EnvAllowlist, req.EnvVars)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Group termination is explicitly orchestrated by terminateGroup (-pgid).
 	cmd.Cancel = func() error { return nil }

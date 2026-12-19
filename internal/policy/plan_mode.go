@@ -186,7 +186,8 @@ func (e *Evaluator) evaluateReadOnlyShell(
 	if e.canUseDecisionForPlan(ctx, decisionChecked, decisionLoaded) {
 		res, decided := e.classifyMutationWithDecisionModel(ctx, req, "shell command")
 		if decided {
-			res.AllowUnsandboxed = false
+			res.AllowHostExec = false
+			res.HostApprovalRequired = false
 			res.ConcurrencySafe = concurrencySafe
 			return res, nil
 		}
@@ -224,7 +225,8 @@ func (e *Evaluator) evaluateReadOnlyMCP(
 	if e.canUseDecisionForPlan(ctx, decisionChecked, decisionLoaded) {
 		res, decided := e.classifyMutationWithDecisionModel(ctx, req, "MCP tool call")
 		if decided {
-			res.AllowUnsandboxed = false
+			res.AllowHostExec = false
+			res.HostApprovalRequired = false
 			return res
 		}
 	}

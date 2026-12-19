@@ -6,6 +6,7 @@
 
 import { h, iconSvg } from "../dom.js";
 import { announce } from "../platform.js";
+import { resolveHostModeCapability, resolveSessionHostMode } from "./host-mode.js";
 
 /**
  * Resolves whether Web tools (web_search, web_fetch, download_file) are enabled for a session.
@@ -246,7 +247,7 @@ function upgradeToolbarHintTooltips(items) {
   };
 }
 
-export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onAttachClick, onToggleWeb, onToggleAutopilot, onTogglePlan, onOpenPresets }) {
+export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onAttachClick, onToggleWeb, onToggleAutopilot, onTogglePlan, onToggleHost, onOpenPresets }) {
   const slashBtn = h("button", {
     id: "agent-slash-btn",
     type: "button",
@@ -306,6 +307,16 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
     on: { click: () => { if (!isAriaDisabled(planBtn)) onTogglePlan?.(); } },
   }, iconSvg("plan"), h("span", { text: "Plan" }));
 
+  const hostBtn = h("button", {
+    id: "agent-host-toggle-btn",
+    type: "button",
+    className: "agent-tb-btn agent-tb-toggle agent-tb-host",
+    "aria-pressed": "false",
+    "aria-label": "Host Mode: run outside the Seatbelt sandbox",
+    title: "Toggle Host Mode (/host): file edits and shell commands may run on the live host; every outside-workspace action is screened by the Decision Model",
+    on: { click: () => { if (!isAriaDisabled(hostBtn)) onToggleHost?.(); } },
+  }, h("span", { "aria-hidden": "true", text: "⚠" }), h("span", { text: "Host" }));
+
   const presetLabelEl = h("span", { text: "Coding Agent ▾" });
   const presetBtn = h("button", {
     id: "agent-preset-btn",
@@ -327,12 +338,12 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
     },
     h("div", { className: "agent-toolbar-group is-inputs", role: "group", "aria-label": "Insert context" }, slashBtn, mentionBtn, attachBtn),
     h("span", { className: "agent-toolbar-sep", role: "separator", "aria-orientation": "vertical" }),
-    h("div", { className: "agent-toolbar-group agent-mode-segment", role: "group", "aria-label": "Session capabilities" }, webBtn, planBtn, autopilotBtn),
+    h("div", { className: "agent-toolbar-group agent-mode-segment", role: "group", "aria-label": "Session capabilities" }, webBtn, planBtn, autopilotBtn, hostBtn),
     h("span", { className: "agent-toolbar-sep", role: "separator", "aria-orientation": "vertical" }),
     presetBtn
   );
 
-  const items = [slashBtn, mentionBtn, attachBtn, webBtn, planBtn, autopilotBtn, presetBtn];
+  const items = [slashBtn, mentionBtn, attachBtn, webBtn, planBtn, autopilotBtn, hostBtn, presetBtn];
   const cleanupFocus = installFocusgroupFallback(toolbarEl, items);
   const cleanupTips = upgradeToolbarHintTooltips(items);
 
@@ -341,8 +352,9 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
     webBtn,
     planBtn,
     autopilotBtn,
+    hostBtn,
     presetBtn,
-    update({ session, settings, presets }) {
+    update({ session, settings, presets, storeState }) {
       const noSession = !session;
       const diskBlocked = settings?.locked?.allow_web_tools === false;
       const webOn = !noSession && resolveSessionWebEnabled(session, settings);
@@ -369,6 +381,21 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
         autopilotBtn.setAttribute("aria-label", "Supervised Autopilot mode");
       }
       setAriaDisabled(autopilotBtn, noSession);
+
+      const hostOn = !noSession && resolveSessionHostMode(session, settings);
+      hostBtn.setAttribute("aria-pressed", hostOn ? "true" : "false");
+      hostBtn.classList.toggle("is-active", hostOn);
+      const cap = resolveHostModeCapability(settings, storeState || null);
+      hostBtn.title = cap.allowed
+        ? (hostOn
+          ? "Host Mode is ON: file edits and shell commands may run on the live host (/host to disable)"
+          : "Toggle Host Mode (/host): run outside the Seatbelt sandbox, screened by the Decision Model")
+        : cap.reason;
+      hostBtn.setAttribute(
+        "aria-label",
+        hostOn ? "Host Mode is on — actions may run outside the Seatbelt sandbox" : "Host Mode: run outside the Seatbelt sandbox"
+      );
+      setAriaDisabled(hostBtn, noSession || !cap.allowed);
 
       const activePreset = (presets || []).find((p) => p.id === (session?.preset_id || "coding-agent"));
       const presetName = planOn ? "Architect / Planner (Plan)" : (activePreset?.name || "Coding Agent");

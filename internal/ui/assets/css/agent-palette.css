@@ -308,6 +308,21 @@
   box-shadow: inset 0 0 0 1px rgba(103, 200, 255, 0.25);
 }
 
+/* Host Mode toggle uses the warning palette so an enabled boundary escape is unmistakable. */
+.agent-tb-host[aria-pressed="true"] {
+  background: rgba(251, 191, 36, 0.18);
+  border-color: rgba(251, 191, 36, 0.7);
+  color: #fde68a;
+  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.3);
+}
+
+@media (hover: hover) {
+  .agent-tb-host[aria-pressed="true"]:not([aria-disabled="true"]):hover {
+    background: rgba(251, 191, 36, 0.26);
+    border-color: rgba(251, 191, 36, 0.85);
+  }
+}
+
 @media (hover: hover) {
   .agent-tb-btn:not([aria-disabled="true"]):hover {
     background: rgba(255, 255, 255, 0.08);

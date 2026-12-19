@@ -40,7 +40,7 @@ func executeRunShell(ctx context.Context, runner sandbox.Runner, env ExecEnv, ra
 		EnvVars:                env.EnvVars,
 		SandboxExtraReadPaths:  env.SandboxExtraReadPaths,
 		SandboxExtraWritePaths: env.SandboxExtraWritePaths,
-		Unsandboxed:            env.AllowUnsandboxed,
+		HostExec:               env.AllowHostExec,
 		Timeout:                timeout,
 		OnOutput:               env.OnOutput,
 	})
@@ -139,7 +139,7 @@ func executeBackgroundShell(ctx context.Context, env ExecEnv, args runShellArgs)
 		SandboxExtraReadPaths:  env.SandboxExtraReadPaths,
 		SandboxExtraWritePaths: env.SandboxExtraWritePaths,
 		AllowLoopback:          env.AllowBackgroundLoopback,
-		Unsandboxed:            env.AllowUnsandboxed,
+		HostExec:               env.AllowHostExec,
 		OnChange:               onChange,
 	})
 	if err != nil {

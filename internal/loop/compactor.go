@@ -118,14 +118,50 @@ func hasToolCallPart(parts []store.MessagePart) bool {
 	return false
 }
 
+// buildSummaryText merges tier-1 stubs or LLM/extractive summaries into the prior summary.
+func (m *Manager) buildSummaryText(
+	ctx context.Context,
+	sess store.Session,
+	priorSummary string,
+	summarizedGroups []atomicGroup,
+	tier1Stubs []string,
+	partsByMsg map[string][]store.MessagePart,
+) string {
+	if len(summarizedGroups) == 0 {
+		return priorSummary
+	}
+	if len(tier1Stubs) > 0 {
+		return mergeSummarySections(priorSummary, strings.Join(tier1Stubs, "\n"))
+	}
+	return m.summarizeGroups(ctx, sess, priorSummary, summarizedGroups, partsByMsg)
+}
+
+// buildNoopCompaction constructs a non-persisted noop compaction result whose CoversThroughSeq
+// stays at the prior compaction's value so the UI never badges messages as summarized.
+func (m *Manager) buildNoopCompaction(sess store.Session, priorSummary string, priorCovers, tokens int) store.Compaction {
+	return store.Compaction{
+		ID:               store.NewID(),
+		SessionID:        sess.ID,
+		CoversThroughSeq: priorCovers,
+		SummaryText:      priorSummary,
+		FallbackUsed:     false,
+		ArchivedCount:    0,
+		TokensBefore:     tokens,
+		TokensAfter:      tokens,
+		CreatedAt:        m.nowFn().UTC(),
+	}
+}
+
 // compactSession runs atomic-group compaction with 16 MiB shard rotation and 2-tier no-sidecar fallback.
+// The bool return reports a noop (nothing unpinned to fold): no compactions row is persisted and
+// CoversThroughSeq stays at the prior compaction's value so the UI never badges messages as summarized.
 func (m *Manager) compactSession(
 	ctx context.Context,
 	sess store.Session,
 	keepTailCount int,
 	trigger string,
 	contextBudget int,
-) (store.Compaction, error) {
+) (store.Compaction, bool, error) {
 	if keepTailCount <= 0 {
 		keepTailCount = defaultKeepTailCount
 	}
@@ -135,11 +171,11 @@ func (m *Manager) compactSession(
 
 	msgs, partsByMsg, err := m.store.ListMessages(ctx, sess.ID)
 	if err != nil {
-		return store.Compaction{}, err
+		return store.Compaction{}, false, err
 	}
 	priorComp, hasPrior, err := m.store.LatestCompaction(ctx, sess.ID)
 	if err != nil {
-		return store.Compaction{}, err
+		return store.Compaction{}, false, err
 	}
 	priorSummary := ""
 	if hasPrior {
@@ -159,19 +195,9 @@ func (m *Manager) compactSession(
 	m.hub.Publish(sess.ID, Event{Type: "compaction.started", Payload: startPayload, Timestamp: m.nowFn().UTC()})
 
 	if len(unpinned) == 0 {
-		noop := store.Compaction{
-			ID:               store.NewID(),
-			SessionID:        sess.ID,
-			CoversThroughSeq: max(lastActiveSeq(msgs), 1),
-			SummaryText:      priorSummary,
-			FallbackUsed:     false,
-			ArchivedCount:    0,
-			TokensBefore:     tokensBefore,
-			TokensAfter:      tokensBefore,
-			CreatedAt:        m.nowFn().UTC(),
-		}
-		m.emitCompactionCompleted(sess.ID, noop)
-		return noop, nil
+		noop := m.buildNoopCompaction(sess, priorSummary, priorComp.CoversThroughSeq, tokensBefore)
+		m.emitCompactionCompleted(sess.ID, noop, true)
+		return noop, true, nil
 	}
 
 	turns := buildCompactTurnInputs(groups, partsByMsg)
@@ -181,12 +207,7 @@ func (m *Manager) compactSession(
 		groups, partsByMsg, compactResp, compactErr, tokensBefore, contextBudget,
 	)
 
-	summaryText := priorSummary
-	if len(tier1Stubs) > 0 && len(summarizedGroups) > 0 {
-		summaryText = mergeSummarySections(priorSummary, strings.Join(tier1Stubs, "\n"))
-	} else if len(summarizedGroups) > 0 {
-		summaryText = m.summarizeGroups(ctx, sess, priorSummary, summarizedGroups, partsByMsg)
-	}
+	summaryText := m.buildSummaryText(ctx, sess, priorSummary, summarizedGroups, tier1Stubs, partsByMsg)
 
 	summarizedIDs := collectGroupMessageIDs(summarizedGroups)
 	droppedIDs := collectGroupMessageIDs(droppedGroups)
@@ -198,6 +219,24 @@ func (m *Manager) compactSession(
 	remainingGroups := filterRemainingGroups(groups, summarizedIDs, droppedIDs)
 	tokensAfter := estimatePromptTokens(0, summaryText, remainingGroups, partsByMsg)
 
+	// Minimum-savings guard: never persist a compaction whose replacement material (tier-1
+	// stubs / new summary beyond the prior summary already in context) is not smaller than
+	// the folded content (e.g. a verbose sidecar summary larger than the folded content, or
+	// an extractive fallback equal to it). Report a noop instead so no phantom compactions
+	// row, transcript badge, or token-meter increase is created.
+	replacementBytes := len(summaryText) - len(priorSummary)
+	replacementBytes = max(replacementBytes, 0)
+	foldedBytes := foldedGroupBytes(summarizedGroups, partsByMsg) + foldedGroupBytes(droppedGroups, partsByMsg)
+	if foldedBytes <= replacementBytes {
+		noSavings := m.buildNoopCompaction(sess, priorSummary, priorComp.CoversThroughSeq, tokensBefore)
+		m.logger.Warn("compaction skipped: no token savings",
+			"session_id", sess.ID, "trigger", trigger,
+			"tokens_before", tokensBefore, "tokens_after", tokensAfter,
+			"folded_bytes", foldedBytes, "replacement_bytes", replacementBytes)
+		m.emitCompactionCompleted(sess.ID, noSavings, true)
+		return noSavings, true, nil
+	}
+
 	committed, err := m.store.CommitCompaction(ctx, sess.ID, summarizedIDs, droppedIDs, store.Compaction{
 		SessionID:        sess.ID,
 		CoversThroughSeq: coversSeq,
@@ -208,11 +247,11 @@ func (m *Manager) compactSession(
 		TokensAfter:      tokensAfter,
 	})
 	if err != nil {
-		return store.Compaction{}, err
+		return store.Compaction{}, false, err
 	}
 	m.clearLatchedEffort(sess.ID)
-	m.emitCompactionCompleted(sess.ID, committed)
-	return committed, nil
+	m.emitCompactionCompleted(sess.ID, committed, false)
+	return committed, false, nil
 }
 
 func (m *Manager) callCompactWithShardRotation(
@@ -536,6 +575,22 @@ func collectGroupMessageIDs(groups []atomicGroup) []string {
 	return ids
 }
 
+// foldedGroupBytes sums the text-body bytes of the messages in the given groups (the
+// content removed from the prompt when those groups are summarized or dropped).
+func foldedGroupBytes(groups []atomicGroup, partsByMsg map[string][]store.MessagePart) int {
+	total := 0
+	for _, g := range groups {
+		for _, m := range g.messages {
+			for _, p := range partsByMsg[m.ID] {
+				if p.TextBody != nil {
+					total += len(*p.TextBody)
+				}
+			}
+		}
+	}
+	return total
+}
+
 func filterRemainingGroups(groups []atomicGroup, summarizedIDs, droppedIDs []string) []atomicGroup {
 	removed := make(map[string]struct{}, len(summarizedIDs)+len(droppedIDs))
 	for _, id := range summarizedIDs {
@@ -600,13 +655,14 @@ func extractToolResultMeta(payloadJSON *string) (toolName, blobRef string) {
 	return toolName, blobRef
 }
 
-func (m *Manager) emitCompactionCompleted(sessionID string, c store.Compaction) {
+func (m *Manager) emitCompactionCompleted(sessionID string, c store.Compaction, noop bool) {
 	payload, _ := json.Marshal(map[string]any{
 		"compaction":           ToCompactionDTO(c),
 		"prompt_tokens_before": c.TokensBefore,
 		"prompt_tokens_after":  c.TokensAfter,
 		"fallback_used":        c.FallbackUsed,
 		"archived_count":       c.ArchivedCount,
+		"noop":                 noop,
 	})
 	m.hub.Publish(sessionID, Event{
 		Type:      "compaction.completed",

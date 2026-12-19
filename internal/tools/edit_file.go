@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -73,31 +74,41 @@ func executeEditFile(ctx context.Context, env ExecEnv, blobs BlobStore, rawArgs 
 	if env.Jail == nil || env.Jail.WorkspaceRoot() == nil {
 		return Output{}, ErrNoWorkspace
 	}
-	normPath, err := sandbox.NormalizeWorkspacePath(env.Jail.WorkspacePath(), args.Path)
+	target, err := env.Jail.Resolve(args.Path, true)
 	if err != nil {
 		return Output{}, err
 	}
-	args.Path = normPath
+	args.Path = target.RelPath
 
 	action := store.EditAction(args.Action)
 	if action == "" {
 		action = store.EditActionModify
 	}
 
-	root := env.Jail.WorkspaceRoot()
+	root := target.Root
 	switch action {
 	case store.EditActionCreate:
-		return applyCreate(ctx, root, blobs, args)
+		return applyCreate(ctx, root, blobs, args, target)
 	case store.EditActionModify:
-		return applyModify(ctx, root, blobs, args)
+		return applyModify(ctx, root, blobs, args, target)
 	case store.EditActionDelete:
-		return applyDelete(ctx, root, blobs, args)
+		return applyDelete(ctx, root, blobs, args, target)
 	default:
 		return Output{}, fmt.Errorf("%w: unknown edit_file action %q", ErrInvalidArgs, args.Action)
 	}
 }
 
-func applyCreate(ctx context.Context, root *os.Root, blobs BlobStore, args editFileArgs) (Output, error) {
+// editDisplayPath is the path recorded in tool_runs.edited_path and shown in diffs:
+// relative for workspace/attached-root targets (undo resolves it through the jail),
+// canonical absolute for external Host Mode targets.
+func editDisplayPath(target sandbox.ResolvedTarget) string {
+	if !target.External {
+		return target.RelPath
+	}
+	return target.Canonical
+}
+
+func applyCreate(ctx context.Context, root *os.Root, blobs BlobStore, args editFileArgs, target sandbox.ResolvedTarget) (Output, error) {
 	if len(args.Edits) > 0 {
 		return Output{}, fmt.Errorf("%w: edit_file create does not accept edits[]", ErrInvalidArgs)
 	}
@@ -122,16 +133,16 @@ func applyCreate(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 		return Output{}, err
 	}
 
-	afterID, err := putEditBlob(ctx, blobs, store.BlobPurposeEditAfter, clean, newBytes)
+	afterID, err := putEditBlob(ctx, blobs, store.BlobPurposeEditAfter, editDisplayPath(target), newBytes)
 	if err != nil {
 		return Output{}, err
 	}
 	diff, stats := buildUnifiedDiff(clean, "", args.Replacement)
-	summary := fmt.Sprintf("Created %s (%d bytes, +%d lines).\n", clean, len(newBytes), stats.added)
+	summary := fmt.Sprintf("Created %s (%d bytes, +%d lines).\n", editDisplayPath(target), len(newBytes), stats.added)
 	return Output{
 		Raw: []byte(summary),
 		Edit: &EditMeta{
-			Path:         clean,
+			Path:         editDisplayPath(target),
 			Action:       store.EditActionCreate,
 			BeforeBlobID: "", // NULL in SQLite for create (Spec 02 §5.1).
 			AfterBlobID:  afterID,
@@ -140,7 +151,7 @@ func applyCreate(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 	}, nil
 }
 
-func applyModify(ctx context.Context, root *os.Root, blobs BlobStore, args editFileArgs) (Output, error) {
+func applyModify(ctx context.Context, root *os.Root, blobs BlobStore, args editFileArgs, target sandbox.ResolvedTarget) (Output, error) {
 	clean, err := sandbox.VerifyNoSymlinkComponents(root, args.Path, false)
 	if err != nil {
 		return Output{}, err
@@ -168,24 +179,24 @@ func applyModify(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 	}
 	newBytes := []byte(newText)
 
-	beforeID, err := putEditBlob(ctx, blobs, store.BlobPurposeEditBefore, clean, oldBytes)
+	beforeID, err := putEditBlob(ctx, blobs, store.BlobPurposeEditBefore, editDisplayPath(target), oldBytes)
 	if err != nil {
 		return Output{}, err
 	}
 	if err := atomicWriteInRoot(root, clean, newBytes, perm); err != nil {
 		return Output{}, err
 	}
-	afterID, err := putEditBlob(ctx, blobs, store.BlobPurposeEditAfter, clean, newBytes)
+	afterID, err := putEditBlob(ctx, blobs, store.BlobPurposeEditAfter, editDisplayPath(target), newBytes)
 	if err != nil {
 		return Output{}, err
 	}
 
 	diff, stats := buildUnifiedDiff(clean, oldText, newText)
-	summary := fmt.Sprintf("Edited %s (+%d -%d lines, %d -> %d bytes).\n", clean, stats.added, stats.removed, len(oldBytes), len(newBytes))
+	summary := fmt.Sprintf("Edited %s (+%d -%d lines, %d -> %d bytes).\n", editDisplayPath(target), stats.added, stats.removed, len(oldBytes), len(newBytes))
 	return Output{
 		Raw: []byte(summary),
 		Edit: &EditMeta{
-			Path:         clean,
+			Path:         editDisplayPath(target),
 			Action:       store.EditActionModify,
 			BeforeBlobID: beforeID,
 			AfterBlobID:  afterID,
@@ -313,7 +324,7 @@ func findAllTargetOffsets(haystack, needle string) []int {
 	}
 }
 
-func applyDelete(ctx context.Context, root *os.Root, blobs BlobStore, args editFileArgs) (Output, error) {
+func applyDelete(ctx context.Context, root *os.Root, blobs BlobStore, args editFileArgs, target sandbox.ResolvedTarget) (Output, error) {
 	if len(args.Edits) > 0 {
 		return Output{}, fmt.Errorf("%w: edit_file delete does not accept edits[]", ErrInvalidArgs)
 	}
@@ -329,7 +340,7 @@ func applyDelete(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 		return Output{}, err
 	}
 
-	beforeID, err := putEditBlob(ctx, blobs, store.BlobPurposeEditBefore, clean, oldBytes)
+	beforeID, err := putEditBlob(ctx, blobs, store.BlobPurposeEditBefore, editDisplayPath(target), oldBytes)
 	if err != nil {
 		return Output{}, err
 	}
@@ -338,11 +349,11 @@ func applyDelete(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 	}
 
 	diff, stats := buildUnifiedDiff(clean, string(oldBytes), "")
-	summary := fmt.Sprintf("Deleted %s (%d bytes, -%d lines).\n", clean, len(oldBytes), stats.removed)
+	summary := fmt.Sprintf("Deleted %s (%d bytes, -%d lines).\n", editDisplayPath(target), len(oldBytes), stats.removed)
 	return Output{
 		Raw: []byte(summary),
 		Edit: &EditMeta{
-			Path:         clean,
+			Path:         editDisplayPath(target),
 			Action:       store.EditActionDelete,
 			BeforeBlobID: beforeID,
 			AfterBlobID:  "", // NULL in SQLite for delete (Spec 02 §5.1).
@@ -352,17 +363,18 @@ func applyDelete(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 }
 
 // UndoEdit verifies SHA-256 drift inside os.OpenRoot and restores or deletes the edited file.
+// Workspace edits are recorded as jail-relative paths; Host Mode and attached-root
+// edits are recorded as canonical absolute paths and undo through a validated parent root.
 func UndoEdit(ctx context.Context, jail *sandbox.WorkspaceJail, blobs BlobStore, run store.ToolRun, force bool) (UndoResult, error) {
 	if err := ctx.Err(); err != nil {
 		return UndoResult{}, err
 	}
-	relPath, action, err := validateUndoPreconditions(jail, run)
+	editedPath, action, err := validateUndoPreconditions(jail, run)
 	if err != nil {
 		return UndoResult{}, err
 	}
 
-	root := jail.WorkspaceRoot()
-	clean, err := sandbox.VerifyNoSymlinkComponents(root, relPath, true)
+	root, clean, displayPath, err := undoTargetRoot(jail, editedPath)
 	if err != nil {
 		return UndoResult{}, err
 	}
@@ -371,11 +383,34 @@ func UndoEdit(ctx context.Context, jail *sandbox.WorkspaceJail, blobs BlobStore,
 		return UndoResult{}, err
 	}
 	if !force {
-		if err := checkUndoDrift(clean, action, run.AfterBlobID, actualSHA, exists); err != nil {
+		if err := checkUndoDrift(displayPath, action, run.AfterBlobID, actualSHA, exists); err != nil {
 			return UndoResult{}, err
 		}
 	}
 	return applyUndoAction(ctx, root, blobs, run, clean, action, exists, force)
+}
+
+// undoTargetRoot resolves a recorded edit path back onto a confined *os.Root.
+func undoTargetRoot(jail *sandbox.WorkspaceJail, editedPath string) (*os.Root, string, string, error) {
+	if filepath.IsAbs(editedPath) {
+		root, parentCanon, rel, err := sandbox.OpenExternalTargetRoot(editedPath, true)
+		if err != nil {
+			return nil, "", "", err
+		}
+		clean, err := sandbox.VerifyNoSymlinkComponents(root, rel, true)
+		if err != nil {
+			_ = root.Close()
+			return nil, "", "", err
+		}
+		return root, clean, filepath.Join(parentCanon, filepath.FromSlash(clean)), nil
+	}
+
+	root := jail.WorkspaceRoot()
+	clean, err := sandbox.VerifyNoSymlinkComponents(root, editedPath, true)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return root, clean, clean, nil
 }
 
 func validateUndoPreconditions(jail *sandbox.WorkspaceJail, run store.ToolRun) (string, store.EditAction, error) {

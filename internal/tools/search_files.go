@@ -58,11 +58,11 @@ func executeSearchFiles(ctx context.Context, env ExecEnv, rawArgs json.RawMessag
 	filesOnly := mode == "files"
 	maxMatches := resolveMaxSearchResults(args.MaxResults, filesOnly)
 
-	normPath, err := sandbox.NormalizeWorkspacePath(env.Jail.WorkspacePath(), args.Path)
+	target, err := env.Jail.Resolve(args.Path, false)
 	if err != nil {
 		return Output{}, err
 	}
-	root := env.Jail.WorkspaceRoot()
+	root := target.Root
 	state := &searchState{
 		root:       root,
 		gi:         LoadGitignore(root),
@@ -70,8 +70,9 @@ func executeSearchFiles(ctx context.Context, env ExecEnv, rawArgs json.RawMessag
 		fileGlob:   strings.TrimPrefix(args.Glob, "./"),
 		filesOnly:  filesOnly,
 		maxMatches: maxMatches,
+		display:    searchDisplayRoot(target),
 	}
-	if err := state.runFromPath(ctx, normPath); err != nil {
+	if err := state.runFromPath(ctx, target.RelPath); err != nil {
 		return Output{}, err
 	}
 	if state.matches == 0 {
@@ -170,7 +171,25 @@ type searchState struct {
 	maxMatches int
 	matches    int
 	truncated  bool
+	display    string // "" for workspace-relative output; canonical absolute root prefix for external targets.
 	out        strings.Builder
+}
+
+func searchDisplayRoot(target sandbox.ResolvedTarget) string {
+	if target.External {
+		return target.Canonical
+	}
+	return ""
+}
+
+func (s *searchState) displayPath(relPath string) string {
+	if s.display == "" || relPath == "." {
+		return relPath
+	}
+	if s.display == "." {
+		return relPath
+	}
+	return s.display + "/" + relPath
 }
 
 func (s *searchState) runFromPath(ctx context.Context, rawPath string) error {
@@ -314,7 +333,7 @@ func matchDoublestarSegments(patSegs, pathSegs []string) bool {
 }
 
 func (s *searchState) appendFilePath(relPath string) bool {
-	entry := relPath + "\n"
+	entry := s.displayPath(relPath) + "\n"
 	if s.matches >= s.maxMatches || s.out.Len()+len(entry) > MaxSearchBytes {
 		s.truncated = true
 		return false
@@ -371,7 +390,7 @@ func (s *searchState) appendMatch(relPath string, lineNo int, cleanLine string) 
 	if len(clipped) > 512 {
 		clipped = truncateUTF8(clipped, 500) + "..."
 	}
-	entry := fmt.Sprintf("%s:%d:%s\n", relPath, lineNo, clipped)
+	entry := fmt.Sprintf("%s:%d:%s\n", s.displayPath(relPath), lineNo, clipped)
 	if s.matches >= s.maxMatches || s.out.Len()+len(entry) > MaxSearchBytes {
 		s.truncated = true
 		return false

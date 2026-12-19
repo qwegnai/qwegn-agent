@@ -185,6 +185,7 @@
 
   &.is-confirm,
   &.is-degraded { color: var(--agent-warn-ink, #fbbf24); background: var(--agent-warn-bg); }
+  &.is-host { color: var(--agent-warn-ink, #fbbf24); background: var(--agent-warn-bg); border: 1px solid var(--agent-warn-ink, #fbbf24); }
   &.is-deny,
   &.is-redline { color: var(--error, #f87171); background: var(--error-soft); }
   &.is-allow { color: var(--active, #34d399); background: var(--active-soft); }

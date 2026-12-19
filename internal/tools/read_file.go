@@ -59,12 +59,12 @@ func readWorkspaceFile(env ExecEnv, relPath string, offset, limit int) (Output, 
 		return Output{}, ErrNoWorkspace
 	}
 
-	normPath, err := sandbox.NormalizeWorkspacePath(env.Jail.WorkspacePath(), relPath)
+	target, err := env.Jail.Resolve(relPath, false)
 	if err != nil {
 		return Output{}, err
 	}
-	root := env.Jail.WorkspaceRoot()
-	clean, err := cleanReadPath(root, normPath)
+	root := target.Root
+	clean, err := cleanReadPath(root, target.RelPath)
 	if err != nil {
 		return Output{}, err
 	}

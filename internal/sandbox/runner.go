@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -41,7 +42,7 @@ type ShellRequest struct {
 	SandboxExtraReadPaths  []string
 	SandboxExtraWritePaths []string
 	AllowLoopback          bool
-	Unsandboxed            bool // Only set by policy after live Decision Model approval.
+	HostExec               bool // Host Mode: only set by policy after live Decision Model approval or explicit user approval.
 	Timeout                time.Duration
 	MaxOutputBytes         int64
 	OnOutput               func(stream string, chunk []byte)
@@ -152,15 +153,15 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 	defer cancel()
 
 	var cmd *exec.Cmd
-	if req.Unsandboxed {
-		//nolint:gosec // G204: Unsandboxed is reachable only after live Decision Model approval with AST red-lines enforced.
+	if req.HostExec {
+		//nolint:gosec // G204: HostExec is reachable only after live Decision Model approval or explicit user approval, with AST red-lines enforced.
 		cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", "--", req.Command)
 	} else {
 		//nolint:gosec // G204: sandboxExecPath is fixed to /usr/bin/sandbox-exec and command runs inside Seatbelt.
 		cmd = exec.CommandContext(runCtx, r.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
 	}
 	cmd.Dir = vp.workspace
-	cmd.Env = buildScrubbedEnv(vp.scratchEnv, vp.extraReads, req.EnvAllowlist, req.EnvVars)
+	cmd.Env = buildCommandEnv(vp, req.HostExec, req.EnvAllowlist, req.EnvVars)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Delegate process-group termination to terminateProcessGroup (SIGTERM -> killGrace -> SIGKILL on -pgid).
 	cmd.Cancel = func() error { return nil }
@@ -184,8 +185,152 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 
 	outBuf, errBuf, timedOut, canceled, waitErr := waitSandboxedProcess(runCtx, cmd, pipes, maxOut, r.killGrace, req.OnOutput)
 	res, resErr := buildShellResult(outBuf, errBuf, time.Since(started), timeout, waitErr, timedOut, canceled, runCtx.Err())
-	res.Sandboxed = !req.Unsandboxed
+	res.Sandboxed = !req.HostExec
 	return res, resErr
+}
+
+// buildCommandEnv selects the environment profile for one command execution:
+// Host Mode keeps secrets and injection vectors scrubbed but enriches PATH and
+// exposes the real HOME so host developer tooling works; sandboxed execution keeps
+// the fully scrubbed scratch-env profile.
+func buildCommandEnv(vp validatedProfileParams, hostMode bool, allowlist []string, envVars map[string]string) []string {
+	if hostMode {
+		return buildHostEnv(vp, allowlist, envVars)
+	}
+	return buildScrubbedEnv(vp.scratchEnv, vp.extraReads, allowlist, envVars)
+}
+
+// buildHostEnv returns the Host Mode child environment: real $HOME plus an enriched
+// PATH so host developer tooling (docker, gh, brew, nvm, cargo) works, while agent
+// state, dynamic-loader hijacks, shell startup injection, and credentials stay scrubbed.
+func buildHostEnv(vp validatedProfileParams, allowlist []string, envVars map[string]string) []string {
+	base := buildScrubbedEnv(vp.scratchEnv, vp.extraReads, nil, nil)
+	filtered := make([]string, 0, len(base)+8)
+	fixed := make(map[string]struct{}, len(base))
+	for _, entry := range base {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if isHostScrubbedKey(key) {
+			continue
+		}
+		switch key {
+		case "PATH":
+			val = buildHostPath(val, vp.realHome)
+		case "HOME":
+			val = vp.realHome
+		}
+		filtered = append(filtered, key+"="+val)
+		fixed[key] = struct{}{}
+	}
+	filtered = appendUserEnvVars(filtered, fixed, envVars)
+	filtered = appendAllowlistEnvVars(filtered, fixed, allowlist)
+	return filtered
+}
+
+func isHostScrubbedKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
+	}
+	for _, scrubbed := range hostScrubbedEnvKeys() {
+		if upper == strings.ToUpper(scrubbed) {
+			return true
+		}
+	}
+	return strings.HasPrefix(upper, "QWG_") ||
+		strings.HasPrefix(upper, "DYLD_") ||
+		strings.HasPrefix(upper, "LD_") ||
+		strings.HasSuffix(upper, "_API_KEY") ||
+		strings.HasSuffix(upper, "_AUTH_TOKEN") ||
+		strings.HasSuffix(upper, "_SECRET") ||
+		strings.HasSuffix(upper, "_PASSWORD")
+}
+
+// hostExtraPathDirs are probed for existence so Host Mode resolves the same
+// toolchain locations the MCP stdio transport enriches with.
+func hostExtraPathDirs() []string {
+	return []string{
+		".local/bin",
+		"go/bin",
+		".cargo/bin",
+		".volta/bin",
+		".bun/bin",
+		".asdf/shims",
+		".mise/shims",
+		".fnm/current/bin",
+	}
+}
+
+// buildHostPath enriches the sandbox PATH with the user's real PATH entries and
+// standard local bin directories so host-installed CLIs resolve under Host Mode.
+func buildHostPath(sandboxPath, realHome string) string {
+	var dirs []string
+	seen := make(map[string]struct{})
+	addDir := func(dir string, mustExist bool) {
+		trimmed := strings.TrimSpace(dir)
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		if mustExist {
+			info, err := os.Stat(trimmed) //nolint:gosec // probing standard local bin directories for Host Mode commands
+			if err != nil || !info.IsDir() {
+				return
+			}
+		}
+		seen[trimmed] = struct{}{}
+		dirs = append(dirs, trimmed)
+	}
+	for _, p := range filepath.SplitList(sandboxPath) {
+		addDir(p, false)
+	}
+	for _, p := range filepath.SplitList(os.Getenv("PATH")) {
+		addDir(p, false)
+	}
+	if realHome != "" {
+		for _, rel := range hostExtraPathDirs() {
+			addDir(filepath.Join(realHome, rel), true)
+		}
+		if nvmBins, err := filepath.Glob(filepath.Join(realHome, ".nvm", "versions", "node", "*", "bin")); err == nil && len(nvmBins) > 0 {
+			slices.SortFunc(nvmBins, func(a, b string) int { return strings.Compare(b, a) })
+			addDir(nvmBins[0], true)
+		}
+	}
+	return strings.Join(dirs, string(os.PathListSeparator))
+}
+
+// hostScrubbedEnvKeys are never inherited into Host Mode commands even when the
+// allowlist or user env vars mention them: agent state, dynamic loader hijacks,
+// shell startup injection, and every QWG/API credential the agent process holds.
+func hostScrubbedEnvKeys() []string {
+	return []string{
+		"QWG_ENGINE_URL",
+		"QWG_API_KEY",
+		"QWG_TOKEN",
+		"QWEN_API_KEY",
+		"DYLD_INSERT_LIBRARIES",
+		"DYLD_LIBRARY_PATH",
+		"DYLD_FRAMEWORK_PATH",
+		"DYLD_FALLBACK_LIBRARY_PATH",
+		"LD_PRELOAD",
+		"LD_LIBRARY_PATH",
+		"BASH_ENV",
+		"ENV",
+		"ZDOTDIR",
+		"SHELLOPTS",
+		"PYTHONSTARTUP",
+		"NODE_OPTIONS",
+		"PERL5OPT",
+		"RUBYOPT",
+		"GITHUB_TOKEN",
+		"GH_TOKEN",
+		"AWS_SECRET_ACCESS_KEY",
+		"AZURE_CLIENT_SECRET",
+	}
 }
 
 type pipeSet struct {

@@ -4,6 +4,7 @@
 
 import { h, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
+import { createAttachedFolders } from "./attached-folders.js";
 
 const MAX_ENGINE_ALLOWED_ROOTS = 32;
 
@@ -111,14 +112,21 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     },
   });
 
+  const attachedFolders = createAttachedFolders({
+    store, api, bridge, rootEl: callbacks.rootEl,
+    onError: (msg) => setWsError(msg),
+  });
+
   const wsForm = h(
     "form",
     { id: "agent-workspace-form", className: "agent-workspace-form", "aria-label": "Workspace selection" },
     h("label", { for: "agent-workspace-input", className: "agent-field-label", text: "Workspace" }),
     wsInput,
     wsDatalist,
-    h("div", { className: "agent-workspace-picker-btns" }, browseBtn, mkdirBtn, applyBtn, mountVaultBtn)
+    h("div", { className: "agent-workspace-picker-btns" }, browseBtn, mkdirBtn, attachedFolders.button, applyBtn, mountVaultBtn)
   );
+
+  const attachedRootsRow = attachedFolders.rowEl;
 
   const busyHintEl = h("p", {
     id: "agent-ws-busy-hint",
@@ -171,6 +179,7 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
       titleInput
     ),
     wsForm,
+    attachedRootsRow,
     busyHintEl,
     wsErrorEl,
     vaultAuthBanner
@@ -431,6 +440,7 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     const vaultAuthorized = Boolean(session?.vault_authorized);
     mountVaultBtn.hidden = !(hasWorkspace && vaultAuthorized);
     vaultAuthBanner.hidden = !(hasWorkspace && !vaultAuthorized);
+    attachedFolders.update(state);
 
     const suggestions = Array.from(
       new Set([
@@ -454,6 +464,7 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     wsInput.removeEventListener("input", onWsInput);
     wsForm.removeEventListener("submit", onWsSubmit);
     browseBtn.removeEventListener("click", onWsBrowse);
+    attachedFolders.destroy();
     mkdirBtn.removeEventListener("click", onWsMkdir);
     authBtn.removeEventListener("click", onAuthorizeVault);
     container.replaceChildren();
