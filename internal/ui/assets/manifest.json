@@ -3,6 +3,7 @@
   "entry": "/ui/agent/agent.js",
   "styles": [
     "/ui/agent/agent.css",
+    "/ui/agent/css/agent-controls.css",
     "/ui/agent/css/agent-cards.css",
     "/ui/agent/css/agent-compact.css",
     "/ui/agent/css/agent-palette.css",

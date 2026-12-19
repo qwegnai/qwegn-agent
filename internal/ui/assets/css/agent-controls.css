@@ -1,0 +1,49 @@
+/* Agent Controls — Status Bar & Composer Selects
+ * The host base.css `.select` rule leaves the native macOS popup-button
+ * appearance: uncontrolled widget metrics, a detached system chevron, and a
+ * light widget in a dark shell. Normalize the agent status-bar and composer
+ * selects to the host control metrics (var(--control-h)) with a centered
+ * inline chevron. Settings-drawer selects keep their base-select treatment
+ * (agent-settings.css) and are not matched by these container-scoped rules. */
+
+.agent-status-controls select.select,
+.chat-composer-right select.select {
+  appearance: none;
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  min-block-size: var(--control-h, 28px);
+  padding: 4px 26px 4px 9px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  border-radius: var(--radius-sm, 6px);
+  background-color: #0b0d11;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238b94a5' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 10px 6px;
+  color: var(--ink, #f5f7fa);
+  font: 500 11.5px/1.2 var(--font-sans, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  max-inline-size: 210px;
+  cursor: pointer;
+  transition: border-color 120ms ease;
+}
+
+.agent-status-controls select.select:hover,
+.chat-composer-right select.select:hover {
+  border-color: var(--border-strong, rgba(255, 255, 255, 0.28));
+}
+
+.agent-status-controls select.select:focus-visible,
+.chat-composer-right select.select:focus-visible {
+  outline: 2px solid var(--accent, #67c8ff);
+  outline-offset: 2px;
+}
+
+/* Long option labels (e.g. Full Access) truncate instead of stretching the bar. */
+.agent-status-controls select.select option,
+.chat-composer-right select.select option {
+  background-color: #0b0d11;
+  color: var(--ink, #f5f7fa);
+}
