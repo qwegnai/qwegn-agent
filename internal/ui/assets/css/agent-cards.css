@@ -465,3 +465,10 @@ dialog.agent-drawer-dialog:modal {
   #agent-root [aria-disabled="true"] { color: GrayText; border-color: GrayText; opacity: 1; }
   #agent-root :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 }
+
+/* Media attachments: small thumbnail button + click-to-enlarge lightbox modal. */
+.agent-media-thumb { display: inline-flex; padding: 0; border: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.18)); border-radius: 8px; background: transparent; cursor: zoom-in; overflow: hidden; }
+.agent-media-thumb img, .agent-media-thumb video { display: block; max-block-size: 96px; max-inline-size: 160px; object-fit: cover; }
+.agent-media-lightbox { padding: 16px; }
+.agent-media-lightbox-name { margin: 0 0 8px; font-size: 12px; color: #9aa3b2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-media-lightbox-stage img, .agent-media-lightbox-stage video { display: block; max-inline-size: min(88vw, 1280px); max-block-size: 78vh; object-fit: contain; border-radius: 8px; }
