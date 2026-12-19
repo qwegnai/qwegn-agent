@@ -262,7 +262,13 @@ func (c *Client) guardConcurrentFallback(ctx context.Context, reqs []GuardReques
 // Compact posts POST /v1/cognitive/compact and detects HTTP 400 episodic 16 MiB cap rejections.
 func (c *Client) Compact(ctx context.Context, req CompactRequest) (CompactResponse, error) {
 	var out CompactResponse
-	err := c.doJSON(ctx, http.MethodPost, "/v1/cognitive/compact", "", "", req, &out)
+	// Decision Model compaction scales with transcript size and can exceed the generic
+	// 30 s non-streaming budget; run it on the dedicated long-budget client when present.
+	compactClient := c.compactClient
+	if compactClient == nil {
+		compactClient = c.httpClient
+	}
+	err := c.doJSONOn(compactClient, ctx, http.MethodPost, "/v1/cognitive/compact", "", "", req, &out)
 	if err != nil {
 		if apiErr, ok := errors.AsType[*APIError](err); ok &&
 			apiErr.StatusCode == http.StatusBadRequest &&

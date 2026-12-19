@@ -16,8 +16,12 @@ import (
 )
 
 const (
-	defaultEngineTimeout    = 30 * time.Second
-	defaultGuardTimeout     = 5 * time.Second
+	defaultEngineTimeout = 30 * time.Second
+	defaultGuardTimeout  = 5 * time.Second
+	// defaultCompactTimeout bounds Decision Model compaction calls, which scale with
+	// transcript size (measured ~0.28 s per 4 KiB turn prefill) and legitimately exceed
+	// the generic 30 s non-streaming budget on long sessions.
+	defaultCompactTimeout   = 180 * time.Second
 	maxEngineResponseBytes  = 16 * 1024 * 1024
 	defaultContextBudget    = 32768
 	clientIdentityHeaderVal = "qwg-agent"
@@ -52,6 +56,7 @@ type Client struct {
 	apiKey                string
 	httpClient            *http.Client
 	streamClient          *http.Client
+	compactClient         *http.Client // Dedicated long-budget client for Decision Model compaction; nil falls back to httpClient.
 	guardBatchUnsupported atomic.Bool
 }
 
@@ -59,12 +64,14 @@ type Client struct {
 type Option func(*Client) error
 
 // WithHTTPClient injects a custom HTTP client for non-streaming requests (primarily for tests).
+// The injected client also serves Decision Model compaction calls (compactClient reset to nil).
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) error {
 		if hc == nil {
 			return errors.New("engine: http client must not be nil")
 		}
 		c.httpClient = hc
+		c.compactClient = nil
 		return nil
 	}
 }
@@ -93,6 +100,10 @@ func NewClient(baseURL, apiKey string, opts ...Option) (*Client, error) {
 		apiKey:       strings.TrimSpace(apiKey),
 		httpClient:   &http.Client{Timeout: defaultEngineTimeout, Transport: transport},
 		streamClient: &http.Client{Timeout: 0, Transport: transport}, // Context-driven cancellation for SSE streams.
+		compactClient: &http.Client{
+			Timeout:   defaultCompactTimeout,
+			Transport: transport,
+		},
 	}
 	for _, opt := range opts {
 		if err := opt(c); err != nil {
@@ -116,6 +127,9 @@ func (c *Client) Close() error {
 	}
 	if c.streamClient != nil {
 		c.streamClient.CloseIdleConnections()
+	}
+	if c.compactClient != nil {
+		c.compactClient.CloseIdleConnections()
 	}
 	return nil
 }
@@ -161,6 +175,17 @@ func (c *Client) doJSON(
 	method, path, sessionID, requestID string,
 	payload, out any,
 ) error {
+	return c.doJSONOn(c.httpClient, ctx, method, path, sessionID, requestID, payload, out)
+}
+
+// doJSONOn performs a JSON POST/GET on the given HTTP client. Callers pass a dedicated
+// client (e.g. the long-budget compactClient) when the endpoint needs a different timeout.
+func (c *Client) doJSONOn(
+	client *http.Client,
+	ctx context.Context,
+	method, path, sessionID, requestID string,
+	payload, out any,
+) error {
 	var rawBody []byte
 	if payload != nil {
 		var err error
@@ -174,7 +199,7 @@ func (c *Client) doJSON(
 	if err != nil {
 		return err
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("engine: %s %s: %w", method, path, ctx.Err())

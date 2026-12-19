@@ -163,9 +163,14 @@ export function createContextMeter(container, store, api, bridge, callbacks) {
         announce(callbacks.rootEl, `Context compacted from ${before} to ${after} tokens`);
       }
     } catch (err) {
-      const msg = err?.message || "Compaction failed.";
-      bridge?.showToast?.(msg, true);
-      announce(callbacks.rootEl, msg, "assertive");
+      // Server-side failures (proxy 5xx, lost connection) do not mean the compaction
+      // stopped: detached work continues server-side and reaches the UI via SSE.
+      const serverSide = err?.status === undefined || err.status >= 500;
+      const msg = serverSide
+        ? "Connection to the agent was interrupted — compaction continues server-side and the meter updates automatically."
+        : (err?.message || "Compaction failed.");
+      bridge?.showToast?.(msg, !serverSide);
+      announce(callbacks.rootEl, msg, serverSide ? "polite" : "assertive");
     } finally {
       compactingLocally = false;
       compactBtn.textContent = "Compact Now";

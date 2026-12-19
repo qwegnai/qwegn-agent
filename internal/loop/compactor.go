@@ -19,6 +19,11 @@ const (
 	tier1CollapseMinBytes     = 512
 	tier1TargetBudgetRatio    = 0.65
 	compactionSummaryMaxToken = 1024
+	// maxCompactPayloadBytes bounds the Decision Model compaction request so very long
+	// sessions cannot stall the sidecar; minCompactTurnBytes is the per-turn floor once
+	// the budget is exhausted (oldest turns keep full preview budget).
+	maxCompactPayloadBytes = 256 * 1024
+	minCompactTurnBytes    = 256
 )
 
 type atomicGroup struct {
@@ -202,6 +207,19 @@ func (m *Manager) compactSession(
 
 	turns := buildCompactTurnInputs(groups, partsByMsg)
 	compactResp, compactErr := m.callCompactWithShardRotation(ctx, sess, turns, effTail)
+	if compactErr != nil {
+		m.logger.Warn("compaction sidecar failed; deterministic fallback applied",
+			"session_id", sess.ID, "trigger", trigger, "error", compactErr)
+		m.emitWarning(sess.ID, "SIDECAR_COMPACT_FAILED",
+			"Decision Model compaction failed; deterministic fallback reclaimed context instead.",
+			map[string]any{"error": compactErr.Error()})
+	} else if compactResp.FallbackUsed {
+		m.logger.Warn("compaction sidecar degraded; deterministic fallback applied",
+			"session_id", sess.ID, "trigger", trigger)
+		m.emitWarning(sess.ID, "SIDECAR_COMPACT_FAILED",
+			"Decision Model compaction reported degradation; deterministic fallback reclaimed context instead.",
+			map[string]any{})
+	}
 
 	summarizedGroups, droppedGroups, tier1Stubs, fallbackUsed := selectCompactionTargets(
 		groups, partsByMsg, compactResp, compactErr, tokensBefore, contextBudget,
@@ -416,7 +434,7 @@ func (m *Manager) summarizeGroups(
 			Messages: []engine.ChatMessage{
 				{
 					Role:    "system",
-					Content: "Summarize the prior engineering transcript concisely in plain text. Preserve file paths, git SHAs, command exit codes, errors, decisions, and open tasks.",
+					Content: "Summarize the prior engineering transcript as a concise plain-text briefing for an agent continuing the task. Preserve verbatim: file paths, git SHAs, command exit codes, errors and their resolutions, decisions made, and open tasks. Large tool outputs appear as blob-pointer stubs; do not attempt to reproduce them. Use short sections: Key facts; Decisions; Files and commands; Errors; Open tasks.",
 				},
 				{
 					Role:    "user",
@@ -472,15 +490,42 @@ func buildCompactTurnInputs(groups []atomicGroup, partsByMsg map[string][]store.
 			Pinned: g.pinned,
 		})
 	}
+	capCompactTurnPayload(out)
 	return out
 }
 
+// capCompactTurnPayload bounds the total Decision Model request size. Oldest turns keep
+// full preview budget (they are the primary compaction candidates); once the cumulative
+// budget is exhausted, newer turn previews are truncated to a small floor so the sidecar
+// call stays fast even for very long sessions.
+func capCompactTurnPayload(turns []engine.CompactTurnInput) {
+	remaining := maxCompactPayloadBytes
+	for i := range turns {
+		if len(turns[i].Text) > remaining {
+			turns[i].Text = truncateUTF8Bytes(turns[i].Text, max(remaining, minCompactTurnBytes))
+		}
+		remaining -= min(len(turns[i].Text), remaining)
+	}
+}
+
+// renderGroupPreview renders a bounded preview of an atomic group for the Decision Model
+// compaction request and the summarizer transcript. Tool result bodies larger than
+// tier1CollapseMinBytes are replaced by compact blob-pointer stubs (tool compaction: verbose
+// outputs are the least information-dense context, and the full bytes stay retrievable from
+// the blob store), keeping sidecar payloads small and decisions focused on prose.
 func renderGroupPreview(g atomicGroup, partsByMsg map[string][]store.MessagePart, limitBytes int) string {
 	var sb strings.Builder
 	for _, msg := range g.messages {
 		sb.WriteString(string(msg.Role))
 		sb.WriteString(": ")
 		for _, p := range partsByMsg[msg.ID] {
+			if msg.Role == store.RoleTool && p.TextBody != nil && len(*p.TextBody) > tier1CollapseMinBytes {
+				toolName, blobRef := extractToolResultMeta(p.PayloadJSON)
+				stub := fmt.Sprintf("[compacted tool_output: seq=%d tool=%s blob=%s bytes=%d]", msg.Seq, toolName, blobRef, len(*p.TextBody))
+				sb.WriteString(stub)
+				sb.WriteString(" ")
+				continue
+			}
 			if p.TextBody != nil && *p.TextBody != "" {
 				sb.WriteString(*p.TextBody)
 				sb.WriteString(" ")

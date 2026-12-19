@@ -1592,6 +1592,191 @@ func TestCompactionSkipsWhenSummaryInflatesContext(t *testing.T) {
 	}
 }
 
+// TestCompactTurnInputsCompressToolOutputs verifies the Decision Model compaction request
+// receives tool-output-compressed previews (blob-pointer stubs instead of the full multi-KiB
+// tool bodies) and that healthy sidecar decisions are applied.
+func TestCompactTurnInputsCompressToolOutputs(t *testing.T) {
+	t.Parallel()
+
+	var captured engine.CompactRequest
+	eng := &fakeEngine{
+		contextBudget: 100000,
+		compactFn: func(_ context.Context, _ int, req engine.CompactRequest) (engine.CompactResponse, error) {
+			captured = req
+			return engine.CompactResponse{
+				Decisions:     []engine.CompactDecision{{Index: 2, Action: "summarize", Confidence: 0.9}},
+				FallbackUsed:  false,
+				ArchivedCount: 1,
+			}, nil
+		},
+	}
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+
+	u1 := "first question"
+	_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleUser}, []store.MessagePart{{Kind: store.PartText, TextBody: &u1}})
+	tcJSON := `{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}`
+	_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleAssistant}, []store.MessagePart{{Kind: store.PartToolCall, PayloadJSON: &tcJSON}})
+	big := strings.Repeat("tool output bytes. ", 300) // ~6 KiB > tier1CollapseMinBytes
+	trBody := big
+	trMeta := `{"tool_call_id":"c1","tool_name":"read_file"}`
+	_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleTool}, []store.MessagePart{{Kind: store.PartToolResult, TextBody: &trBody, PayloadJSON: &trMeta}})
+	// Six trailing messages: keepTail=6 leaves the u1 and assistant/tool groups unpinned.
+	trailing := []struct {
+		text string
+		role store.MessageRole
+	}{
+		{"a1", store.RoleAssistant},
+		{"u2", store.RoleUser},
+		{"a2", store.RoleAssistant},
+		{"u3", store.RoleUser},
+		{"a3", store.RoleAssistant},
+		{"a4", store.RoleAssistant},
+	}
+	for _, tm := range trailing {
+		s := tm.text
+		_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: tm.role}, []store.MessagePart{{Kind: store.PartText, TextBody: &s}})
+	}
+
+	comp, noop, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 6)
+	if err != nil || noop {
+		t.Fatalf("CompactNow: comp=%+v noop=%v err=%v", comp, noop, err)
+	}
+	if len(captured.Turns) != 8 {
+		t.Fatalf("expected 8 turn inputs (all groups incl. pinned), got %d", len(captured.Turns))
+	}
+	var toolTurn string
+	for _, tn := range captured.Turns {
+		if tn.Index == 2 {
+			toolTurn = tn.Text
+		}
+	}
+	if !strings.Contains(toolTurn, "[compacted tool_output: seq=3 tool=read_file") {
+		t.Fatalf("sidecar turn preview not tool-compressed: %.120q", toolTurn)
+	}
+	if strings.Contains(toolTurn, "tool output bytes") {
+		t.Fatal("sidecar turn preview leaked the full tool body")
+	}
+	if comp.FallbackUsed || comp.ArchivedCount != 1 {
+		t.Fatalf("expected sidecar decisions applied (fallback_used=false, archived=1), got %+v", comp)
+	}
+	if comp.TokensAfter >= comp.TokensBefore {
+		t.Fatalf("expected token savings: before=%d after=%d", comp.TokensBefore, comp.TokensAfter)
+	}
+	msgs, _, err := h.st.ListMessages(t.Context(), h.sess.ID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if msgs[1].CompactionState != store.CompactionSummarized || msgs[2].CompactionState != store.CompactionSummarized {
+		t.Fatalf("expected assistant+tool group summarized, got %q/%q", msgs[1].CompactionState, msgs[2].CompactionState)
+	}
+}
+
+// TestCompactPayloadCapBounded verifies huge sessions cannot blow up the Decision Model
+// request: total turn text stays within the payload cap plus the per-turn floor.
+func TestCompactPayloadCapBounded(t *testing.T) {
+	t.Parallel()
+
+	var captured engine.CompactRequest
+	eng := &fakeEngine{
+		contextBudget: 100000,
+		compactFn: func(_ context.Context, _ int, req engine.CompactRequest) (engine.CompactResponse, error) {
+			captured = req
+			return engine.CompactResponse{FallbackUsed: true}, nil
+		},
+	}
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+
+	big := strings.Repeat("x", 4096)
+	for i := range 120 {
+		s := fmt.Sprintf("msg %d: %s", i, big)
+		role := store.RoleUser
+		if i%2 == 1 {
+			role = store.RoleAssistant
+		}
+		_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: role}, []store.MessagePart{{Kind: store.PartText, TextBody: &s}})
+	}
+
+	_, _, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 6)
+	if err != nil {
+		t.Fatalf("CompactNow: %v", err)
+	}
+	total := 0
+	for _, tn := range captured.Turns {
+		total += len(tn.Text)
+	}
+	bound := 256*1024 + len(captured.Turns)*256
+	if total > bound {
+		t.Fatalf("compact payload unbounded: total=%d bound=%d", total, bound)
+	}
+}
+
+// TestSidecarFailureEmitsWarning verifies Decision Model compaction failures are surfaced
+// via a warning event instead of silently falling back, while the deterministic fallback
+// still commits real savings.
+func TestSidecarFailureEmitsWarning(t *testing.T) {
+	t.Parallel()
+
+	eng := &fakeEngine{
+		contextBudget: 100000,
+		compactFn: func(_ context.Context, _ int, _ engine.CompactRequest) (engine.CompactResponse, error) {
+			return engine.CompactResponse{FallbackUsed: true}, errors.New("sidecar timeout")
+		},
+	}
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+
+	u1 := "question"
+	_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleUser}, []store.MessagePart{{Kind: store.PartText, TextBody: &u1}})
+	tcJSON := `{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}`
+	_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleAssistant}, []store.MessagePart{{Kind: store.PartToolCall, PayloadJSON: &tcJSON}})
+	big := strings.Repeat("tool output bytes. ", 300)
+	trBody := big
+	trMeta := `{"tool_call_id":"c1","tool_name":"read_file"}`
+	_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleTool}, []store.MessagePart{{Kind: store.PartToolResult, TextBody: &trBody, PayloadJSON: &trMeta}})
+	trailing := []struct {
+		text string
+		role store.MessageRole
+	}{
+		{"a1", store.RoleAssistant},
+		{"u2", store.RoleUser},
+		{"a2", store.RoleAssistant},
+		{"u3", store.RoleUser},
+		{"a3", store.RoleAssistant},
+		{"a4", store.RoleAssistant},
+	}
+	for _, tm := range trailing {
+		s := tm.text
+		_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: tm.role}, []store.MessagePart{{Kind: store.PartText, TextBody: &s}})
+	}
+
+	events, _, _, unsub := h.mgr.Subscribe(t.Context(), h.sess.ID, nil)
+	defer unsub()
+
+	comp, noop, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 6)
+	if err != nil || noop {
+		t.Fatalf("CompactNow: comp=%+v noop=%v err=%v", comp, noop, err)
+	}
+	if !comp.FallbackUsed {
+		t.Fatalf("expected deterministic fallback after sidecar failure, got %+v", comp)
+	}
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-events:
+			if ev.Type == "warning" {
+				var p struct {
+					Code string `json:"code"`
+				}
+				if json.Unmarshal(ev.Payload, &p) == nil && p.Code == "SIDECAR_COMPACT_FAILED" {
+					return
+				}
+			}
+		case <-deadline:
+			t.Fatal("no SIDECAR_COMPACT_FAILED warning event received")
+		}
+	}
+}
+
 func stringsContains(s, sub string) bool {
 	return indexString(s, sub) >= 0
 }
