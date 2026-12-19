@@ -1,10 +1,14 @@
 /* Session Plan Checklist Panel & Ask-User Question Card */
 
+/* Slightly different (cool accent-tinted) tone + thicker accent bottom border
+ * so the plan strip reads as a distinct surface above the transcript. */
 .agent-plan-panel {
   flex: 0 0 auto;
-  border-block-end: 1px solid var(--border, rgba(255, 255, 255, 0.08));
-  background: var(--bg-elevated, #0e1014);
-  padding: 4px 14px 6px;
+  border-block-end: 3px solid rgba(103, 200, 255, 0.45);
+  background:
+    linear-gradient(180deg, rgba(103, 200, 255, 0.09), rgba(103, 200, 255, 0.03)),
+    var(--bg-elevated, #0e1014);
+  padding: 6px 14px 8px;
   font-size: 12px;
 }
 
@@ -30,9 +34,10 @@
 }
 
 .agent-plan-title {
-  font-weight: 600;
-  color: var(--ink, #f5f7fa);
+  font-weight: 700;
+  color: var(--accent, #67c8ff);
   white-space: nowrap;
+  letter-spacing: 0.01em;
 }
 
 .agent-plan-active-preview {
