@@ -12,13 +12,17 @@ import (
 )
 
 const (
-	defaultKeepTailCount      = 6
-	minKeepTailCount          = 2
-	maxGroupPreviewBytes      = 4096
-	maxEpisodicShardSuffix    = 8
-	tier1CollapseMinBytes     = 512
-	tier1TargetBudgetRatio    = 0.65
-	compactionSummaryMaxToken = 1024
+	defaultKeepTailCount   = 6
+	minKeepTailCount       = 2
+	maxGroupPreviewBytes   = 4096
+	maxEpisodicShardSuffix = 8
+	tier1CollapseMinBytes  = 512
+	tier1TargetBudgetRatio = 0.65
+	// compactionSummaryMinToken is the floor for the summary budget; the ceiling
+	// bounds it so one runaway summary cannot stall the sidecar. The effective
+	// budget scales with the transcript (see summarizeGroups).
+	compactionSummaryMinToken = 1024
+	compactionSummaryMaxToken = 16384
 	// maxCompactPayloadBytes bounds the Decision Model compaction request so very long
 	// sessions cannot stall the sidecar; minCompactTurnBytes is the per-turn floor once
 	// the budget is exhausted (oldest turns keep full preview budget).
@@ -427,34 +431,76 @@ func (m *Manager) summarizeGroups(
 	}
 
 	if m.engine != nil {
-		maxTok := compactionSummaryMaxToken
-		var out strings.Builder
-		err := m.engine.StreamChat(ctx, engine.ChatRequest{
-			Model: stringValue(sess.ModelID),
-			Messages: []engine.ChatMessage{
-				{
-					Role:    "system",
-					Content: "Summarize the prior engineering transcript as a concise plain-text briefing for an agent continuing the task. Preserve verbatim: file paths, git SHAs, command exit codes, errors and their resolutions, decisions made, and open tasks. Large tool outputs appear as blob-pointer stubs; do not attempt to reproduce them. Use short sections: Key facts; Decisions; Files and commands; Errors; Open tasks.",
-				},
-				{
-					Role:    "user",
-					Content: transcript.String(),
-				},
+		// Scale the summary budget with the transcript so long histories are not
+		// truncated mid-sentence — a truncated briefing is amnesia for the next turn.
+		estTokens := len(transcript.String()) / 4
+		budgetTok := max(compactionSummaryMinToken, min(compactionSummaryMaxToken, estTokens/2))
+		messages := []engine.ChatMessage{
+			{
+				Role:    "system",
+				Content: "Summarize the prior engineering transcript as a concise plain-text briefing for an agent continuing the task. Preserve verbatim: file paths, git SHAs, command exit codes, errors and their resolutions, decisions made, and open tasks. Large tool outputs appear as blob-pointer stubs; do not attempt to reproduce them. Use short sections: Key facts; Decisions; Files and commands; Errors; Open tasks.",
 			},
+			{
+				Role:    "user",
+				Content: transcript.String(),
+			},
+		}
+		if text, ok := m.summarizeWithRetry(ctx, sess, messages, budgetTok); ok {
+			return text
+		}
+	}
+
+	return buildExtractiveSummary(priorSummary, groups, partsByMsg)
+}
+
+// summarizeWithRetry runs one summary attempt and retries once with double the
+// token budget when the model hits the ceiling, so a long briefing survives
+// intact. It returns the trimmed summary text; ok=false means no usable
+// summary was produced (caller falls back to the extractive summary).
+func (m *Manager) summarizeWithRetry(ctx context.Context, sess store.Session, messages []engine.ChatMessage, budgetTok int) (string, bool) {
+	runChat := func(maxTok int) (string, string, error) {
+		var out strings.Builder
+		var finish string
+		err := m.engine.StreamChat(ctx, engine.ChatRequest{
+			Model:       stringValue(sess.ModelID),
+			Messages:    messages,
 			Stream:      false,
 			MaxTokens:   &maxTok,
 			CachePrompt: false,
 			SessionID:   sess.QwgSessionID,
 		}, func(ch engine.ChatChunk) error {
 			out.WriteString(ch.TextDelta)
+			if ch.FinishReason != "" {
+				finish = ch.FinishReason
+			}
 			return nil
 		})
-		if err == nil && strings.TrimSpace(out.String()) != "" {
-			return strings.TrimSpace(out.String())
+		return out.String(), finish, err
+	}
+	text, finish, err := runChat(budgetTok)
+	if err != nil || strings.TrimSpace(text) == "" {
+		return "", false
+	}
+	if isTruncatedFinish(finish) && budgetTok < compactionSummaryMaxToken {
+		retryTok := min(budgetTok*2, compactionSummaryMaxToken)
+		text2, finish2, err2 := runChat(retryTok)
+		if err2 == nil && strings.TrimSpace(text2) != "" {
+			if isTruncatedFinish(finish2) {
+				m.logger.Warn("compaction summary reached the token ceiling despite retry", "session_id", sess.ID, "max_tokens", retryTok)
+			}
+			return strings.TrimSpace(text2), true
 		}
 	}
+	if isTruncatedFinish(finish) {
+		m.logger.Warn("compaction summary reached the token ceiling", "session_id", sess.ID, "max_tokens", budgetTok)
+	}
+	return strings.TrimSpace(text), true
+}
 
-	return buildExtractiveSummary(priorSummary, groups, partsByMsg)
+// isTruncatedFinish reports whether a finish reason means the model stopped because
+// it hit the max_tokens ceiling (OpenAI "length", Anthropic "max_tokens").
+func isTruncatedFinish(finish string) bool {
+	return finish == "length" || finish == "max_tokens"
 }
 
 func buildExtractiveSummary(priorSummary string, groups []atomicGroup, partsByMsg map[string][]store.MessagePart) string {

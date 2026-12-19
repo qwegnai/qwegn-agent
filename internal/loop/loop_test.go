@@ -506,6 +506,51 @@ func TestApprovalGateAndStopIsolation(t *testing.T) {
 	}
 }
 
+func TestCompactionSummaryRetryOnTruncation(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var recorded []int
+	eng := &fakeEngine{
+		contextBudget: 4000,
+		chatHandler: func(_ context.Context, callNum int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			mu.Lock()
+			if req.MaxTokens != nil {
+				recorded = append(recorded, *req.MaxTokens)
+			}
+			mu.Unlock()
+			if callNum == 1 {
+				// First attempt hits the token ceiling: the briefing is truncated.
+				return onChunk(engine.ChatChunk{TextDelta: "partial summary", FinishReason: "length"})
+			}
+			return onChunk(engine.ChatChunk{TextDelta: "complete summary", FinishReason: "stop"})
+		},
+	}
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+	for i := range 4 {
+		u := "user prompt " + string(rune('A'+i))
+		a := "assistant answer " + string(rune('A'+i))
+		_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleUser}, []store.MessagePart{{Kind: store.PartText, TextBody: &u}})
+		_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleAssistant}, []store.MessagePart{{Kind: store.PartText, TextBody: &a}})
+	}
+
+	comp, _, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 2)
+	if err != nil {
+		t.Fatalf("CompactNow: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(recorded) < 2 {
+		t.Fatalf("expected a retry with a larger budget, recorded chat budgets: %v", recorded)
+	}
+	if recorded[1] <= recorded[0] {
+		t.Fatalf("expected retry budget > first budget, got %v", recorded)
+	}
+	if comp.SummaryText != "complete summary" {
+		t.Fatalf("expected the retried (untruncated) summary, got %q", comp.SummaryText)
+	}
+}
+
 func TestCompactionShardRotationAndFallback(t *testing.T) {
 	t.Parallel()
 
