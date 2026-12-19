@@ -254,4 +254,7 @@ Phase D must not land before B and C: until then the agent keeps the working
 * Action kinds beyond `shell`, `file_read`, `file_write`, `file_delete`, `mcp_tool`.
 * Any change to `qwg-agent` Host Mode semantics: the hard red-lines, the 0.85 rail, and
   fail-closed behavior stay exactly as implemented in `internal/policy/sandbox_gate.go` and
-  `internal/sandbox/root.go`.
+  `internal/sandbox/root.go`. (Amendment: Host Mode read actions now screen at the tiered
+  `HostReadRail = 0.60` and AST-proven read-only commands take the deterministic fast path;
+  the hard red-lines and fail-closed behavior are unchanged — see
+  [05-host-mode-confidence-tiers.md](./05-host-mode-confidence-tiers.md).)

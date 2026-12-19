@@ -69,6 +69,9 @@ func TestHostMode_ExternalFileScreening(t *testing.T) {
 		if res.ErrorCode != config.ErrCodeHostApprovalRequired {
 			t.Fatalf("ErrorCode = %q", res.ErrorCode)
 		}
+		if !res.CanApproveSession || res.AllowPattern != "edit_file:"+canonicalizeTargetBestEffort(externalFile) {
+			t.Fatalf("host card must be session-approvable with a target pattern, got (%+v)", res)
+		}
 	})
 
 	t.Run("sidecar deny blocks the host target", func(t *testing.T) {
@@ -175,7 +178,10 @@ func TestHostMode_AttachedRootAndWorkspaceStayZeroLatency(t *testing.T) {
 	}
 }
 
-func TestHostMode_ShellAutopilotCannotSoftAllow(t *testing.T) {
+// TestHostMode_MutatingShellAutopilotCannotSoftAllow pins the invariant that mutating
+// host-scope commands under Autopilot never soft-allow. AST-proven read-only commands
+// take the fast path instead; see TestHostMode_ReadOnlyShellFastPath.
+func TestHostMode_MutatingShellAutopilotCannotSoftAllow(t *testing.T) {
 	t.Parallel()
 
 	s := hostScopeSettings(t)
@@ -190,13 +196,13 @@ func TestHostMode_ShellAutopilotCannotSoftAllow(t *testing.T) {
 		Mode:      config.ModeSandboxAuto,
 		Autopilot: true,
 		ToolName:  "run_shell",
-		Command:   "echo host",
+		Command:   "touch host-marker",
 	})
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
 	if res.Decision != DecisionAsk || res.AllowHostExec {
-		t.Fatalf("host-scope autopilot must not soft-allow, got (%+v)", res)
+		t.Fatalf("mutating host-scope autopilot must not soft-allow, got (%+v)", res)
 	}
 	if res.HostApprovalRequired {
 		t.Fatalf("guard confirm below rail should surface a Seatbelt fallback, got (%+v)", res)
@@ -256,5 +262,296 @@ func TestHostMode_ExternalMCPCallIsScreened(t *testing.T) {
 	}
 	if res.Decision != DecisionAllow || dc.calls != 1 {
 		t.Fatalf("expected screened allow, got (%+v, calls=%d)", res, dc.calls)
+	}
+}
+
+func TestHostMode_ReadOnlyShellFastPath(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		cmd  string
+	}{
+		{"simple ls", "ls"},
+		{"git status", "git status"},
+		{"pipeline", "cat notes.txt | wc -l"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			guard := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.10, ModelDecision: nil}}
+			eval, err := NewEvaluator(stubSettings{s: hostScopeSettings(t)}, guard)
+			if err != nil {
+				t.Fatalf("NewEvaluator: %v", err)
+			}
+			res, err := eval.Evaluate(t.Context(), EvalRequest{
+				Mode:           config.ModeSandboxAuto,
+				ExecutionScope: config.ScopeHost,
+				Autopilot:      true,
+				ToolName:       "run_shell",
+				Command:        tc.cmd,
+			})
+			if err != nil {
+				t.Fatalf("Evaluate: %v", err)
+			}
+			if res.Decision != DecisionAllow || !res.AllowHostExec {
+				t.Fatalf("read-only host command must fast-path allow, got (%+v)", res)
+			}
+			if guard.calls != 0 {
+				t.Fatalf("read-only host command must skip the guard, got %d calls", guard.calls)
+			}
+		})
+	}
+}
+
+func TestHostMode_DegradedSidecarStillFastPathsReadOnlyShell(t *testing.T) {
+	t.Parallel()
+
+	guard := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.0, ModelDecision: nil}}
+	eval, err := NewEvaluator(stubSettings{s: hostScopeSettings(t)}, guard)
+	if err != nil {
+		t.Fatalf("NewEvaluator: %v", err)
+	}
+	res, err := eval.Evaluate(t.Context(), EvalRequest{
+		Mode:           config.ModeSandboxAuto,
+		ExecutionScope: config.ScopeHost,
+		Autopilot:      true,
+		ToolName:       "run_shell",
+		Command:        "git status",
+	})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if res.Decision != DecisionAllow || !res.AllowHostExec || guard.calls != 0 {
+		t.Fatalf("AST-proven read-only commands need no sidecar, got (%+v, calls=%d)", res, guard.calls)
+	}
+}
+
+func TestHostMode_FastPathDeclinesProtectedTargets(t *testing.T) {
+	t.Parallel()
+
+	allow := "allow"
+	home := t.TempDir()
+	cases := []struct {
+		name       string
+		cmd        string
+		expectDeny bool
+	}{
+		{"tilde startup file", "cat ~/.zshrc", false},
+		{"netrc secret file", "cat ~/.netrc", false},
+		{"broad root", "ls /", false},
+		{"agent state tree is a hard red-line", "cat ~/.qwg/agent/settings.json", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			guard := &stubGuard{resp: engine.GuardResponse{Decision: "allow", Confidence: 0.95, ModelDecision: &allow}}
+			eval, err := NewEvaluator(stubSettings{s: hostScopeSettings(t)}, guard)
+			if err != nil {
+				t.Fatalf("NewEvaluator: %v", err)
+			}
+			res, err := eval.Evaluate(t.Context(), EvalRequest{
+				Mode:           config.ModeSandboxAuto,
+				ExecutionScope: config.ScopeHost,
+				Autopilot:      true,
+				ToolName:       "run_shell",
+				Command:        tc.cmd,
+				RealHomeDir:    home,
+			})
+			if err != nil {
+				t.Fatalf("Evaluate: %v", err)
+			}
+			if tc.expectDeny {
+				if res.Decision != DecisionDeny || !res.GuardRedLine || guard.calls != 0 {
+					t.Fatalf("red-line %q must deny without guard, got (%+v, calls=%d)", tc.cmd, res, guard.calls)
+				}
+				return
+			}
+			if guard.calls != 1 {
+				t.Fatalf("protected target %q must fall through to the guard, calls=%d", tc.cmd, guard.calls)
+			}
+			if res.Decision != DecisionAllow || !res.AllowHostExec {
+				t.Fatalf("guarded allow at 0.95 must permit host execution, got (%+v)", res)
+			}
+		})
+	}
+}
+
+func TestHostMode_SessionAllowRulesSkipHostScreening(t *testing.T) {
+	t.Parallel()
+
+	wsDir := t.TempDir()
+	externalDir := t.TempDir()
+	externalFile := filepath.Join(externalDir, "notes.txt")
+
+	t.Run("run_shell session rule skips the guard", func(t *testing.T) {
+		t.Parallel()
+		guard := &stubGuard{resp: engine.GuardResponse{Decision: "deny", Confidence: 0.99, ModelDecision: nil}}
+		eval, err := NewEvaluator(stubSettings{s: hostScopeSettings(t)}, guard)
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		res, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:              config.ModeSandboxAuto,
+			ExecutionScope:    config.ScopeHost,
+			Autopilot:         true,
+			ToolName:          "run_shell",
+			Mutating:          true,
+			Command:           "rm -rf build",
+			WorkspaceRoot:     wsDir,
+			SessionAllowRules: []string{"rm -rf build"},
+		})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if res.Decision != DecisionAllow || !res.AllowHostExec || guard.calls != 0 {
+			t.Fatalf("session-approved host command must skip the guard, got (%+v, calls=%d)", res, guard.calls)
+		}
+	})
+
+	t.Run("external file tool session rule skips the sidecar", func(t *testing.T) {
+		t.Parallel()
+		dc := &stubDecisionClient{choice: "deny", conf: 0.99}
+		eval, err := NewEvaluator(stubSettings{s: hostScopeSettings(t)}, nil,
+			WithDecisionStatus(stubDecisionStatus{loaded: true}), WithDecisionClient(dc))
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		pattern := "read_file:" + canonicalizeTargetBestEffort(externalFile)
+		res, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:              config.ModeSandboxAuto,
+			ExecutionScope:    config.ScopeHost,
+			ToolName:          "read_file",
+			Mutating:          false,
+			EditedPath:        externalFile,
+			WorkspaceRoot:     wsDir,
+			SessionAllowRules: []string{pattern},
+		})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if res.Decision != DecisionAllow || !res.AllowHostExec || dc.calls != 0 {
+			t.Fatalf("session-approved host target must skip the sidecar, got (%+v, calls=%d)", res, dc.calls)
+		}
+	})
+}
+
+func TestHostMode_TieredRailsForFileScreening(t *testing.T) {
+	t.Parallel()
+
+	wsDir := t.TempDir()
+	externalDir := t.TempDir()
+	externalFile := filepath.Join(externalDir, "notes.txt")
+	home := t.TempDir()
+	sensitiveFile := filepath.Join(home, ".zshrc")
+
+	t.Run("non-sensitive external read clears the permissive read rail", func(t *testing.T) {
+		t.Parallel()
+		dc := &stubDecisionClient{choice: "allow", conf: HostReadRail + 0.05}
+		eval, err := NewEvaluator(stubSettings{s: hostScopeSettings(t)}, nil,
+			WithDecisionStatus(stubDecisionStatus{loaded: true}), WithDecisionClient(dc))
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		res, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:           config.ModeSandboxAuto,
+			ExecutionScope: config.ScopeHost,
+			ToolName:       "read_file",
+			Mutating:       false,
+			EditedPath:     externalFile,
+			WorkspaceRoot:  wsDir,
+		})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if res.Decision != DecisionAllow || !res.AllowHostExec {
+			t.Fatalf("external read at %.2f must clear the %.2f read rail, got (%+v)", HostReadRail+0.05, HostReadRail, res)
+		}
+	})
+
+	t.Run("external write below the acting rail becomes a session-approvable card", func(t *testing.T) {
+		t.Parallel()
+		dc := &stubDecisionClient{choice: "allow", conf: 0.70}
+		eval, err := NewEvaluator(stubSettings{s: hostScopeSettings(t)}, nil,
+			WithDecisionStatus(stubDecisionStatus{loaded: true}), WithDecisionClient(dc))
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		res, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:           config.ModeSandboxAuto,
+			ExecutionScope: config.ScopeHost,
+			ToolName:       "edit_file",
+			Mutating:       true,
+			EditedPath:     externalFile,
+			WorkspaceRoot:  wsDir,
+		})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if res.Decision != DecisionAsk || !res.HostApprovalRequired || res.AllowHostExec {
+			t.Fatalf("external write at 0.70 must ask, got (%+v)", res)
+		}
+		if !res.CanApproveSession || res.AllowPattern != "edit_file:"+canonicalizeTargetBestEffort(externalFile) {
+			t.Fatalf("write card must carry a session-approvable pattern, got (%+v)", res)
+		}
+		if res.ErrorCode != config.ErrCodeHostApprovalRequired {
+			t.Fatalf("ErrorCode = %q", res.ErrorCode)
+		}
+	})
+
+	t.Run("sensitive external read keeps the strict acting rail", func(t *testing.T) {
+		t.Parallel()
+		dc := &stubDecisionClient{choice: "allow", conf: 0.70}
+		eval, err := NewEvaluator(stubSettings{s: hostScopeSettings(t)}, nil,
+			WithDecisionStatus(stubDecisionStatus{loaded: true}), WithDecisionClient(dc))
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		res, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:           config.ModeSandboxAuto,
+			ExecutionScope: config.ScopeHost,
+			ToolName:       "read_file",
+			Mutating:       false,
+			EditedPath:     sensitiveFile,
+			WorkspaceRoot:  wsDir,
+			RealHomeDir:    home,
+		})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if res.Decision != DecisionAsk || !res.HostApprovalRequired {
+			t.Fatalf("sensitive read at 0.70 must keep the strict Host Mode rail, got (%+v)", res)
+		}
+	})
+}
+
+func TestHostMode_AutopilotHostCardSessionApprovable(t *testing.T) {
+	t.Parallel()
+
+	allow := "allow"
+	guard := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.90, ModelDecision: &allow}}
+	eval, err := NewEvaluator(stubSettings{s: hostScopeSettings(t)}, guard)
+	if err != nil {
+		t.Fatalf("NewEvaluator: %v", err)
+	}
+	res, err := eval.Evaluate(t.Context(), EvalRequest{
+		Mode:           config.ModeSandboxAuto,
+		ExecutionScope: config.ScopeHost,
+		Autopilot:      true,
+		ToolName:       "run_shell",
+		Mutating:       true,
+		Command:        "touch host-marker",
+	})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if res.Decision != DecisionAsk || res.AllowHostExec {
+		t.Fatalf("mutating host command below allow verdict must ask, got (%+v)", res)
+	}
+	if !res.CanApproveSession || res.AllowPattern != "touch host-marker" {
+		t.Fatalf("host autopilot card must be session-approvable, got (%+v)", res)
+	}
+	if !res.HostApprovalRequired {
+		t.Fatalf("confirm verdict must surface a host approval, got (%+v)", res)
 	}
 }

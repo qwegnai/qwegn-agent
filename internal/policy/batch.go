@@ -182,12 +182,12 @@ func (e *Evaluator) classifyBatchShell(state *batchEvalState, idx int, mode conf
 	wantsHost := hostScopeRequested(req, state.settings)
 	diskBlocked := wantsHost && !state.settings.Locked.AllowUnsandboxedExec
 	explicitAsk := matchShellRuleSet(state.settings.Locked.ToolRules.Ask, req.Command, parsed)
-	if !wantsHost && mode == config.ModeSandboxAuto && explicitAsk == "" && parsed.Simple {
-		if allowed, ok := checkShellFastAllow(state.settings.Locked.ToolRules.Allow, req.SessionAllowRules, parsed.Canonical); ok {
-			allowed.ConcurrencySafe = concurrencySafe
-			state.results[idx] = allowed
-			return nil
-		}
+	// Mirror Evaluate: allow rules inside Seatbelt and Host Mode session rules /
+	// AST-proven read-only commands skip the guard batch entirely.
+	if allowed, ok := fastShellAllow(mode, state.settings, req, parsed, wantsHost, diskBlocked, explicitAsk, realHome); ok {
+		allowed.ConcurrencySafe = concurrencySafe
+		state.results[idx] = allowed
+		return nil
 	}
 
 	state.shellPending = append(state.shellPending, pendingShellEval{

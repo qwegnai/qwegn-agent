@@ -16,6 +16,11 @@ const (
 	// before a command may execute outside macOS Seatbelt (Host Mode).
 	HostActingRail = 0.85
 
+	// HostReadRail is the more permissive confidence bar for Host Mode actions
+	// proven read-only: external file_read screening of non-sensitive targets.
+	// Mutating and unclassified host actions keep the stricter HostActingRail.
+	HostReadRail = 0.60
+
 	SandboxFallbackNoDecision       = "SANDBOX_ENFORCED_NO_DECISION_MODEL"
 	SandboxFallbackDiskLocked       = "DISK_POLICY_LOCKED"
 	SandboxFallbackEngineDown       = "ENGINE_UNREACHABLE"

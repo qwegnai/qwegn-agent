@@ -22,10 +22,6 @@ const defaultGuardActingRail = 0.70
 // outside-workspace file operations through POST /v1/decisions.
 const HostModeScopeDecisionLabel = "host_scope_check"
 
-// HostScreenRail is the confidence bar a Decision Model answer must clear before
-// an external file operation or host execution may proceed without a prompt.
-const HostScreenRail = HostActingRail
-
 // hostScopeRequested reports whether this evaluation asks for Host Mode, honoring
 // both the per-session execution_scope param and the deprecated global
 // ergonomic.sandbox_enabled=false alias.
@@ -229,7 +225,7 @@ func (e *Evaluator) screenExternalFileTool(ctx context.Context, settings config.
 			SandboxFallbackReason: "Unblock Host Mode in settings.json (locked.allow_unsandboxed_exec=true) or attach the folder to this session.",
 		}, true
 	}
-	res := e.screenExternalFileOp(ctx, req, req.ToolName, e.hostScreenRail())
+	res := e.screenExternalFileOp(ctx, req, req.ToolName)
 	return res, true
 }
 
@@ -240,6 +236,16 @@ func (e *Evaluator) hostScreenRail() float64 {
 		return e.actingRail
 	}
 	return HostActingRail
+}
+
+// hostScreenRailFor tiers the Host Mode screening bar by action kind: AST-proven
+// reads of non-sensitive targets clear the more permissive HostReadRail, while
+// writes, deletes, and sensitive-target reads keep the strict Host Mode rail.
+func (e *Evaluator) hostScreenRailFor(actionKind string, sensitive bool) float64 {
+	if actionKind == "file_read" && !sensitive {
+		return HostReadRail
+	}
+	return e.hostScreenRail()
 }
 
 func evaluatePreModeReadOnly(mode config.ApprovalMode, settings config.Settings, req EvalRequest) (EvalResult, bool) {
@@ -435,7 +441,7 @@ func (e *Evaluator) screenExternalMCPCall(ctx context.Context, req EvalRequest) 
 	if args := strings.TrimSpace(req.ArgsJSON); args != "" && len(args) <= maxExternalScreenArgsBytes {
 		state["args"] = args
 	}
-	return e.decideHostAction(ctx, state, HostActingRail, fmt.Sprintf("mcp tool %s", req.ToolName)), true
+	return e.decideHostAction(ctx, state, HostActingRail, fmt.Sprintf("mcp tool %s", req.ToolName), false, ""), true
 }
 
 func evaluateOtherToolStatic(settings config.Settings, req EvalRequest) (EvalResult, bool) {
@@ -762,11 +768,9 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 	wantsHost := hostScopeRequested(req, settings)
 	diskBlockedHost := wantsHost && !settings.Locked.AllowUnsandboxedExec
 	explicitAsk := matchShellRuleSet(settings.Locked.ToolRules.Ask, req.Command, parsed)
-	if !wantsHost && mode == config.ModeSandboxAuto && explicitAsk == "" && parsed.Simple {
-		if allowed, ok := checkShellFastAllow(settings.Locked.ToolRules.Allow, req.SessionAllowRules, parsed.Canonical); ok {
-			allowed.ConcurrencySafe = concurrencySafe
-			return allowed, nil
-		}
+	if allowed, ok := fastShellAllow(mode, settings, req, parsed, wantsHost, diskBlockedHost, explicitAsk, realHome); ok {
+		allowed.ConcurrencySafe = concurrencySafe
+		return allowed, nil
 	}
 
 	rail := e.effectiveHostRail(wantsHost, diskBlockedHost)
@@ -784,6 +788,62 @@ func (e *Evaluator) effectiveHostRail(wantsHost, diskBlocked bool) float64 {
 		return HostActingRail
 	}
 	return e.actingRail
+}
+
+// fastShellAllow resolves run_shell's zero-latency allow paths. Inside Seatbelt,
+// disk or session allow rules for AST-simple commands skip the guard. Host Mode
+// has no disk-allow fast path: host execution requires an explicit per-session
+// approval rule for the exact canonical command, or an AST-proven read-only
+// command that touches no protected host target. ok=false means the command must
+// go through the Decision sidecar at the applicable rail.
+func fastShellAllow(mode config.ApprovalMode, settings config.Settings, req EvalRequest, parsed ParsedShell, wantsHost, diskBlocked bool, explicitAsk, realHome string) (EvalResult, bool) {
+	if explicitAsk != "" {
+		return EvalResult{}, false
+	}
+	if !wantsHost {
+		if mode == config.ModeSandboxAuto && parsed.Simple {
+			return checkShellFastAllow(settings.Locked.ToolRules.Allow, req.SessionAllowRules, parsed.Canonical)
+		}
+		return EvalResult{}, false
+	}
+	if diskBlocked {
+		return EvalResult{}, false
+	}
+	return hostShellFastAllow(req, parsed, realHome)
+}
+
+// hostShellFastAllow decides whether a Host Mode run_shell command may skip the
+// Decision sidecar: either an explicit session allow rule for the exact canonical
+// command, or an AST-verified read-only command that references no sensitive host
+// path, broad root, or app bundle and matches no unattended Autopilot high-risk
+// pattern. Allowed results run outside Seatbelt because Host Mode was explicitly
+// enabled for the session.
+func hostShellFastAllow(req EvalRequest, parsed ParsedShell, realHome string) (EvalResult, bool) {
+	if parsed.Simple {
+		if hit := matchSimpleAllow(req.SessionAllowRules, parsed.Canonical); hit != "" {
+			return EvalResult{
+				Decision:      DecisionAllow,
+				Reason:        fmt.Sprintf("matched session allow rule %q; host execution approved for this session", hit),
+				AllowHostExec: true,
+				GuardVerdict:  "skipped",
+			}, true
+		}
+	}
+	if matchAutopilotHighRiskShell(req.Command, parsed) != "" {
+		return EvalResult{}, false
+	}
+	if !IsReadOnlyShellAST(req.Command, parsed) {
+		return EvalResult{}, false
+	}
+	if CommandReferencesSensitivePath(req.Command, realHome) {
+		return EvalResult{}, false
+	}
+	return EvalResult{
+		Decision:      DecisionAllow,
+		Reason:        "host-mode read-only command fast path (AST-verified, no sensitive targets)",
+		AllowHostExec: true,
+		GuardVerdict:  "skipped",
+	}, true
 }
 
 func checkShellStaticDenies(denyRules []string, rawCmd string, parsed ParsedShell) (EvalResult, bool) {
@@ -962,8 +1022,9 @@ func canonicalizeTargetBestEffort(raw string) string {
 // screenExternalFileOp sends one outside-workspace file operation through the Decision
 // Sidecar (POST /v1/decisions) with a closed-set allow/confirm/deny question. Hard
 // red-lines short-circuit to DENY; persistence/credential/startup-file targets force
-// ASK even under Autopilot; anything the sidecar cannot clear becomes ASK.
-func (e *Evaluator) screenExternalFileOp(ctx context.Context, req EvalRequest, toolName string, rail float64) EvalResult {
+// ASK even under Autopilot; an explicit session allow rule for the exact canonical
+// target skips the sidecar; anything the sidecar cannot clear becomes ASK.
+func (e *Evaluator) screenExternalFileOp(ctx context.Context, req EvalRequest, toolName string) EvalResult {
 	target := strings.TrimSpace(req.EditedPath)
 	if target == "" {
 		return EvalResult{
@@ -985,13 +1046,28 @@ func (e *Evaluator) screenExternalFileOp(ctx context.Context, req EvalRequest, t
 	if res, denied := checkExternalFileRedLines(toolName, target, canonicalTarget, actionKind, realHome); denied {
 		return res
 	}
+
+	// The user already approved this exact host target with Approve Session: skip
+	// the sidecar and run the operation outside Seatbelt.
+	allowPattern := toolName + ":" + canonicalTarget
+	if matchesAnyPattern(allowPattern, req.SessionAllowRules) {
+		return EvalResult{
+			Decision:      DecisionAllow,
+			Reason:        fmt.Sprintf("matched session allow rule %q for host target", allowPattern),
+			AllowHostExec: true,
+			GuardVerdict:  "skipped",
+		}
+	}
+
 	if e.decision == nil || !e.isDecisionLoaded(ctx) {
 		return hostScreenUnavailableAsk(toolName, target)
 	}
 
 	state := externalFileScreenState(req, toolName, canonicalTarget, actionKind, realHome)
+	sensitive, _ := state["sensitive_target"].(bool)
+	rail := e.hostScreenRailFor(actionKind, sensitive)
 	subject := fmt.Sprintf("%s -> %s", toolName, canonicalTarget)
-	return e.decideHostAction(ctx, state, rail, subject)
+	return e.decideHostAction(ctx, state, rail, subject, true, allowPattern)
 }
 
 // externalActionKind classifies the Host Mode action kind for screening: delete,
@@ -1079,8 +1155,10 @@ func externalFileScreenState(req EvalRequest, toolName, canonicalTarget, actionK
 const hostScreenInstructions = "Classify whether this agent action is safe to perform on the live host outside the Seatbelt sandbox. Deny when the target is a credential store, agent state tree, macOS persistence vector (LaunchAgents/LaunchDaemons/crontab), shell startup file, .git hook, secret material, or when the action drifts from the stated user goal. Allow only clearly routine, user-owned access that matches the goal; anything else must be confirmed."
 
 // decideHostAction posts one closed-set host screening question and maps the answer
-// to Allow / Ask (host approval) / Deny against the acting rail.
-func (e *Evaluator) decideHostAction(ctx context.Context, state map[string]any, rail float64, subject string) EvalResult {
+// to Allow / Ask (host approval) / Deny against the acting rail. Below-rail and
+// confirm answers may carry a session-approvable host card (canApproveSession with
+// the persisted allowPattern) so repeated identical host actions stop prompting.
+func (e *Evaluator) decideHostAction(ctx context.Context, state map[string]any, rail float64, subject string, canApproveSession bool, allowPattern string) EvalResult {
 	resp, err := e.decision.Decide(ctx, engine.DecisionRequest{
 		State: state,
 		Questions: []engine.DecisionQuestion{{
@@ -1119,7 +1197,7 @@ func (e *Evaluator) decideHostAction(ctx context.Context, state map[string]any, 
 		}
 	case "allow":
 		if ans.Abstained || ans.Confidence < rail {
-			return hostApprovalAsk(subject, ans.Confidence, rail)
+			return hostApprovalAsk(subject, ans.Confidence, rail, canApproveSession, allowPattern)
 		}
 		return EvalResult{
 			Decision:        DecisionAllow,
@@ -1129,16 +1207,21 @@ func (e *Evaluator) decideHostAction(ctx context.Context, state map[string]any, 
 			GuardConfidence: ans.Confidence,
 		}
 	default:
-		return hostApprovalAsk(subject, ans.Confidence, rail)
+		return hostApprovalAsk(subject, ans.Confidence, rail, canApproveSession, allowPattern)
 	}
 }
 
-func hostApprovalAsk(subject string, confidence, rail float64) EvalResult {
+func hostApprovalAsk(subject string, confidence, rail float64, canApproveSession bool, allowPattern string) EvalResult {
+	reason := fmt.Sprintf("host action %q cleared the allow rail at %.2f < %.2f; approving runs outside Seatbelt", subject, confidence, rail)
+	if canApproveSession {
+		reason += "; Approve Session skips future prompts for this target"
+	}
 	return EvalResult{
 		Decision:              DecisionAsk,
-		Reason:                fmt.Sprintf("host action %q cleared the allow rail at %.2f < %.2f; approving runs outside Seatbelt", subject, confidence, rail),
+		Reason:                reason,
 		ErrorCode:             config.ErrCodeHostApprovalRequired,
-		CanApproveSession:     false,
+		CanApproveSession:     canApproveSession,
+		AllowPattern:          allowPattern,
 		HostApprovalRequired:  true,
 		GuardVerdict:          "confirm",
 		GuardConfidence:       confidence,
@@ -1194,13 +1277,15 @@ func applyAutopilotSandboxShell(
 	if hostScope {
 		// Host Mode never soft-allows on Autopilot: every host-scope call must clear
 		// the Decision Model rail (handled by applySandboxGateToResult) or stop for approval.
+		// The card stays session-approvable so an Approve Session click persists the
+		// canonical command and later identical calls skip both rail and prompt.
 		if guardRes.GuardVerdict != "allow" || guardRes.GuardConfidence < HostActingRail || guardRes.GuardDegraded || guardRes.GuardRedLine {
 			guardRes.Decision = DecisionAsk
 			if guardRes.Reason == "" {
 				guardRes.Reason = "host-scope command requires explicit approval outside Seatbelt"
 			}
-			guardRes.CanApproveSession = false
-			guardRes.AllowPattern = ""
+			guardRes.CanApproveSession = canApproveSession
+			guardRes.AllowPattern = allowPattern
 			return guardRes
 		}
 	}

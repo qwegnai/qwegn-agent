@@ -208,6 +208,12 @@ func (m *Manager) approvalEligibility(view store.ApprovalView) (bool, string) {
 	if view.GuardRedLine {
 		return false, ""
 	}
+	if view.GuardReason != nil && strings.HasPrefix(*view.GuardReason, "[host approval]") {
+		// Host approval cards derive their session-allow pattern from the live
+		// evaluation (pendingMeta). A restarted daemon cannot reconstruct it, so
+		// fail closed instead of persisting a broad tool-level allow rule.
+		return false, ""
+	}
 	switch view.ToolName {
 	case "edit_file":
 		editedPath := extractStringArg(view.ArgsJSON, "path")

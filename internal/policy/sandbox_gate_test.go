@@ -49,6 +49,8 @@ func TestEvaluator_DecisionModelSandboxGate(t *testing.T) {
 
 	t.Run("unloaded or degraded sidecar forces Seatbelt even in Autopilot", func(t *testing.T) {
 		t.Parallel()
+		// Mutating command: AST-proven read-only commands take the host fast path
+		// (see TestHostMode_DegradedSidecarStillFastPathsReadOnlyShell).
 		eval, err := NewEvaluator(stubSettings{s: base}, &stubGuard{
 			resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.0, ModelDecision: nil},
 		})
@@ -59,7 +61,7 @@ func TestEvaluator_DecisionModelSandboxGate(t *testing.T) {
 			Mode:      config.ModeSandboxAuto,
 			Autopilot: true,
 			ToolName:  "run_shell",
-			Command:   "echo hi",
+			Command:   "touch host-marker",
 		})
 		if err != nil {
 			t.Fatalf("Evaluate: %v", err)
@@ -74,12 +76,14 @@ func TestEvaluator_DecisionModelSandboxGate(t *testing.T) {
 
 	t.Run("requires 0.85 confidence rail before allowing host execution", func(t *testing.T) {
 		t.Parallel()
+		// Mutating commands: read-only host commands clear the permissive HostReadRail
+		// tier or take the AST fast path instead of the acting rail.
 		lowGuard := &stubGuard{resp: engine.GuardResponse{Decision: "allow", Confidence: 0.80, ModelDecision: &allow}}
 		evalLow, _ := NewEvaluator(stubSettings{s: base}, lowGuard)
 		resLow, err := evalLow.Evaluate(t.Context(), EvalRequest{
 			Mode:     config.ModeSandboxAuto,
 			ToolName: "run_shell",
-			Command:  "git status",
+			Command:  "touch host-low",
 		})
 		if err != nil || resLow.AllowHostExec || lowGuard.calls != 1 {
 			t.Fatalf("expected fast-allow bypass skipped and AllowHostExec=false at 0.80, got (%+v, calls=%d, err=%v)", resLow, lowGuard.calls, err)
@@ -93,7 +97,7 @@ func TestEvaluator_DecisionModelSandboxGate(t *testing.T) {
 		resHigh, err := evalHigh.Evaluate(t.Context(), EvalRequest{
 			Mode:     config.ModeSandboxAuto,
 			ToolName: "run_shell",
-			Command:  "echo ok",
+			Command:  "touch host-high",
 		})
 		if err != nil || !resHigh.AllowHostExec || resHigh.Decision != DecisionAllow {
 			t.Fatalf("expected AllowHostExec=true at 0.91, got (%+v, err=%v)", resHigh, err)

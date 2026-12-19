@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/qwegnai/qwegn-agent/internal/config"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -750,6 +751,102 @@ func extractSafeReadOnlyWord(word *syntax.Word) (string, bool) {
 		}
 	}
 	return sb.String(), true
+}
+
+// CommandReferencesSensitivePath reports whether any literal word in a command
+// references a protected host target after ~ expansion: a credential store, shell
+// startup file, macOS persistence vector, overly broad root, or app bundle.
+// Dynamic expansions and unparseable commands conservatively return true so the
+// Host Mode read-only fast path always declines them.
+func CommandReferencesSensitivePath(rawCmd, realHomeDir string) bool {
+	trimmed := strings.TrimSpace(rawCmd)
+	if trimmed == "" {
+		return false
+	}
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangPOSIX)).Parse(strings.NewReader(trimmed), "")
+	if err != nil {
+		return true
+	}
+	ref := false
+	syntax.Walk(file, func(n syntax.Node) bool {
+		if ref {
+			return false
+		}
+		switch node := n.(type) {
+		case *syntax.CallExpr:
+			for _, w := range node.Args {
+				if wordReferencesSensitivePath(w, realHomeDir) {
+					ref = true
+					return false
+				}
+			}
+		case *syntax.Redirect:
+			if wordReferencesSensitivePath(node.Word, realHomeDir) {
+				ref = true
+				return false
+			}
+		}
+		return true
+	})
+	return ref
+}
+
+func wordReferencesSensitivePath(word *syntax.Word, realHomeDir string) bool {
+	if word == nil || len(word.Parts) == 0 {
+		return false
+	}
+	for _, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if strings.ContainsAny(p.Value, "`$\n\r\x00") {
+				return true
+			}
+		case *syntax.SglQuoted:
+		case *syntax.DblQuoted:
+			for _, inner := range p.Parts {
+				if _, ok := inner.(*syntax.Lit); !ok {
+					return true
+				}
+			}
+		default:
+			return true
+		}
+	}
+	return pathReferencesSensitivePath(bestEffortWord(word), realHomeDir)
+}
+
+func pathReferencesSensitivePath(text, realHomeDir string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return false
+	}
+	if strings.HasPrefix(t, "~") {
+		if realHomeDir == "" {
+			return true
+		}
+		if after, ok := strings.CutPrefix(t, "~/"); ok {
+			t = filepath.Join(realHomeDir, after)
+		} else if t == "~" {
+			t = realHomeDir
+		} else {
+			return true // ~user expansion: cannot prove the target is benign
+		}
+	}
+	if !filepath.IsAbs(t) {
+		return false // workspace-relative targets never leave the jail
+	}
+	// Canonicalize the home root too so a symlinked home (macOS /var ->
+	// /private/var) still matches the canonicalized target.
+	canonHome := realHomeDir
+	if canonHome != "" {
+		if resolved := canonicalizeTargetBestEffort(canonHome); resolved != "" {
+			canonHome = resolved
+		}
+	}
+	canon := canonicalizeTargetBestEffort(t)
+	return config.IsSensitiveExternalPath(canon, canonHome) ||
+		config.IsBlockedBroadRoot(canon) ||
+		config.IsInsideAppBundle(canon)
 }
 
 // HasObviousShellMutation reports whether rawCmd contains unambiguous filesystem, git,
