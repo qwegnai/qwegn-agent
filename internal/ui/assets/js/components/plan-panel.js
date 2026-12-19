@@ -12,7 +12,9 @@ const PLAN_GLYPHS = {
 };
 
 /**
- * Mounts the live session plan panel into a wrapper element above the transcript.
+ * Mounts the live session plan panel above the transcript.
+ * Approval actions render first (top of the panel) so they are reachable without scrolling;
+ * when the session is mid-turn they stay visible with a hint + Stop instead of a bare disabled ⛔.
  * @returns {{ el: HTMLElement, update: (state: Record<string, any>) => void }}
  */
 export function createPlanPanel(callbacks = {}) {
@@ -47,17 +49,25 @@ export function createPlanPanel(callbacks = {}) {
   const listEl = h("ol", { className: "agent-plan-list" });
   const approveExecBtn = h("button", {
     type: "button", className: "btn btn-primary btn-sm", text: "Approve & Execute",
+    title: "Approve the plan, exit read-only Plan mode, and start execution",
     on: { click: () => callbacks.onApproveExecute?.() },
   });
   const approveGoalBtn = h("button", {
     type: "button", className: "btn btn-sm", text: "Approve & Run /goal",
+    title: "Approve the plan and send it as a goal for autonomous execution",
     on: { click: () => callbacks.onApproveGoal?.() },
   });
   const exitPlanBtn = h("button", {
     type: "button", className: "btn btn-sm", text: "Exit Plan",
+    title: "Leave Plan mode without executing",
     on: { click: () => callbacks.onExitPlan?.() },
   });
-  const actionsEl = h("div", { className: "agent-plan-actions", hidden: true }, approveExecBtn, approveGoalBtn, exitPlanBtn);
+  const hintEl = h("span", { className: "agent-plan-hint", role: "status" });
+  const actionsEl = h(
+    "div", { className: "agent-plan-actions" },
+    h("div", { className: "agent-plan-actions-btns" }, approveExecBtn, approveGoalBtn, exitPlanBtn),
+    hintEl
+  );
   const detailsEl = h(
     "details",
     {
@@ -73,8 +83,8 @@ export function createPlanPanel(callbacks = {}) {
       },
     },
     summaryEl,
-    listEl,
-    actionsEl
+    actionsEl,
+    listEl
   );
 
   function update(state) {
@@ -97,6 +107,11 @@ export function createPlanPanel(callbacks = {}) {
     approveExecBtn.disabled = busy;
     approveGoalBtn.disabled = busy;
     exitPlanBtn.disabled = busy;
+    if (isPlanMode) {
+      hintEl.textContent = busy
+        ? "Plan approval unlocks when the current turn finishes or is Stopped."
+        : "Approve to execute the plan, send it as a /goal, or exit Plan mode.";
+    }
 
     let doneCount = 0;
     let activeTitle = "";

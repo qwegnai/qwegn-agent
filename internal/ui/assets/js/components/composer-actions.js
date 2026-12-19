@@ -116,6 +116,7 @@ export async function executePlanPanelAction({ action, store, api, bridge, rootE
         idempotency_key: makeClientId("plan_goal"),
       });
       if (resp?.user_message?.id) store.applySseEvent("message.created", { session_id: sess.id, message: resp.user_message });
+      announce(rootEl, "Plan approved; sent as a goal for autonomous execution", "assertive");
       return;
     }
     await toggleSessionPlanMode({ store, api, bridge, rootEl, forceEnable: false, quiet: true });
@@ -124,7 +125,12 @@ export async function executePlanPanelAction({ action, store, api, bridge, rootE
       idempotency_key: makeClientId("plan_exec"),
     });
     if (resp?.user_message?.id) store.applySseEvent("message.created", { session_id: sess.id, message: resp.user_message });
+    announce(rootEl, "Plan approved; executing step by step", "assertive");
   } catch (err) {
-    bridge?.showToast?.(err?.message || "Plan action failed.", true);
+    const msg = err?.code === "SESSION_BUSY"
+      ? "Session is busy — wait for the current turn to finish (or use Stop) before approving the plan."
+      : err?.message || "Plan action failed.";
+    bridge?.showToast?.(msg, true);
+    announce(rootEl, msg, "assertive");
   }
 }

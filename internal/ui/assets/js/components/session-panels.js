@@ -17,6 +17,16 @@ export function createSessionPanels({ store, api, bridge, rootEl }) {
     onApproveExecute: () => runPlanAction("execute"),
     onApproveGoal: () => runPlanAction("goal"),
     onExitPlan: () => runPlanAction("exit"),
+    onStop: async () => {
+      const sess = store.getState().activeSession;
+      if (!sess) return;
+      try {
+        await api.stopSession(sess.id);
+        announce(rootEl, "Turn stopped; plan approval is now available", "assertive");
+      } catch (err) {
+        bridge?.showToast?.(err?.message || "Failed to stop the turn.", true);
+      }
+    },
   });
   const subagentPanel = createSubagentPanel({ api, bridge, rootEl });
   const processPanel = createProcessPanel({ api, bridge, rootEl });

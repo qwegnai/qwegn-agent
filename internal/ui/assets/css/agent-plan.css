@@ -1,7 +1,11 @@
 /* Session Plan Checklist Panel & Ask-User Question Card */
 
 .agent-plan-panel {
-  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  flex: 0 0 auto;
+  align-self: center;
+  inline-size: min(100%, 72ch);
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  border-radius: var(--radius-md, 10px);
   background: var(--bg-elevated, #0e1014);
   padding: 6px 14px;
   font-size: 12px;
@@ -16,7 +20,9 @@
   list-style: none;
   user-select: none;
   min-block-size: 26px;
+  padding: 2px 0;
   &::-webkit-details-marker { display: none; }
+  &:focus-visible { outline: 2px solid var(--accent, #67c8ff); outline-offset: 2px; border-radius: var(--radius-sm, 6px); }
 }
 
 .agent-plan-summary-left {
@@ -71,21 +77,25 @@
 
 .agent-plan-list {
   list-style: none;
-  margin: 8px 0 4px;
+  margin: 2px 0 8px;
   padding: 0;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-block-size: 190px;
+  max-block-size: 42dvh;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  border-block-start: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  padding-block-start: 8px;
 }
 
 .agent-plan-item {
   display: flex;
-  align-items: baseline;
+  align-items: flex-start;
   gap: 8px;
-  padding: 3px 6px;
+  padding: 5px 8px;
   border-radius: var(--radius-sm, 6px);
+  line-height: 1.45;
   color: var(--ink, #f5f7fa);
   &.is-done { color: var(--agent-ink-muted, #8b94a5); }
   &.is-in_progress { background: rgba(96, 165, 250, 0.1); }
@@ -94,30 +104,55 @@
 
 .agent-plan-glyph {
   inline-size: 14px;
-  text-align: center;
   flex: 0 0 auto;
+  text-align: center;
   font-weight: 700;
+  font-size: 11px;
+  line-height: 1.6;
   .is-done & { color: var(--active, #34d399); }
   .is-in_progress & { color: #60a5fa; }
   .is-blocked & { color: var(--error, #f87171); }
   .is-pending & { color: var(--agent-ink-muted, #8b94a5); }
 }
 
-.agent-plan-item-title { flex: 1 1 auto; min-inline-size: 0; }
+.agent-plan-item-title { flex: 1 1 auto; min-inline-size: 0; overflow-wrap: anywhere; }
 .agent-plan-item.is-done .agent-plan-item-title { text-decoration: line-through; }
 
 .agent-plan-note {
+  flex: 1 1 100%;
+  margin-inline-start: 22px;
   font-size: 11px;
   color: var(--agent-ink-muted, #8b94a5);
 }
 
+/* Approval actions live at the TOP of the panel (right under the summary) so they
+ * are visible and aligned without scrolling through the checklist. */
 .agent-plan-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 2px 0 8px;
+  padding: 8px 0;
+  border-block-start: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  border-block-end: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+}
+
+.agent-plan-actions-btns {
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  min-inline-size: 0;
+}
+
+.agent-plan-hint {
+  flex: 1 1 180px;
+  min-inline-size: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--agent-ink-muted, #8b94a5);
+  text-align: end;
 }
 
 .agent-queue-tray {
@@ -352,6 +387,8 @@ details.agent-inline-warning.is-reviewable[open] .agent-warning-review-cue { opa
 
 @media (forced-colors: active) {
   .agent-plan-panel,
+  .agent-plan-list,
+  .agent-plan-actions,
   .agent-queue-tray,
   .agent-question-card,
   .agent-question-key,
