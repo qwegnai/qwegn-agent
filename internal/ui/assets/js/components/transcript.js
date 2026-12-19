@@ -256,10 +256,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       announce(callbacks.rootEl, "Agent turn stopped");
     } catch (err) {
       bridge?.showToast?.(err?.message || "Failed to stop turn.", true);
-    } finally {
-      stopping = false;
-      stopBtn.removeAttribute("aria-disabled");
-    }
+    } finally { stopping = false; stopBtn.removeAttribute("aria-disabled"); }
   });
 
   function submitComposer(queueMode = "queue") {
@@ -294,6 +291,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       onToggleOpen: (id, open) => (open ? toolDetailsOpenById.add(id) : toolDetailsOpenById.delete(id)),
       onViewBlob: (r) => callbacks.toolDialogs.openBlobViewer(r),
       onUndo: (r) => callbacks.toolDialogs.executeUndo(r, false),
+      onStop: () => stopBtn.click(),
     };
   }
 

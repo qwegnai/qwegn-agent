@@ -425,6 +425,7 @@ export function renderToolCard(run, opts) {
       })
     );
   }
+  if (run.status === "running" && opts.onStop) actions.push(h("button", { type: "button", className: "btn btn-sm btn-danger", title: "Stop this command and the agent turn", text: "Stop", on: { click: () => opts.onStop(run) } }));
   const copyPayload = run.diff_unified || rawOutput || (run.args && Object.keys(run.args).length > 0 ? JSON.stringify(run.args, null, 2) : "");
   if (copyPayload) {
     actions.push(
@@ -459,9 +460,7 @@ export function renderToolCard(run, opts) {
       h("pre", { className: "agent-tool-output mono", role: "region", tabindex: "0", "aria-label": "Tool output preview" }, h("code", { text: preview.text }))
     );
   }
-  if (run.tool_name === "run_shell") {
-    bodyNodes.push(h("p", { className: "agent-tool-note", text: "Shell filesystem changes cannot be undone automatically." }));
-  }
+  if (run.tool_name === "run_shell") bodyNodes.push(h("p", { className: "agent-tool-note", text: "Shell filesystem changes cannot be undone automatically." }));
 
   const leftNodes = [
     h("span", { className: `agent-pill-glyph is-${status}`, "aria-hidden": "true", text: meta.glyph }),
