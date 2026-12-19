@@ -136,6 +136,9 @@ func (m *Manager) PatchErgonomic(ctx context.Context, patch SettingsPatch) (Sett
 	if patch.DefaultApprovalMode != nil && *patch.DefaultApprovalMode == ModeAuto {
 		return Settings{}, fmt.Errorf("%w: default_approval_mode=auto requires disk opt-in", ErrLockedSetting)
 	}
+	if patch.DefaultApprovalMode != nil && *patch.DefaultApprovalMode == ModeFullAccess {
+		return Settings{}, fmt.Errorf("%w: default_approval_mode=full-access requires disk opt-in", ErrLockedSetting)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -149,7 +152,7 @@ func (m *Manager) PatchErgonomic(ctx context.Context, patch SettingsPatch) (Sett
 
 	merged := applyErgonomicPatch(base.Ergonomic, patch)
 
-	if err := ValidateErgonomic(merged, base.Locked.AllowAutoMode); err != nil {
+	if err := ValidateErgonomic(merged, base.Locked); err != nil {
 		return Settings{}, err
 	}
 	if err := ValidateLocked(base.Locked); err != nil {
@@ -296,7 +299,7 @@ func (m *Manager) readFromDisk() (Settings, error) {
 	if err := ValidateLocked(disk.Locked); err != nil {
 		return Settings{}, err
 	}
-	if err := ValidateErgonomic(disk.Ergonomic, disk.Locked.AllowAutoMode); err != nil {
+	if err := ValidateErgonomic(disk.Ergonomic, disk.Locked); err != nil {
 		return Settings{}, err
 	}
 

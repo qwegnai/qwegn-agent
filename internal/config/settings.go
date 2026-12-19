@@ -56,12 +56,16 @@ const (
 	ModeAsk         ApprovalMode = "ask"
 	ModeSandboxAuto ApprovalMode = "sandbox-auto"
 	ModeAuto        ApprovalMode = "auto"
+	// ModeFullAccess is disk opt-in only (locked.allow_full_access): it forces Host
+	// scope, skips the Decision Model rails, and still enforces hard red-lines, ask
+	// rules, and the destructive-operation sniff.
+	ModeFullAccess ApprovalMode = "full-access"
 )
 
-// Valid reports whether m is one of the four defined approval modes.
+// Valid reports whether m is one of the defined approval modes.
 func (m ApprovalMode) Valid() bool {
 	switch m {
-	case ModeReadOnly, ModeAsk, ModeSandboxAuto, ModeAuto:
+	case ModeReadOnly, ModeAsk, ModeSandboxAuto, ModeAuto, ModeFullAccess:
 		return true
 	default:
 		return false
@@ -138,6 +142,7 @@ type LockedSettings struct {
 	EngineURL               string    `json:"engine_url"`
 	AllowAutoMode           bool      `json:"allow_auto_mode"`
 	AllowUnsandboxedExec    bool      `json:"allow_unsandboxed_exec"`
+	AllowFullAccess         bool      `json:"allow_full_access"`
 	ShellEnvAllowlist       []string  `json:"shell_env_allowlist"`
 	ToolRules               ToolRules `json:"tool_rules"`
 	AllowedWorkspaceRoots   []string  `json:"allowed_workspace_roots"`
@@ -262,6 +267,7 @@ func DefaultSettings(settingsPath string) Settings {
 			EngineURL:            DefaultEngineURL,
 			AllowAutoMode:        false,
 			AllowUnsandboxedExec: true,
+			AllowFullAccess:      false,
 			ShellEnvAllowlist:    []string{},
 			ToolRules: ToolRules{
 				Deny:  []string{},
@@ -320,12 +326,15 @@ func DecodeSettingsPatch(raw []byte) (SettingsPatch, error) {
 }
 
 // ValidateErgonomic enforces Spec 02 §5.5 bounds on ergonomic settings.
-func ValidateErgonomic(e ErgonomicSettings, allowAutoOnDisk bool) error {
+func ValidateErgonomic(e ErgonomicSettings, locked LockedSettings) error {
 	if !e.DefaultApprovalMode.Valid() {
 		return fmt.Errorf("%w: invalid default_approval_mode %q", ErrInvalidSetting, e.DefaultApprovalMode)
 	}
-	if e.DefaultApprovalMode == ModeAuto && !allowAutoOnDisk {
+	if e.DefaultApprovalMode == ModeAuto && !locked.AllowAutoMode {
 		return fmt.Errorf("%w: auto mode requires locked.allow_auto_mode=true", ErrLockedSetting)
+	}
+	if e.DefaultApprovalMode == ModeFullAccess && !locked.AllowFullAccess {
+		return fmt.Errorf("%w: full-access mode requires locked.allow_full_access=true", ErrLockedSetting)
 	}
 	if err := validateErgonomicLimits(e); err != nil {
 		return err

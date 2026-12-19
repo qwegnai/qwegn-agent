@@ -12,6 +12,7 @@ const MODE_OPTIONS = [
   ["read-only", "Read-Only"],
   ["ask", "Ask Every Action"],
   ["sandbox-auto", "Sandbox Auto (Default)"],
+  ["full-access", "Full Access (Unsandboxed — disk opt-in only)"],
 ];
 
 const EFFORT_OPTIONS = [
@@ -320,6 +321,14 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
     const diskIsAuto = erg.default_approval_mode === "auto";
     autoNoteEl.hidden = !diskIsAuto;
     modeSelect.value = diskIsAuto ? "sandbox-auto" : (erg.default_approval_mode || "sandbox-auto");
+    // Full Access is disk opt-in only (locked.allow_full_access): keep the option
+    // disabled unless it is already active from disk, and explain the opt-in.
+    const fullAccessOpt = modeSelect.querySelector('option[value="full-access"]');
+    if (fullAccessOpt) {
+      fullAccessOpt.disabled = erg.default_approval_mode !== "full-access";
+      fullAccessOpt.title = "Set locked.allow_full_access=true in ~/.qwg/agent/settings.json, then set default_approval_mode=full-access there too.";
+    }
+    if (modeSelect.value === "full-access" && fullAccessOpt && fullAccessOpt.disabled) modeSelect.value = "sandbox-auto";
 
     const checked = !cap.override_allowed || erg.sandbox_enabled !== false;
     sandboxSwitch.checked = checked;

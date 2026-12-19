@@ -457,7 +457,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	rawWS, mode, presetID, sysPrompt := applyCreateSessionDefaults(&req, settings, inheritedProj)
 	wsPath, ok := validateWorkspaceInputWithCreate(w, r, rawWS, settings.Locked.AllowedWorkspaceRoots, req.CreateIfMissing)
-	if !ok || !validateApprovalModeInput(w, r, mode, settings.Locked.AllowAutoMode) {
+	if !ok || !validateApprovalModeInput(w, r, mode, settings.Locked.AllowAutoMode, settings.Locked.AllowFullAccess) {
 		return
 	}
 	if len(sysPrompt) > config.MaxSystemPromptBytes {
@@ -529,13 +529,17 @@ func validateWorkspaceInputWithCreate(w http.ResponseWriter, r *http.Request, ra
 	return res.CanonicalPath, true
 }
 
-func validateApprovalModeInput(w http.ResponseWriter, r *http.Request, mode config.ApprovalMode, allowAuto bool) bool {
+func validateApprovalModeInput(w http.ResponseWriter, r *http.Request, mode config.ApprovalMode, allowAuto, allowFullAccess bool) bool {
 	if !mode.Valid() {
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_MODE", "Unknown approval_mode.", nil)
 		return false
 	}
 	if mode == config.ModeAuto && !allowAuto {
 		writeAPIError(w, r, http.StatusForbidden, "permission_error", "SETTING_LOCKED", "auto approval mode requires disk opt-in (locked.allow_auto_mode=true).", nil)
+		return false
+	}
+	if mode == config.ModeFullAccess && !allowFullAccess {
+		writeAPIError(w, r, http.StatusForbidden, "permission_error", "SETTING_LOCKED", "full-access mode requires disk opt-in (locked.allow_full_access=true).", nil)
 		return false
 	}
 	return true
@@ -695,7 +699,7 @@ func buildValidatedSessionPatch(
 		patch.WorkspacePath = &canon
 	}
 	if approvalMode != nil {
-		if !validateApprovalModeInput(w, r, *approvalMode, settings.Locked.AllowAutoMode) {
+		if !validateApprovalModeInput(w, r, *approvalMode, settings.Locked.AllowAutoMode, settings.Locked.AllowFullAccess) {
 			return store.SessionPatch{}, false
 		}
 		patch.ApprovalMode = approvalMode

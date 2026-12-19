@@ -103,6 +103,12 @@ func TestManager_InitPatchAndPreserveDiskLockedEdits(t *testing.T) {
 		t.Errorf("PatchErgonomic(auto) err = %v, want ErrLockedSetting", err)
 	}
 
+	// Attempting full-access mode via PatchErgonomic also fails closed (disk opt-in only).
+	fullAccessMode := ModeFullAccess
+	if _, err := mgr.PatchErgonomic(t.Context(), SettingsPatch{DefaultApprovalMode: &fullAccessMode}); !errors.Is(err, ErrLockedSetting) {
+		t.Errorf("PatchErgonomic(full-access) err = %v, want ErrLockedSetting", err)
+	}
+
 	// Cancelled context returns context.Canceled.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

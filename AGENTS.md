@@ -47,6 +47,7 @@
 - Keep every file under `internal/ui/assets/` `<= 500` lines (`800` hard cap), 100% offline (zero `https://` outside W3C XML namespaces), zero `innerHTML`, and zero inline `on*=` handlers.
 - Use `fetch()` + `ReadableStream` for SSE (never `EventSource`), keep `AGENT_MD_SANITIZER` `elements`-only with zero raw `style` attribute, and feature-detect `interestForElement` on `HTMLButtonElement.prototype`.
 - Mount question cards at the requesting assistant message's chronological position (`tool_run_id` → `message_id`) so answered tiles flow up in place instead of sticking to the history tail; unresolvable anchors fall back to the trailing bucket.
+- Full Access mode (`locked.allow_full_access=true`, disk-only opt-in) forces Host scope for `run_shell`, skips the Decision Model rails, and still enforces hard red-lines, ask rules, and the destructive-operation sniff; never relax file/MCP/web screening (spec 06).
 
 ## External Stdio MCP & Workspace Path Invariants
 - Enrich `PATH` lookup and child `cmd.Env` strictly inside `internal/mcp/stdio.go` for user-configured external stdio MCPs (never weakening Seatbelt `sandboxPATH` or `baselineSBPLHeader`). Decouple stdio startup (`45s` single-flight async probe, `1.5s` short sync wait returning `connecting`) from 15s UI polls so slow `npx`/`uvx`/`go run` servers are never SIGKILLed mid-startup; use `os.Pipe()` + a single `cmd.Wait()` goroutine for `IsAlive()` (never racing `cmd.Wait()` against `StdoutPipe()`) and retain a bounded `stderr` tail for diagnostics.

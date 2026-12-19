@@ -157,9 +157,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 	if !mode.Valid() {
 		mode = settings.Ergonomic.DefaultApprovalMode
 	}
-	if mode == config.ModeAuto && !settings.Locked.AllowAutoMode {
-		mode = config.ModeAsk // Fail closed if auto mode is not explicitly opted in on disk.
-	}
+	mode = resolveModeWithLocks(mode, settings)
 
 	// Host Mode boundary crossings are screened before the read-only-tool fast path so
 	// outside-workspace reads and writes always pass the Decision Sidecar. Plan/Read-Only
@@ -765,9 +763,16 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 	}
 
 	concurrencySafe := parsed.Simple && IsReadOnlyShellCommand(parsed)
-	wantsHost := hostScopeRequested(req, settings)
+	fullAccess := mode == config.ModeFullAccess
+	// Full Access forces Host scope and skips the Decision Model rails; hard
+	// red-lines, ask rules, and the destructive-operation sniff still apply.
+	wantsHost := fullAccess || hostScopeRequested(req, settings)
 	diskBlockedHost := wantsHost && !settings.Locked.AllowUnsandboxedExec
 	explicitAsk := matchShellRuleSet(settings.Locked.ToolRules.Ask, req.Command, parsed)
+	if res, ok := fullAccessShellDecision(req, parsed, fullAccess, diskBlockedHost, explicitAsk); ok {
+		res.ConcurrencySafe = concurrencySafe
+		return res, nil
+	}
 	if allowed, ok := fastShellAllow(mode, settings, req, parsed, wantsHost, diskBlockedHost, explicitAsk, realHome); ok {
 		allowed.ConcurrencySafe = concurrencySafe
 		return allowed, nil
@@ -781,6 +786,18 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 	}
 	res.ConcurrencySafe = concurrencySafe
 	return res, nil
+}
+
+// resolveModeWithLocks downgrades approval modes that require disk opt-in when
+// the corresponding locked key is not set, failing closed to ask mode.
+func resolveModeWithLocks(mode config.ApprovalMode, settings config.Settings) config.ApprovalMode {
+	if mode == config.ModeAuto && !settings.Locked.AllowAutoMode {
+		return config.ModeAsk // Fail closed if auto mode is not explicitly opted in on disk.
+	}
+	if mode == config.ModeFullAccess && !settings.Locked.AllowFullAccess {
+		return config.ModeAsk // Fail closed if full-access is not explicitly opted in on disk.
+	}
+	return mode
 }
 
 func (e *Evaluator) effectiveHostRail(wantsHost, diskBlocked bool) float64 {
@@ -810,6 +827,36 @@ func fastShellAllow(mode config.ApprovalMode, settings config.Settings, req Eval
 		return EvalResult{}, false
 	}
 	return hostShellFastAllow(req, parsed, realHome)
+}
+
+// fullAccessShellDecision resolves one Full Access run_shell command without the
+// Decision sidecar: destructive or irreversible commands (force push, destructive rm,
+// package publish, sudo) stop for explicit approval; everything else runs outside
+// Seatbelt immediately. ok=false when Full Access does not apply (mode mismatch,
+// host disk lock, or a disk ask-rule hit) and the caller continues with the normal
+// guard flow.
+func fullAccessShellDecision(req EvalRequest, parsed ParsedShell, fullAccess, diskBlocked bool, explicitAsk string) (EvalResult, bool) {
+	if !fullAccess || diskBlocked || explicitAsk != "" {
+		return EvalResult{}, false
+	}
+	if hit := matchAutopilotHighRiskShell(req.Command, parsed); hit != "" {
+		res := EvalResult{
+			Decision:          DecisionAsk,
+			Reason:            fmt.Sprintf("Full Access still requires approval for destructive or irreversible commands (%s)", hit),
+			CanApproveSession: parsed.Simple,
+			GuardVerdict:      "skipped",
+		}
+		if parsed.Simple {
+			res.AllowPattern = parsed.Canonical
+		}
+		return res, true
+	}
+	return EvalResult{
+		Decision:      DecisionAllow,
+		Reason:        "allowed outside Seatbelt under Full Access mode (destructive sniff cleared)",
+		AllowHostExec: true,
+		GuardVerdict:  "skipped",
+	}, true
 }
 
 // hostShellFastAllow decides whether a Host Mode run_shell command may skip the
@@ -913,33 +960,24 @@ func (e *Evaluator) finalizeShellDecision(
 		allowPattern = parsed.Canonical
 	}
 
-	if explicitAsk != "" {
-		guardRes.Decision = DecisionAsk
-		guardRes.Reason = fmt.Sprintf("shell command matched ask rule %q", explicitAsk)
-		guardRes.CanApproveSession = canApproveSession
-		guardRes.AllowPattern = allowPattern
-		return guardRes
+	if res, ok := askRuleDecision(guardRes, explicitAsk, canApproveSession, allowPattern); ok {
+		return res
 	}
 
 	switch mode {
 	case config.ModeAsk:
-		if parsed.Simple && matchSimpleAllow(sessionAllow, parsed.Canonical) != "" {
-			guardRes.Decision = DecisionAllow
-			guardRes.Reason = "matched session allow rule"
-			return guardRes
-		}
-		guardRes.Decision = DecisionAsk
-		if guardRes.Reason == "" {
-			guardRes.Reason = "run_shell requires approval in ask mode"
-		}
-		guardRes.CanApproveSession = canApproveSession
-		guardRes.AllowPattern = allowPattern
-		return guardRes
+		return applyAskModeShell(guardRes, parsed, sessionAllow, canApproveSession, allowPattern)
 
 	case config.ModeAuto:
 		guardRes.Decision = DecisionAllow
 		guardRes.Reason = "allowed inside Seatbelt under disk-opted auto mode"
 		return guardRes
+
+	case config.ModeFullAccess:
+		// Full Access returns early in evaluateRunShell for every non-destructive
+		// command; reaching this branch means the host disk lock blocked unsandboxed
+		// execution, so fail closed to the in-Seatbelt approval card.
+		return failClosedAsk(guardRes, "full-access requires locked.allow_unsandboxed_exec=true; this command stays inside Seatbelt", canApproveSession, allowPattern)
 
 	case config.ModeSandboxAuto:
 		if autopilot {
@@ -948,11 +986,46 @@ func (e *Evaluator) finalizeShellDecision(
 		return e.applySandboxAutoGuard(guardRes, canApproveSession, allowPattern, rail)
 
 	default:
-		guardRes.Decision = DecisionAsk
-		guardRes.CanApproveSession = canApproveSession
-		guardRes.AllowPattern = allowPattern
+		return failClosedAsk(guardRes, "", canApproveSession, allowPattern)
+	}
+}
+
+// failClosedAsk builds an interactive approval result carrying the session
+// allow-pattern metadata when the caller may persist one.
+func failClosedAsk(guardRes EvalResult, reason string, canApproveSession bool, allowPattern string) EvalResult {
+	guardRes.Decision = DecisionAsk
+	if reason != "" {
+		guardRes.Reason = reason
+	}
+	guardRes.CanApproveSession = canApproveSession
+	guardRes.AllowPattern = allowPattern
+	return guardRes
+}
+
+// applyAskModeShell resolves run_shell in ask mode: an exact session allow rule
+// permits the command, everything else stops for interactive approval.
+func applyAskModeShell(guardRes EvalResult, parsed ParsedShell, sessionAllow []string, canApproveSession bool, allowPattern string) EvalResult {
+	if parsed.Simple && matchSimpleAllow(sessionAllow, parsed.Canonical) != "" {
+		guardRes.Decision = DecisionAllow
+		guardRes.Reason = "matched session allow rule"
 		return guardRes
 	}
+	guardRes.Decision = DecisionAsk
+	if guardRes.Reason == "" {
+		guardRes.Reason = "run_shell requires approval in ask mode"
+	}
+	guardRes.CanApproveSession = canApproveSession
+	guardRes.AllowPattern = allowPattern
+	return guardRes
+}
+
+// askRuleDecision maps a disk ask-rule hit to an interactive approval result;
+// ok=false when no ask rule matched and the caller continues mode evaluation.
+func askRuleDecision(guardRes EvalResult, explicitAsk string, canApproveSession bool, allowPattern string) (EvalResult, bool) {
+	if explicitAsk == "" {
+		return EvalResult{}, false
+	}
+	return failClosedAsk(guardRes, fmt.Sprintf("shell command matched ask rule %q", explicitAsk), canApproveSession, allowPattern), true
 }
 
 // classifyFileTargetScope reports where a file tool target lives: inside the session

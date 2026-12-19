@@ -667,6 +667,11 @@ func TestHealthSettingsWorkspaceAndImportBlobs(t *testing.T) {
 	if autoResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 on auto mode patch, got %d", autoResp.StatusCode)
 	}
+	fullAccessResp := env.doReq(t, http.MethodPatch, "/v1/agent/settings", `{"default_approval_mode":"full-access"}`, nil)
+	_ = fullAccessResp.Body.Close()
+	if fullAccessResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on full-access mode patch, got %d", fullAccessResp.StatusCode)
+	}
 	okPatch := env.doReq(t, http.MethodPatch, "/v1/agent/settings", `{"max_steps_per_turn":30,"default_temperature":0.4}`, nil)
 	_ = okPatch.Body.Close()
 	if okPatch.StatusCode != http.StatusOK {
@@ -1252,5 +1257,20 @@ func TestDeleteSessionRemovesReadOnlyScratchTree(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(env.dataDir, "scratch", sess.ID)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected read-only scratch dir removed, stat err=%v", err)
+	}
+}
+
+func TestCreateSession_FullAccessLockedRejected(t *testing.T) {
+	t.Parallel()
+
+	env := newServerTestEnv(t, 8)
+	resp := env.doReq(t, http.MethodPost, "/v1/agent/sessions", `{"title":"FullAccess","approval_mode":"full-access"}`, nil)
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for locked full-access session creation, got %d body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "allow_full_access") {
+		t.Fatalf("expected SETTING_LOCKED error mentioning allow_full_access, got %s", body)
 	}
 }

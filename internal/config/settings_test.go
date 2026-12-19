@@ -116,7 +116,7 @@ func TestValidateErgonomicAndLocked(t *testing.T) {
 	t.Parallel()
 
 	def := DefaultSettings("/tmp/settings.json")
-	if err := ValidateErgonomic(def.Ergonomic, false); err != nil {
+	if err := ValidateErgonomic(def.Ergonomic, LockedSettings{}); err != nil {
 		t.Fatalf("default ergonomic invalid: %v", err)
 	}
 	if err := ValidateLocked(def.Locked); err != nil {
@@ -125,17 +125,26 @@ func TestValidateErgonomicAndLocked(t *testing.T) {
 
 	e := def.Ergonomic
 	e.DefaultSystemPrompt = strings.Repeat("a", MaxSystemPromptBytes+1)
-	if err := ValidateErgonomic(e, false); !errors.Is(err, ErrInvalidSetting) {
+	if err := ValidateErgonomic(e, LockedSettings{}); !errors.Is(err, ErrInvalidSetting) {
 		t.Fatalf("oversized system prompt err = %v, want ErrInvalidSetting", err)
 	}
 
 	e = def.Ergonomic
 	e.DefaultApprovalMode = ModeAuto
-	if err := ValidateErgonomic(e, false); !errors.Is(err, ErrLockedSetting) {
+	if err := ValidateErgonomic(e, LockedSettings{}); !errors.Is(err, ErrLockedSetting) {
 		t.Fatalf("auto without allow_auto_mode err = %v, want ErrLockedSetting", err)
 	}
-	if err := ValidateErgonomic(e, true); err != nil {
+	if err := ValidateErgonomic(e, LockedSettings{AllowAutoMode: true}); err != nil {
 		t.Fatalf("auto with allow_auto_mode=true err = %v, want nil", err)
+	}
+
+	e = def.Ergonomic
+	e.DefaultApprovalMode = ModeFullAccess
+	if err := ValidateErgonomic(e, LockedSettings{}); !errors.Is(err, ErrLockedSetting) {
+		t.Fatalf("full-access without allow_full_access err = %v, want ErrLockedSetting", err)
+	}
+	if err := ValidateErgonomic(e, LockedSettings{AllowFullAccess: true}); err != nil {
+		t.Fatalf("full-access with allow_full_access=true err = %v, want nil", err)
 	}
 
 	l := def.Locked
@@ -179,7 +188,7 @@ func TestValidateErgonomicAndLocked(t *testing.T) {
 	// Web ergonomic & locked settings validation.
 	e = def.Ergonomic
 	e.WebSearchProvider = "bing"
-	if err := ValidateErgonomic(e, false); !errors.Is(err, ErrInvalidSetting) {
+	if err := ValidateErgonomic(e, LockedSettings{}); !errors.Is(err, ErrInvalidSetting) {
 		t.Errorf("invalid ergonomic WebSearchProvider err = %v, want ErrInvalidSetting", err)
 	}
 
@@ -236,7 +245,7 @@ func TestNewSettingsFieldsAndEnvMasking(t *testing.T) {
 	e.DefaultQueueMode = "steer"
 	e.ComposerSendKey = "cmd_enter"
 	e.ShellEnvVars = map[string]string{"MY_APP_TOKEN": "super-secret"}
-	if err := ValidateErgonomic(e, false); err != nil {
+	if err := ValidateErgonomic(e, LockedSettings{}); err != nil {
 		t.Fatalf("valid new ergonomic settings failed: %v", err)
 	}
 	masked := e.MaskedShellEnvVars()
@@ -247,7 +256,7 @@ func TestNewSettingsFieldsAndEnvMasking(t *testing.T) {
 	for _, badKey := range []string{"HOME", "PATH", "DYLD_LIBRARY_PATH", "lower_case"} {
 		bad := def.Ergonomic
 		bad.ShellEnvVars = map[string]string{badKey: "v"}
-		if err := ValidateErgonomic(bad, false); !errors.Is(err, ErrInvalidSetting) {
+		if err := ValidateErgonomic(bad, LockedSettings{}); !errors.Is(err, ErrInvalidSetting) {
 			t.Errorf("ValidateErgonomic bad env key %q err = %v, want ErrInvalidSetting", badKey, err)
 		}
 	}

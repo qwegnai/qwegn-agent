@@ -1,0 +1,95 @@
+# 06 — Full Access Mode
+
+* **Spec ID:** `06-full-access-mode`
+* **Status:** Implemented (agent-side, `qwg-agent` main)
+* **Companion Specs:** [02-protocols-storage-and-security.md](./02-protocols-storage-and-security.md) (§5.3 AST Shell Policy), [04-guard-v2-host-screening.md](./04-guard-v2-host-screening.md), [05-host-mode-confidence-tiers.md](./05-host-mode-confidence-tiers.md)
+
+---
+
+## 1. Motivation
+
+Host Mode (specs 04/05) still screens every outside-workspace command through the
+Decision Model: either the verdict clears the 0.85 rail or the user gets an approval
+card. For operators who explicitly opt into full-trust local execution (authenticated
+CLIs, trusted workstations, disposable environments), that per-command gate is the
+remaining friction. Every mature local agent surveyed on macOS pairs an unsandboxed
+posture with a destructive-operation guard rather than raw YOLO:
+
+| Agent | Unsandboxed posture | Guard rail |
+| :--- | :--- | :--- |
+| Antigravity IDE | "No Sandbox" per-command checkbox + permanent settings disable + "Commands Outside Sandbox" allow/deny list | Seatbelt wrapper; terminal auto-execution policy OFF/ON/EAGER; enterprise `sandboxModeRequired` admin controls |
+| MiniMax Code | `bypassPermissions` permission mode | Destructive-op sniff (deletes refused auto-run, routed to recoverable trash), bypass-immune asks, safe-command whitelist, plugin-hook vetoes |
+| opencode | `allow` permission rules (no OS sandbox) | Ordered allow/ask/deny rules per tool + command patterns |
+
+Full Access adopts the same principle: unsandboxed execution **plus** a hard
+destructive-operation sniff.
+
+## 2. Design
+
+### 2.1 New approval mode
+
+* `ModeFullAccess = "full-access"` (`internal/config/settings.go`).
+* Disk opt-in only: `locked.allow_full_access=true` (default false).
+* HTTP `PATCH /v1/agent/settings` rejects `default_approval_mode=full-access`
+  (403 `SETTING_LOCKED`), mirroring `auto`; `ValidateErgonomic` rejects it on disk
+  loads without the locked key.
+* Session creation/PATCH `approval_mode=full-access` is rejected with 403
+  `SETTING_LOCKED` unless `locked.allow_full_access=true`
+  (`validateApprovalModeInput`).
+* The evaluator fails closed: without the disk key, `full-access` degrades to
+  `ask` (`resolveModeWithLocks`).
+* `IsUIAllowed()` stays false (like `auto`); the settings select shows the option
+  disabled with a title explaining the disk opt-in unless it is already active
+  from disk.
+
+### 2.2 run_shell evaluation order (`internal/policy/evaluator.go`)
+
+Full Access applies to `run_shell` only and forces Host scope
+(`wantsHost = fullAccess || hostScopeRequested(...)`):
+
+1. **Hard red-lines** (`checkShellStaticDenies`) → Deny. Always first; unchanged.
+2. **Disk ask rules** (`explicitAsk`) → Ask. Unchanged; ask rules win over Full Access.
+3. **Destructive sniff** (`fullAccessShellDecision` → `matchAutopilotHighRiskShell`):
+   force push, `rm .git`, package publish, sudo-class network tools, destructive
+   SQL → Ask with a session-approvable card. The sniff never calls the Decision
+   sidecar.
+4. **Everything else** → immediate `Allow` with `AllowHostExec=true`; no rail, no
+   sidecar call, no approval card.
+5. **Host disk lock** (`locked.allow_unsandboxed_exec=false`) → Full Access is
+   skipped and the command falls through to the normal guarded path; the
+   `finalizeShellDecision` full-access branch fails closed to an in-Seatbelt Ask.
+
+`Evaluate` and `EvaluateBatch` share `fullAccessShellDecision`, so single and
+parallel tool batches behave identically.
+
+### 2.3 Invariants
+
+* Hard red-lines and disk policy are never bypassed by Full Access.
+* Destructive/irreversible commands always stop for explicit approval.
+* File tools, external MCP calls, web tools, and vault operations keep Host Mode
+  screening (specs 04/05) — Full Access relaxes shell execution only.
+* The Decision Model remains the gate for everything Full Access does not cover;
+  degraded-sidecar fail-closed behavior is unchanged elsewhere.
+
+## 3. Tradeoffs
+
+* **Unscreened execution:** non-destructive commands run with the user's full host
+  privileges and no model review. Accepted because it requires an explicit
+  two-key disk opt-in (`locked.allow_full_access=true` + the session choosing the
+  mode) and the destructive sniff covers irreversible operations.
+* **Sniff reuse:** the destructive set is the Autopilot high-risk regex list
+  (`internal/policy/autopilot_policy.go`), keeping one curated definition; extending
+  it affects both Autopilot and Full Access.
+* **No per-session "always allow" for destructive commands beyond Approve Session:**
+  the sniff card stays session-approvable for simple commands, so repeated
+  destructive operations still require one click per session.
+
+## 4. Tests
+
+* `internal/policy/full_access_test.go`: unlocked fail-closed to ask, locked benign
+  allow with zero guard calls, destructive sniff Ask (git push, rm .git), red-line
+  Deny, ask-rule precedence, host-disk-lock fail-closed, EvaluateBatch parity.
+* `internal/config`: `ValidateErgonomic` full-access gating (locked/unlocked),
+  `PatchErgonomic` rejects `default_approval_mode=full-access` (disk opt-in only).
+* `internal/server`: settings PATCH 403 for full-access; session creation 403
+  (`TestCreateSession_FullAccessLockedRejected`).

@@ -54,7 +54,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	if mode == "" {
 		mode = settings.Ergonomic.DefaultApprovalMode
 	}
-	if !validateApprovalModeInput(w, r, mode, settings.Locked.AllowAutoMode) {
+	if !validateApprovalModeInput(w, r, mode, settings.Locked.AllowAutoMode, settings.Locked.AllowFullAccess) {
 		return
 	}
 	if len(req.DefaultSystemPrompt) > config.MaxSystemPromptBytes {
@@ -112,7 +112,7 @@ func (s *Server) handlePatchProject(w http.ResponseWriter, r *http.Request) {
 		patch.WorkspacePath = &canon
 	}
 	if req.DefaultApprovalMode != nil {
-		if !validateApprovalModeInput(w, r, *req.DefaultApprovalMode, settings.Locked.AllowAutoMode) {
+		if !validateApprovalModeInput(w, r, *req.DefaultApprovalMode, settings.Locked.AllowAutoMode, settings.Locked.AllowFullAccess) {
 			return
 		}
 		patch.DefaultApprovalMode = req.DefaultApprovalMode

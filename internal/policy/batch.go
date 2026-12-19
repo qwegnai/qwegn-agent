@@ -179,11 +179,18 @@ func (e *Evaluator) classifyBatchShell(state *batchEvalState, idx int, mode conf
 	}
 
 	concurrencySafe := parsed.Simple && IsReadOnlyShellCommand(parsed)
-	wantsHost := hostScopeRequested(req, state.settings)
+	fullAccess := mode == config.ModeFullAccess
+	wantsHost := fullAccess || hostScopeRequested(req, state.settings)
 	diskBlocked := wantsHost && !state.settings.Locked.AllowUnsandboxedExec
 	explicitAsk := matchShellRuleSet(state.settings.Locked.ToolRules.Ask, req.Command, parsed)
-	// Mirror Evaluate: allow rules inside Seatbelt and Host Mode session rules /
-	// AST-proven read-only commands skip the guard batch entirely.
+	// Mirror Evaluate: Full Access resolves without the guard batch, and allow
+	// rules inside Seatbelt plus Host Mode session rules / AST-proven read-only
+	// commands skip it entirely.
+	if res, ok := fullAccessShellDecision(req, parsed, fullAccess, diskBlocked, explicitAsk); ok {
+		res.ConcurrencySafe = concurrencySafe
+		state.results[idx] = res
+		return nil
+	}
 	if allowed, ok := fastShellAllow(mode, state.settings, req, parsed, wantsHost, diskBlocked, explicitAsk, realHome); ok {
 		allowed.ConcurrencySafe = concurrencySafe
 		state.results[idx] = allowed
