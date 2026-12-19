@@ -41,7 +41,12 @@ export function createPlanPanel(callbacks = {}) {
 
   const summaryEl = h(
     "summary",
-    { className: "agent-plan-summary" },
+    {
+      className: "agent-plan-summary",
+      title: "Click to expand or collapse the plan checklist",
+      role: "button",
+      "aria-expanded": "false",
+    },
     h("span", { className: "agent-plan-summary-left" }, titleEl, activePreviewEl),
     h("span", { className: "agent-plan-summary-right" }, countEl, barEl, chevEl)
   );
@@ -76,6 +81,7 @@ export function createPlanPanel(callbacks = {}) {
       on: {
         toggle: () => {
           chevEl.textContent = detailsEl.open ? "▾" : "▸";
+          summaryEl.setAttribute("aria-expanded", String(detailsEl.open));
           if (!programmaticToggle && currentSessionId) {
             openBySession.set(currentSessionId, Boolean(detailsEl.open));
           }
@@ -135,6 +141,7 @@ export function createPlanPanel(callbacks = {}) {
       chevEl.textContent = shouldOpen ? "▾" : "▸";
       programmaticToggle = false;
     }
+    summaryEl.setAttribute("aria-expanded", String(detailsEl.open));
     detailsEl.hidden = false;
 
     replaceContent(
@@ -146,7 +153,7 @@ export function createPlanPanel(callbacks = {}) {
           { className: `agent-plan-item is-${st}` },
           h("span", { className: "agent-plan-glyph", "aria-hidden": "true", text: PLAN_GLYPHS[st] || "○" }),
           h("span", { className: "agent-plan-item-title", text: item.title || "" }),
-          item.note ? h("span", { className: "agent-plan-note", text: item.note }) : null
+          item.note ? h("span", { className: "agent-plan-note", text: item.note, title: item.note }) : null
         );
       })
     );

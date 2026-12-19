@@ -2,12 +2,9 @@
 
 .agent-plan-panel {
   flex: 0 0 auto;
-  align-self: center;
-  inline-size: min(100%, 72ch);
-  border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
-  border-radius: var(--radius-md, 10px);
+  border-block-end: 1px solid var(--border, rgba(255, 255, 255, 0.08));
   background: var(--bg-elevated, #0e1014);
-  padding: 6px 14px;
+  padding: 4px 14px 6px;
   font-size: 12px;
 }
 
@@ -19,8 +16,7 @@
   cursor: pointer;
   list-style: none;
   user-select: none;
-  min-block-size: 26px;
-  padding: 2px 0;
+  min-block-size: 24px;
   &::-webkit-details-marker { display: none; }
   &:focus-visible { outline: 2px solid var(--accent, #67c8ff); outline-offset: 2px; border-radius: var(--radius-sm, 6px); }
 }
@@ -77,23 +73,21 @@
 
 .agent-plan-list {
   list-style: none;
-  margin: 2px 0 8px;
+  margin: 4px 0 2px;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  max-block-size: 42dvh;
+  gap: 2px;
+  max-block-size: 40dvh;
   overflow-y: auto;
   overscroll-behavior: contain;
-  border-block-start: 1px solid var(--border, rgba(255, 255, 255, 0.08));
-  padding-block-start: 8px;
 }
 
 .agent-plan-item {
   display: flex;
-  align-items: flex-start;
+  align-items: baseline;
   gap: 8px;
-  padding: 5px 8px;
+  padding: 3px 6px;
   border-radius: var(--radius-sm, 6px);
   line-height: 1.45;
   color: var(--ink, #f5f7fa);
@@ -107,8 +101,6 @@
   flex: 0 0 auto;
   text-align: center;
   font-weight: 700;
-  font-size: 11px;
-  line-height: 1.6;
   .is-done & { color: var(--active, #34d399); }
   .is-in_progress & { color: #60a5fa; }
   .is-blocked & { color: var(--error, #f87171); }
@@ -119,40 +111,45 @@
 .agent-plan-item.is-done .agent-plan-item-title { text-decoration: line-through; }
 
 .agent-plan-note {
-  flex: 1 1 100%;
-  margin-inline-start: 22px;
+  flex: 0 1 auto;
+  max-inline-size: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: help;
   font-size: 11px;
   color: var(--agent-ink-muted, #8b94a5);
 }
 
-/* Approval actions live at the TOP of the panel (right under the summary) so they
- * are visible and aligned without scrolling through the checklist. */
+/* Approval actions sit directly under the summary row (top of the panel),
+ * one compact line: buttons left, status hint right. */
 .agent-plan-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin: 2px 0 8px;
-  padding: 8px 0;
-  border-block-start: 1px solid var(--border, rgba(255, 255, 255, 0.08));
-  border-block-end: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  gap: 6px;
+  margin: 2px 0 4px;
 }
 
 .agent-plan-actions-btns {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
   min-inline-size: 0;
 }
 
 .agent-plan-hint {
-  flex: 1 1 180px;
+  flex: 0 1 auto;
   min-inline-size: 0;
   font-size: 11px;
   line-height: 1.4;
   color: var(--agent-ink-muted, #8b94a5);
   text-align: end;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .agent-queue-tray {
