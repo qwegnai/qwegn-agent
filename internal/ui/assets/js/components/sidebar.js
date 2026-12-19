@@ -340,58 +340,56 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     }
 
     const groupNodes = [];
-    const totalGroups = projects.length + (quickChats.length > 0 || projects.length === 0 ? 1 : 0);
-
-    // Default "Chats" group: sessions without a project, first so standalone
-    // conversations are one click away (MiniMax-style ungrouped bucket).
-    if (quickChats.length > 0 || projects.length === 0) {
-      const quickActive = (!activeProjectId && Boolean(state.activeSessionId)) || quickChats.some((s) => s.id === state.activeSessionId);
-      const quickCollapsed = resolveCollapsed("chats", quickActive);
-      groupNodes.push(
-        h(
-          "li",
-          { className: "agent-project-group" },
-          h(
-            "div",
-            { className: "agent-project-row" },
-            h(
-              "button",
-              {
-                type: "button",
-                className: "agent-project-toggle",
-                title: "Sessions without a project",
-                "aria-expanded": quickCollapsed ? "false" : "true",
-                on: {
-                  click: () => {
-                    userToggledProjects.set("chats", !quickCollapsed);
-                    renderSessionList(store.getState());
-                  },
-                },
-              },
-              h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: quickCollapsed ? "▸" : "▾" }),
-              h(
-                "div",
-                { className: "agent-project-text" },
-                h(
-                  "div",
-                  { className: "agent-project-name-line" },
-                  h("span", { className: "agent-project-folder", "aria-hidden": "true" }, iconSvg("chat")),
-                  h("span", { className: "agent-project-name", text: "Chats" })
-                )
-              )
-            ),
-            h("button", { type: "button", className: "agent-project-add-chat", title: "New Chat", text: "+", on: { click: () => callbacks.onCreateSession("") } })
-          ),
-          h("ul", { className: "agent-project-chats", hidden: quickCollapsed }, quickChats.map((s) => buildSessionItemNode(s, state)))
-        )
-      );
-    }
+    const totalGroups = projects.length + 1; // The Chats group always renders.
     const activeProjectId = state.activeSession?.project_id || state.activeProjectId || "";
     const resolveCollapsed = (gid, hasActive) => {
       if (q) return false;
       if (userToggledProjects.has(gid)) return userToggledProjects.get(gid);
       return !hasActive && totalGroups > 1;
     };
+
+    // Default "Chats" group: sessions without a project, rendered first and
+    // always visible so project-less chats keep a permanent entry point.
+    const quickActive = (!activeProjectId && Boolean(state.activeSessionId)) || quickChats.some((s) => s.id === state.activeSessionId);
+    const quickCollapsed = resolveCollapsed("chats", quickActive);
+    groupNodes.push(
+      h(
+        "li",
+        { className: "agent-project-group" },
+        h(
+          "div",
+          { className: "agent-project-row" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "agent-project-toggle",
+              title: "Sessions without a project",
+              "aria-expanded": quickCollapsed ? "false" : "true",
+              on: {
+                click: () => {
+                  userToggledProjects.set("chats", !quickCollapsed);
+                  renderSessionList(store.getState());
+                },
+              },
+            },
+            h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: quickCollapsed ? "▸" : "▾" }),
+            h(
+              "div",
+              { className: "agent-project-text" },
+              h(
+                "div",
+                { className: "agent-project-name-line" },
+                h("span", { className: "agent-project-folder", "aria-hidden": "true" }, iconSvg("chat")),
+                h("span", { className: "agent-project-name", text: "Chats" })
+              )
+            )
+          ),
+          h("button", { type: "button", className: "agent-project-add-chat", title: "New Chat", text: "+", on: { click: () => callbacks.onCreateSession("") } })
+        ),
+        h("ul", { className: "agent-project-chats", hidden: quickCollapsed }, quickChats.map((s) => buildSessionItemNode(s, state)))
+      )
+    );
 
     for (const proj of projects) {
       const chats = byProject.get(proj.id) || [];
