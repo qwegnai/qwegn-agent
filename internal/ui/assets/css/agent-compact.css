@@ -270,7 +270,6 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   flex-shrink: 0;
 }
 
-.agent-project-cwd { font-size: 11px; color: var(--agent-ink-muted, #8b94a5); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
 .agent-session-glyph { inline-size: 14px; flex: 0 0 14px; text-align: center; font-size: 11px; line-height: 1.5; &.is-running { color: var(--accent, #67c8ff); } &.is-awaiting_approval, &.is-paused { color: var(--agent-warn-ink); } &.is-error { color: var(--error, #f87171); } &.is-idle { color: var(--active, #34d399); } }
 .agent-session-copy { min-inline-size: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
 

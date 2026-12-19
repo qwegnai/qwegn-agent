@@ -177,7 +177,7 @@ func partitionMentionSessions(curr store.Session, sessions []store.Session, proj
 		if sess.ID == curr.ID {
 			continue
 		}
-		projName := "Quick Chats"
+		projName := "Chats"
 		if sess.ProjectID != nil {
 			if n, ok := projNames[*sess.ProjectID]; ok {
 				projName = n

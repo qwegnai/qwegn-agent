@@ -173,7 +173,7 @@ export function createComposerPalettes(wrapEl, inputEl, store, api, callbacks) {
 
     const chatItems = cachedChats.map((c) => ({
       title: `@${c.title || "Conversation"}`,
-      desc: c.project_name || "Quick Chats",
+      desc: c.project_name || "Chats",
       badge: "chat",
       badgeClass: "is-qwg",
       onSelect: () => {

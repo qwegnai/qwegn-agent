@@ -8,11 +8,11 @@ import { h } from "../dom.js";
 import { announce, bindInterestTriggers } from "../platform.js";
 
 const CONNECTION_META = {
-  "agent-online": { label: "Agent Online", glyph: "●", dotClass: "dot dot-active" },
-  reconnecting: { label: "Reconnecting…", glyph: "◐", dotClass: "dot dot-prefill" },
-  disconnected: { label: "Agent Disconnected", glyph: "✕", dotClass: "dot dot-error" },
-  "403-remote": { label: "Localhost Only (403)", glyph: "🔒", dotClass: "dot dot-error" },
-  "plain-chat-offline": { label: "Agent Offline", glyph: "○", dotClass: "dot" },
+  "agent-online": { label: "Agent Online", dotClass: "dot dot-active" },
+  reconnecting: { label: "Reconnecting…", dotClass: "dot dot-prefill" },
+  disconnected: { label: "Agent Disconnected", dotClass: "dot dot-error" },
+  "403-remote": { label: "Localhost Only (403)", dotClass: "dot dot-error" },
+  "plain-chat-offline": { label: "Agent Offline", dotClass: "dot" },
 };
 
 /**
@@ -27,13 +27,11 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
   let prevConnectionState = "";
 
   const dotEl = h("span", { className: "dot dot-active", "aria-hidden": "true" });
-  const glyphEl = h("span", { className: "agent-conn-glyph", "aria-hidden": "true", text: "●" });
   const connLabelEl = h("span", { id: "agent-conn-label", text: "Agent Online" });
   const connPillEl = h(
     "span",
     { id: "agent-conn-pill", className: "status-pill agent-conn-pill", dataset: { state: "agent-online" } },
     dotEl,
-    glyphEl,
     connLabelEl
   );
 
@@ -206,7 +204,6 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
     const meta = CONNECTION_META[state.connectionState] || CONNECTION_META["agent-online"];
     connPillEl.dataset.state = state.connectionState;
     dotEl.className = meta.dotClass;
-    glyphEl.textContent = meta.glyph;
     const labelText =
       state.connectionState === "agent-online"
         ? meta.label

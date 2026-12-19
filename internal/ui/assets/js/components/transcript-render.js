@@ -100,7 +100,7 @@ export function renderEmptyConversationStage(rootEl, emptyStageEl, composerInput
   if (!isEmpty) return;
 
   const proj = (state.projects || []).find((p) => p.id === (sess?.project_id || state.activeProjectId));
-  const projName = proj?.name || "Quick Chats";
+  const projName = proj?.name || "Chats";
   const branch = proj?.git_branch || sess?.git_branch || "";
   const cwd = sess?.workspace_root || proj?.workspace_root || "No workspace";
 

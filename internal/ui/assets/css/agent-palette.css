@@ -138,7 +138,6 @@
   align-items: center;
   flex-shrink: 0;
   color: #7f899c;
-  &.is-open { color: #aeb8ca; }
 }
 
 .agent-project-toggle:hover .agent-project-folder {

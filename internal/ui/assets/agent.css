@@ -70,7 +70,6 @@
   &[data-state="403-remote"] { background: var(--error-soft, rgba(248, 113, 113, 0.14)); color: var(--error, #f87171); }
 }
 
-.agent-conn-glyph { font-size: 11px; line-height: 1; }
 .agent-toggletip-wrap { display: inline-flex; align-items: center; gap: 6px; position: relative; }
 
 .agent-warn-pill {

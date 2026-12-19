@@ -238,7 +238,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     h(
       "div",
       { className: "agent-sidebar-head" },
-      h("h2", { className: "panel-title", text: "Projects" }),
+      h("h2", { className: "panel-title", text: "Sessions" }),
       h("div", { className: "agent-sidebar-actions" }, newBtn, newProjBtn, collapseBtn)
     ),
     newProjFormEl,
@@ -341,6 +341,51 @@ export function createSidebar(container, store, api, bridge, callbacks) {
 
     const groupNodes = [];
     const totalGroups = projects.length + (quickChats.length > 0 || projects.length === 0 ? 1 : 0);
+
+    // Default "Chats" group: sessions without a project, first so standalone
+    // conversations are one click away (MiniMax-style ungrouped bucket).
+    if (quickChats.length > 0 || projects.length === 0) {
+      const quickActive = (!activeProjectId && Boolean(state.activeSessionId)) || quickChats.some((s) => s.id === state.activeSessionId);
+      const quickCollapsed = resolveCollapsed("chats", quickActive);
+      groupNodes.push(
+        h(
+          "li",
+          { className: "agent-project-group" },
+          h(
+            "div",
+            { className: "agent-project-row" },
+            h(
+              "button",
+              {
+                type: "button",
+                className: "agent-project-toggle",
+                title: "Sessions without a project",
+                "aria-expanded": quickCollapsed ? "false" : "true",
+                on: {
+                  click: () => {
+                    userToggledProjects.set("chats", !quickCollapsed);
+                    renderSessionList(store.getState());
+                  },
+                },
+              },
+              h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: quickCollapsed ? "▸" : "▾" }),
+              h(
+                "div",
+                { className: "agent-project-text" },
+                h(
+                  "div",
+                  { className: "agent-project-name-line" },
+                  h("span", { className: "agent-project-folder", "aria-hidden": "true" }, iconSvg("chat")),
+                  h("span", { className: "agent-project-name", text: "Chats" })
+                )
+              )
+            ),
+            h("button", { type: "button", className: "agent-project-add-chat", title: "New Chat", text: "+", on: { click: () => callbacks.onCreateSession("") } })
+          ),
+          h("ul", { className: "agent-project-chats", hidden: quickCollapsed }, quickChats.map((s) => buildSessionItemNode(s, state)))
+        )
+      );
+    }
     const activeProjectId = state.activeSession?.project_id || state.activeProjectId || "";
     const resolveCollapsed = (gid, hasActive) => {
       if (q) return false;
@@ -370,6 +415,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
               {
                 type: "button",
                 className: "agent-project-toggle",
+                title: wsLabel,
                 "aria-expanded": isCollapsed ? "false" : "true",
                 on: {
                   click: () => {
@@ -385,11 +431,9 @@ export function createSidebar(container, store, api, bridge, callbacks) {
                 h(
                   "div",
                   { className: "agent-project-name-line" },
-                  h("span", { className: `agent-project-folder${isCollapsed ? "" : " is-open"}`, "aria-hidden": "true" }, iconSvg(isCollapsed ? "folder" : "folder-open")),
                   h("span", { className: "agent-project-name", text: proj.name }),
                   branchPill
-                ),
-                h("div", { className: "agent-project-cwd mono", text: wsLabel })
+                )
               )
             ),
             h(
@@ -422,47 +466,6 @@ export function createSidebar(container, store, api, bridge, callbacks) {
       );
     }
 
-    if (quickChats.length > 0 || projects.length === 0) {
-      const quickActive = (!activeProjectId && Boolean(state.activeSessionId)) || quickChats.some((s) => s.id === state.activeSessionId);
-      const quickCollapsed = resolveCollapsed("__quick__", quickActive);
-      groupNodes.push(
-        h(
-          "li",
-          { className: "agent-project-group" },
-          h(
-            "div",
-            { className: "agent-project-row" },
-            h(
-              "button",
-              {
-                type: "button",
-                className: "agent-project-toggle",
-                "aria-expanded": quickCollapsed ? "false" : "true",
-                on: {
-                  click: () => {
-                    userToggledProjects.set("__quick__", !quickCollapsed);
-                    renderSessionList(store.getState());
-                  },
-                },
-              },
-              h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: quickCollapsed ? "▸" : "▾" }),
-              h(
-                "div",
-                { className: "agent-project-text" },
-                h(
-                  "div",
-                  { className: "agent-project-name-line" },
-                  h("span", { className: `agent-project-folder${quickCollapsed ? "" : " is-open"}`, "aria-hidden": "true" }, iconSvg(quickCollapsed ? "folder" : "folder-open")),
-                  h("span", { className: "agent-project-name", text: "Quick Chats" })
-                )
-              )
-            ),
-            h("button", { type: "button", className: "agent-project-add-chat", title: "New Quick Chat", text: "+", on: { click: () => callbacks.onCreateSession("") } })
-          ),
-          h("ul", { className: "agent-project-chats", hidden: quickCollapsed }, quickChats.map((s) => buildSessionItemNode(s, state)))
-        )
-      );
-    }
     replaceContent(listEl, groupNodes);
   }
 
