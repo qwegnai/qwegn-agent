@@ -126,8 +126,8 @@ func applyCreate(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 	if err != nil {
 		return Output{}, err
 	}
-	diff := UnifiedDiff(clean, "", args.Replacement)
-	summary := fmt.Sprintf("Created %s (%d bytes).\n", clean, len(newBytes))
+	diff, stats := buildUnifiedDiff(clean, "", args.Replacement)
+	summary := fmt.Sprintf("Created %s (%d bytes, +%d lines).\n", clean, len(newBytes), stats.added)
 	return Output{
 		Raw: []byte(summary),
 		Edit: &EditMeta{
@@ -180,8 +180,8 @@ func applyModify(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 		return Output{}, err
 	}
 
-	diff := UnifiedDiff(clean, oldText, newText)
-	summary := fmt.Sprintf("Edited %s (%d -> %d bytes).\n", clean, len(oldBytes), len(newBytes))
+	diff, stats := buildUnifiedDiff(clean, oldText, newText)
+	summary := fmt.Sprintf("Edited %s (+%d -%d lines, %d -> %d bytes).\n", clean, stats.added, stats.removed, len(oldBytes), len(newBytes))
 	return Output{
 		Raw: []byte(summary),
 		Edit: &EditMeta{
@@ -337,8 +337,8 @@ func applyDelete(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 		return Output{}, fmt.Errorf("edit_file delete %q: %w", clean, err)
 	}
 
-	diff := UnifiedDiff(clean, string(oldBytes), "")
-	summary := fmt.Sprintf("Deleted %s (%d bytes).\n", clean, len(oldBytes))
+	diff, stats := buildUnifiedDiff(clean, string(oldBytes), "")
+	summary := fmt.Sprintf("Deleted %s (%d bytes, -%d lines).\n", clean, len(oldBytes), stats.removed)
 	return Output{
 		Raw: []byte(summary),
 		Edit: &EditMeta{

@@ -15,14 +15,28 @@ type diffOp struct {
 	line string
 }
 
-// UnifiedDiff builds a concise unified diff between oldText and newText bounded to <= 64 KiB.
-func UnifiedDiff(relPath, oldText, newText string) string {
+// diffStats counts the '+'/'-' line operations produced by a unified diff.
+type diffStats struct{ added, removed int }
+
+// buildUnifiedDiff builds a concise unified diff between oldText and newText bounded to <= 64 KiB,
+// returning exact line-addition/removal counts alongside the diff text in a single pass.
+func buildUnifiedDiff(relPath, oldText, newText string) (string, diffStats) {
 	if oldText == newText {
-		return ""
+		return "", diffStats{}
 	}
 	oldLines := splitLines(oldText)
 	newLines := splitLines(newText)
 	ops := computeLineDiff(oldLines, newLines)
+
+	var stats diffStats
+	for _, op := range ops {
+		switch op.kind {
+		case '+':
+			stats.added++
+		case '-':
+			stats.removed++
+		}
+	}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "--- a/%s\n+++ b/%s\n", relPath, relPath)
@@ -31,9 +45,15 @@ func UnifiedDiff(relPath, oldText, newText string) string {
 	out := sb.String()
 	if len(out) > maxDiffBytes {
 		cut := truncateUTF8(out, maxDiffBytes-48)
-		return cut + "\n... [diff truncated at 64 KiB]\n"
+		return cut + "\n... [diff truncated at 64 KiB]\n", stats
 	}
-	return out
+	return out, stats
+}
+
+// UnifiedDiff builds a concise unified diff between oldText and newText bounded to <= 64 KiB.
+func UnifiedDiff(relPath, oldText, newText string) string {
+	diff, _ := buildUnifiedDiff(relPath, oldText, newText)
+	return diff
 }
 
 func splitLines(s string) []string {

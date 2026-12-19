@@ -65,6 +65,9 @@ func TestEditFile_CreateDeleteSymlinkGuardAndUndo(t *testing.T) {
 	if err != nil || createOut.Edit == nil {
 		t.Fatalf("create err = %v", err)
 	}
+	if !strings.Contains(string(createOut.Raw), "Created sub/new.txt (6 bytes, +1 lines).") {
+		t.Fatalf("create summary = %q, want diff-style +1 lines", string(createOut.Raw))
+	}
 	if createOut.Edit.BeforeBlobID != "" || createOut.Edit.AfterBlobID == "" {
 		t.Fatalf("create edit blobs = (%q, %q), want (empty, non-empty)", createOut.Edit.BeforeBlobID, createOut.Edit.AfterBlobID)
 	}
@@ -94,6 +97,9 @@ func TestEditFile_CreateDeleteSymlinkGuardAndUndo(t *testing.T) {
 	delOut, err := executeEditFile(t.Context(), env, blobs, json.RawMessage(`{"path":"del.txt","action":"delete"}`))
 	if err != nil || delOut.Edit == nil {
 		t.Fatalf("delete err = %v", err)
+	}
+	if !strings.Contains(string(delOut.Raw), "Deleted del.txt (11 bytes, -1 lines).") {
+		t.Fatalf("delete summary = %q, want diff-style -1 lines", string(delOut.Raw))
 	}
 	if delOut.Edit.BeforeBlobID == "" || delOut.Edit.AfterBlobID != "" {
 		t.Fatalf("delete edit blobs = (%q, %q), want (non-empty, empty)", delOut.Edit.BeforeBlobID, delOut.Edit.AfterBlobID)
@@ -168,8 +174,12 @@ func TestEditFileAliasesAndAbsWorkspacePaths(t *testing.T) {
 	}
 
 	// edit_file accepts old_text/new_text aliases + workspace-confined absolute path.
-	if _, err := executeEditFile(t.Context(), env, blobs, json.RawMessage(`{"path":`+jsonQuote(targetFile)+`,"old_text":"hello","new_text":"hi"}`)); err != nil {
+	aliasOut, err := executeEditFile(t.Context(), env, blobs, json.RawMessage(`{"path":`+jsonQuote(targetFile)+`,"old_text":"hello","new_text":"hi"}`))
+	if err != nil {
 		t.Fatalf("edit_file top-level aliases + abs path: %v", err)
+	}
+	if !strings.Contains(string(aliasOut.Raw), "sample.txt (+1 -1 lines, 24 -> 21 bytes).") {
+		t.Fatalf("modify summary = %q, want diff-style +1 -1 lines", string(aliasOut.Raw))
 	}
 	if _, err := executeEditFile(t.Context(), env, blobs, json.RawMessage(`{"path":"sample.txt","edits":[{"old_text":"second","new_text":"2nd"}]}`)); err != nil {
 		t.Fatalf("edit_file edits[] aliases: %v", err)
