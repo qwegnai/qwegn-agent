@@ -43,12 +43,13 @@ var (
 	ErrApproveSessionNotAllowed = errors.New("loop: approve_session is not permitted for this approval")
 )
 
-// TurnRequest carries user input for StartTurn.
+// TurnRequest carries user input and optional per-message sampling overrides for StartTurn.
 type TurnRequest struct {
 	Content        string
 	Attachments    []AttachmentInput
 	ContextRefs    []ContextRef
 	IdempotencyKey string
+	Sampling       *SamplingParams
 }
 
 // TurnInfo summarizes an accepted turn or resumed paused run.
@@ -220,6 +221,7 @@ type activeRun struct {
 	subagentDepth   int
 	forkedPrefix    bool
 	allowedTools    []string
+	turnSampling    *SamplingParams
 	ap              *autopilotState
 	cancel          context.CancelFunc
 	done            chan struct{}
@@ -502,6 +504,10 @@ func (m *Manager) StartTurn(ctx context.Context, sessionID string, req TurnReque
 	run, turnCtx, err := m.claimActiveRun(sessionID)
 	if err != nil {
 		return TurnInfo{}, err
+	}
+	if req.Sampling != nil {
+		cp := *req.Sampling
+		run.turnSampling = &cp
 	}
 
 	userMsg, parts, err := m.persistUserTurn(ctx, sessionID, req)

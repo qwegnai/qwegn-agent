@@ -20,13 +20,40 @@ import (
 func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Content        string                 `json:"content"`
-		Attachments    []loop.AttachmentInput `json:"attachments"`
-		ContextRefs    []loop.ContextRef      `json:"context_refs"`
-		IdempotencyKey string                 `json:"idempotency_key"`
+		Content           string                 `json:"content"`
+		Attachments       []loop.AttachmentInput `json:"attachments"`
+		ContextRefs       []loop.ContextRef      `json:"context_refs"`
+		IdempotencyKey    string                 `json:"idempotency_key"`
+		Temperature       *float64               `json:"temperature,omitempty"`
+		TopP              *float64               `json:"top_p,omitempty"`
+		TopK              *int                   `json:"top_k,omitempty"`
+		RepetitionPenalty *float64               `json:"repetition_penalty,omitempty"`
+		ReasoningEffort   string                 `json:"reasoning_effort,omitempty"`
 	}
 	if !decodeStrictJSON(w, r, largeMaxBodyBytes, false, &req) {
 		return
+	}
+	if err := validateSamplingRange(req.Temperature, req.TopP, req.TopK, req.RepetitionPenalty, ""); err != nil {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		return
+	}
+	if req.ReasoningEffort != "" {
+		switch req.ReasoningEffort {
+		case "inherit", "auto", "off", "low", "medium", "high", "xhigh":
+		default:
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", fmt.Sprintf("invalid reasoning_effort %q", req.ReasoningEffort), nil)
+			return
+		}
+	}
+	var turnSampling *loop.SamplingParams
+	if req.Temperature != nil || req.TopP != nil || req.TopK != nil || req.RepetitionPenalty != nil || req.ReasoningEffort != "" {
+		turnSampling = &loop.SamplingParams{
+			Temperature:       req.Temperature,
+			TopP:              req.TopP,
+			TopK:              req.TopK,
+			RepetitionPenalty: req.RepetitionPenalty,
+			ReasoningEffort:   req.ReasoningEffort,
+		}
 	}
 
 	info, err := s.loop.StartTurn(r.Context(), id, loop.TurnRequest{
@@ -34,6 +61,7 @@ func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request) {
 		Attachments:    req.Attachments,
 		ContextRefs:    req.ContextRefs,
 		IdempotencyKey: req.IdempotencyKey,
+		Sampling:       turnSampling,
 	})
 	if err != nil {
 		switch {

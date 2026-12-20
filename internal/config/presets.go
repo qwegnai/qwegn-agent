@@ -8,12 +8,24 @@ import (
 // DefaultPresetID is assigned to new projects and sessions when no preset is specified.
 const DefaultPresetID = "coding-agent"
 
+// PresetSampling defines optional calibrated sampling defaults for a system preset.
+type PresetSampling struct {
+	Temperature       *float64 `json:"temperature,omitempty"`
+	TopP              *float64 `json:"top_p,omitempty"`
+	TopK              *int     `json:"top_k,omitempty"`
+	RepetitionPenalty *float64 `json:"repetition_penalty,omitempty"`
+	ReasoningEffort   string   `json:"reasoning_effort,omitempty"`
+}
+
+func float64Ptr(v float64) *float64 { return &v }
+
 // SystemPreset defines one selectable agent persona/system prompt profile.
 type SystemPreset struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Prompt      string `json:"prompt"`
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Prompt      string          `json:"prompt"`
+	Sampling    *PresetSampling `json:"sampling,omitempty"`
 }
 
 func builtinPresets() []SystemPreset {
@@ -23,42 +35,49 @@ func builtinPresets() []SystemPreset {
 			Name:        "Coding Agent",
 			Description: "Direct entry, batched recon, surgical single-pass edits, and scoped post-edit verification.",
 			Prompt:      codingAgentPrompt,
+			Sampling:    &PresetSampling{Temperature: float64Ptr(0.2), TopP: float64Ptr(0.95), RepetitionPenalty: float64Ptr(1.05)},
 		},
 		{
 			ID:          "architect-planner",
 			Name:        "Architect / Planner",
 			Description: "Read-only subsystem exploration, explicit design decisions via ask_user, and executable checklists.",
 			Prompt:      architectPlannerPrompt,
+			Sampling:    &PresetSampling{Temperature: float64Ptr(0.4), TopP: float64Ptr(0.95), RepetitionPenalty: float64Ptr(1.05)},
 		},
 		{
 			ID:          "orchestrator",
 			Name:        "Orchestrator / Multi-Agent",
 			Description: "Decompose multi-slice work into tracked plans, parallel research fan-out, coder DAGs, and independent verification.",
 			Prompt:      orchestratorPrompt,
+			Sampling:    &PresetSampling{Temperature: float64Ptr(0.3), TopP: float64Ptr(0.95), RepetitionPenalty: float64Ptr(1.05)},
 		},
 		{
 			ID:          "debugger",
 			Name:        "Debugger",
 			Description: "Evidence-first root-cause isolation, falsifiable hypotheses, minimal fixes, and regression verification.",
 			Prompt:      debuggerPrompt,
+			Sampling:    &PresetSampling{Temperature: float64Ptr(0.15), TopP: float64Ptr(0.9), RepetitionPenalty: float64Ptr(1.05)},
 		},
 		{
 			ID:          "code-reviewer",
 			Name:        "Code Reviewer",
 			Description: "Severity-ranked defect audit focused on correctness, concurrency, security boundaries, and missing tests.",
 			Prompt:      codeReviewerPrompt,
+			Sampling:    &PresetSampling{Temperature: float64Ptr(0.15), TopP: float64Ptr(0.9), RepetitionPenalty: float64Ptr(1.05)},
 		},
 		{
 			ID:          "concise-operator",
 			Name:        "Concise Operator",
 			Description: "Terse, evidence-backed answers and minimal verified commands with zero preamble.",
 			Prompt:      conciseOperatorPrompt,
+			Sampling:    &PresetSampling{Temperature: float64Ptr(0.2), TopP: float64Ptr(0.9), RepetitionPenalty: float64Ptr(1.05)},
 		},
 		{
 			ID:          "research-analyst",
 			Name:        "Research Analyst",
 			Description: "Evidence-bound multi-source synthesis with parallel recon, exact citations, and structured comparisons.",
 			Prompt:      researchAnalystPrompt,
+			Sampling:    &PresetSampling{Temperature: float64Ptr(0.4), TopP: float64Ptr(0.95), RepetitionPenalty: float64Ptr(1.05)},
 		},
 		{
 			ID:          "custom",

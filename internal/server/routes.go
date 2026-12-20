@@ -334,6 +334,9 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 type sessionParamsInput struct {
 	Temperature         *float64 `json:"temperature"`
+	TopP                *float64 `json:"top_p,omitempty"`
+	TopK                *int     `json:"top_k,omitempty"`
+	RepetitionPenalty   *float64 `json:"repetition_penalty,omitempty"`
 	ReasoningEffort     string   `json:"reasoning_effort"`
 	MaxTokens           *int     `json:"max_tokens,omitempty"`
 	WebEnabled          *bool    `json:"web_enabled,omitempty"`
@@ -918,9 +921,25 @@ func encodeValidatedParams(in *sessionParamsInput) (string, error) {
 	return string(raw), nil
 }
 
+func validateSamplingRange(temp, topP *float64, topK *int, rep *float64, prefix string) error {
+	if temp != nil && (*temp < 0 || *temp > 2) {
+		return fmt.Errorf("%stemperature must be between 0.0 and 2.0", prefix)
+	}
+	if topP != nil && (*topP <= 0 || *topP > 1) {
+		return fmt.Errorf("%stop_p must be in (0.0, 1.0]", prefix)
+	}
+	if topK != nil && (*topK < 0 || *topK > 1000) {
+		return fmt.Errorf("%stop_k must be between 0 and 1000", prefix)
+	}
+	if rep != nil && (*rep < 0.5 || *rep > 2.0) {
+		return fmt.Errorf("%srepetition_penalty must be between 0.5 and 2.0", prefix)
+	}
+	return nil
+}
+
 func validateSessionNumericParams(in *sessionParamsInput) error {
-	if in.Temperature != nil && (*in.Temperature < 0 || *in.Temperature > 2) {
-		return errors.New("params.temperature must be between 0.0 and 2.0")
+	if err := validateSamplingRange(in.Temperature, in.TopP, in.TopK, in.RepetitionPenalty, "params."); err != nil {
+		return err
 	}
 	if in.MaxTokens != nil && (*in.MaxTokens < 1 || *in.MaxTokens > 131072) {
 		return errors.New("params.max_tokens must be between 1 and 131072")

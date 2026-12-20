@@ -357,17 +357,29 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return s[:end]
 }
 
+// SamplingParams captures optional sampling and reasoning overrides for a session or single turn.
+type SamplingParams struct {
+	Temperature       *float64 `json:"temperature,omitempty"`
+	TopP              *float64 `json:"top_p,omitempty"`
+	TopK              *int     `json:"top_k,omitempty"`
+	RepetitionPenalty *float64 `json:"repetition_penalty,omitempty"`
+	ReasoningEffort   string   `json:"reasoning_effort,omitempty"`
+}
+
+// ParseSessionSamplingParams decodes sessions.params_json into optional sampling and reasoning overrides.
+func ParseSessionSamplingParams(raw string) SamplingParams {
+	if raw == "" {
+		return SamplingParams{}
+	}
+	var parsed SamplingParams
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return SamplingParams{}
+	}
+	return parsed
+}
+
 // ParseSessionParams decodes sessions.params_json into optional temperature and reasoning_effort overrides.
 func ParseSessionParams(raw string) (temperature *float64, reasoningEffort string) {
-	if raw == "" {
-		return nil, ""
-	}
-	var parsed struct {
-		Temperature     *float64 `json:"temperature"`
-		ReasoningEffort string   `json:"reasoning_effort"`
-	}
-	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		return nil, ""
-	}
-	return parsed.Temperature, parsed.ReasoningEffort
+	p := ParseSessionSamplingParams(raw)
+	return p.Temperature, p.ReasoningEffort
 }

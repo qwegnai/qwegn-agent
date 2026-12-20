@@ -361,7 +361,7 @@ func (m *Manager) streamOneAssistantStep(
 		chatMsgs = append(chatMsgs, engine.ChatMessage{Role: "user", Content: steer})
 	}
 
-	temp, effort, configuredEffort := m.resolveEffectiveStepParams(sess, settings, promptFlags.compactionID)
+	sampling, effort, configuredEffort := m.resolveEffectiveStepSampling(run, sess, settings, promptFlags.compactionID)
 	modelID := stringValue(sess.ModelID)
 
 	turnTools := m.resolveTurnTools(run, sess, settings, promptFlags)
@@ -372,7 +372,10 @@ func (m *Manager) streamOneAssistantStep(
 		Messages:          chatMsgs,
 		Tools:             turnTools,
 		Stream:            true,
-		Temperature:       temp,
+		Temperature:       sampling.Temperature,
+		TopP:              sampling.TopP,
+		TopK:              sampling.TopK,
+		RepetitionPenalty: sampling.RepetitionPenalty,
 		MaxTokens:         &maxTok,
 		ReasoningEffort:   effort,
 		CachePrompt:       true,
@@ -625,14 +628,61 @@ type turnPromptFlags struct {
 	compactionID    string
 }
 
-func (m *Manager) resolveEffectiveStepParams(sess store.Session, settings config.Settings, compID string) (temp *float64, effort, configuredEffort string) {
-	temp, effort = ParseSessionParams(sess.ParamsJSON)
-	if temp == nil {
-		temp = settings.Ergonomic.DefaultTemperature
+func (m *Manager) resolveEffectiveStepSampling(run *activeRun, sess store.Session, settings config.Settings, compID string) (out SamplingParams, effort, configuredEffort string) {
+	sessP := ParseSessionSamplingParams(sess.ParamsJSON)
+	var presetP *config.PresetSampling
+	if preset, ok := config.FindPreset(sess.PresetID); ok {
+		presetP = preset.Sampling
 	}
-	if effort == "" {
+	var turnP *SamplingParams
+	if run != nil {
+		turnP = run.turnSampling
+	}
+	pickFloat := func(turn, session, global, preset *float64) *float64 {
+		for _, v := range []*float64{turn, session, global, preset} {
+			if v != nil {
+				return v
+			}
+		}
+		return nil
+	}
+	pickInt := func(turn, session, preset *int) *int {
+		for _, v := range []*int{turn, session, preset} {
+			if v != nil {
+				return v
+			}
+		}
+		return nil
+	}
+	var tTemp, tTopP, tRep *float64
+	var tTopK *int
+	var tEffort string
+	if turnP != nil {
+		tTemp, tTopP, tTopK, tRep, tEffort = turnP.Temperature, turnP.TopP, turnP.TopK, turnP.RepetitionPenalty, turnP.ReasoningEffort
+	}
+	var pTemp, pTopP, pRep *float64
+	var pTopK *int
+	var pEffort string
+	if presetP != nil {
+		pTemp, pTopP, pTopK, pRep, pEffort = presetP.Temperature, presetP.TopP, presetP.TopK, presetP.RepetitionPenalty, presetP.ReasoningEffort
+	}
+	out = SamplingParams{
+		Temperature:       pickFloat(tTemp, sessP.Temperature, settings.Ergonomic.DefaultTemperature, pTemp),
+		TopP:              pickFloat(tTopP, sessP.TopP, nil, pTopP),
+		TopK:              pickInt(tTopK, sessP.TopK, pTopK),
+		RepetitionPenalty: pickFloat(tRep, sessP.RepetitionPenalty, nil, pRep),
+	}
+	effort = tEffort
+	if effort == "" || effort == "inherit" {
+		effort = sessP.ReasoningEffort
+	}
+	if effort == "" || effort == "inherit" {
 		effort = settings.Ergonomic.DefaultReasoningEffort
 	}
+	if effort == "" || effort == "inherit" {
+		effort = pEffort
+	}
+	out.ReasoningEffort = effort
 	configuredEffort = strings.ToLower(strings.TrimSpace(effort))
 	modelID := stringValue(sess.ModelID)
 	if configuredEffort == "auto" {
@@ -642,7 +692,12 @@ func (m *Manager) resolveEffectiveStepParams(sess store.Session, settings config
 	} else {
 		m.clearLatchedEffort(sess.ID)
 	}
-	return temp, effort, configuredEffort
+	return out, effort, configuredEffort
+}
+
+func (m *Manager) resolveEffectiveStepParams(sess store.Session, settings config.Settings, compID string) (temp *float64, effort, configuredEffort string) {
+	p, eff, cfg := m.resolveEffectiveStepSampling(nil, sess, settings, compID)
+	return p.Temperature, eff, cfg
 }
 
 func (m *Manager) latchDecisionRouteEffort(sessionID, modelID, compID, configuredEffort, route string) {

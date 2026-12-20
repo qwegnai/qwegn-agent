@@ -30,7 +30,23 @@ func TestPresetsResolution(t *testing.T) {
 			t.Errorf("preset %q must have non-empty Description", p.ID)
 		}
 		if p.ID == "custom" {
+			if p.Sampling != nil {
+				t.Errorf("custom preset must not force Sampling defaults")
+			}
 			continue
+		}
+		if p.Sampling == nil || p.Sampling.Temperature == nil || p.Sampling.TopP == nil || p.Sampling.RepetitionPenalty == nil {
+			t.Errorf("preset %q must define Sampling defaults (temperature, top_p, repetition_penalty)", p.ID)
+		} else {
+			if *p.Sampling.Temperature < 0 || *p.Sampling.Temperature > 2 {
+				t.Errorf("preset %q temperature out of range: %v", p.ID, *p.Sampling.Temperature)
+			}
+			if *p.Sampling.TopP <= 0 || *p.Sampling.TopP > 1 {
+				t.Errorf("preset %q top_p out of range: %v", p.ID, *p.Sampling.TopP)
+			}
+			if *p.Sampling.RepetitionPenalty < 0.5 || *p.Sampling.RepetitionPenalty > 2 {
+				t.Errorf("preset %q repetition_penalty out of range: %v", p.ID, *p.Sampling.RepetitionPenalty)
+			}
 		}
 		if strings.TrimSpace(p.Prompt) == "" {
 			t.Errorf("preset %q must have non-empty Prompt", p.ID)

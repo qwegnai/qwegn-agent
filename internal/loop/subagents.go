@@ -693,23 +693,20 @@ func (c *subagentCoordinator) streamSynthesisAssistant(
 	settings config.Settings,
 	chatMsgs []engine.ChatMessage,
 ) (assembledAssistant, bool) {
-	temp, effort := ParseSessionParams(sess.ParamsJSON)
-	if temp == nil {
-		temp = settings.Ergonomic.DefaultTemperature
-	}
-	if effort == "" {
-		effort = settings.Ergonomic.DefaultReasoningEffort
-	}
+	sampling, effort, _ := c.mgr.resolveEffectiveStepSampling(nil, sess, settings, "")
 	budget := c.mgr.probeContextBudget(ctx)
 	maxTok := resolveStepMaxTokens(sess.ParamsJSON, budget)
 	req := engine.ChatRequest{
-		Model:           stringValue(sess.ModelID),
-		Messages:        chatMsgs,
-		Tools:           nil,
-		Stream:          true,
-		Temperature:     temp,
-		MaxTokens:       &maxTok,
-		ReasoningEffort: effort,
+		Model:             stringValue(sess.ModelID),
+		Messages:          chatMsgs,
+		Tools:             nil,
+		Stream:            true,
+		Temperature:       sampling.Temperature,
+		TopP:              sampling.TopP,
+		TopK:              sampling.TopK,
+		RepetitionPenalty: sampling.RepetitionPenalty,
+		MaxTokens:         &maxTok,
+		ReasoningEffort:   effort,
 		CachePrompt:     true,
 		CacheSalt:       sess.CacheSalt,
 		SessionID:       sess.QwgSessionID,
