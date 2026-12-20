@@ -937,14 +937,18 @@ func TestUnixSocketListenModeAndPermissions(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(3 * time.Second)
+	perms := os.FileMode(0)
 	for time.Now().Before(deadline) {
 		if info, err := os.Lstat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-			if info.Mode().Perm() != 0o600 {
-				t.Fatalf("expected 0o600 socket permissions, got %o", info.Mode().Perm())
+			perms = info.Mode().Perm()
+			if perms == 0o600 {
+				break
 			}
-			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if perms != 0o600 {
+		t.Fatalf("expected 0o600 socket permissions, got %o", perms)
 	}
 
 	tr := &http.Transport{
