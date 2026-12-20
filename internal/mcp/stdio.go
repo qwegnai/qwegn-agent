@@ -173,9 +173,10 @@ func (t *StdioTransport) Call(ctx context.Context, _, _, method string, params a
 		return nil, err
 	}
 	if _, err := stdin.Write(lineBytes); err != nil {
-		errText := t.withStderr(fmt.Errorf("mcp stdio: write %s: %w", method, err))
+		// Reap first: cmd.Wait() (via reset) guarantees the stderr copy
+		// goroutine has drained before withStderr reads the tail.
 		t.reset()
-		return nil, errText
+		return nil, t.withStderr(fmt.Errorf("mcp stdio: write %s: %w", method, err))
 	}
 	if isNotification {
 		return nil, nil
@@ -252,16 +253,17 @@ func (t *StdioTransport) awaitResponse(ctx context.Context, reader *bufio.Reader
 
 	select {
 	case <-ctx.Done():
-		err := t.withStderr(ctx.Err())
+		// Reap first so the stderr tail is fully drained before wrapping.
 		t.reset()
 		<-ch
-		return nil, err
+		return nil, t.withStderr(ctx.Err())
 	case out := <-ch:
 		if out.err != nil {
 			if _, isRPC := errors.AsType[*rpcError](out.err); !isRPC {
-				err := t.withStderr(out.err)
+				// Reap first: EOF on stdout does not imply the stderr copy
+				// goroutine has finished; cmd.Wait() (via reset) does.
 				t.reset()
-				return nil, err
+				return nil, t.withStderr(out.err)
 			}
 			return nil, out.err
 		}
