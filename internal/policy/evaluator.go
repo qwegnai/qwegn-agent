@@ -848,18 +848,12 @@ func fullAccessShellDecision(req EvalRequest, parsed ParsedShell, fullAccess, di
 		return EvalResult{}, false
 	}
 	if hit := matchAutopilotHighRiskShell(req.Command, parsed); hit != "" {
-		res := EvalResult{
-			Decision:             DecisionAsk,
-			Reason:               fmt.Sprintf("Full Access still requires approval for destructive or irreversible commands (%s)", hit),
-			CanApproveSession:    parsed.Simple,
-			GuardVerdict:         "skipped",
-			HostApprovalRequired: true,
-			FullAccessHostEnv:    true,
-		}
-		if parsed.Simple {
-			res.AllowPattern = parsed.Canonical
-		}
-		return res, true
+		return fullAccessAskResult(parsed, fmt.Sprintf("Full Access still requires approval for destructive or irreversible commands (%s)", hit)), true
+	}
+	if hasUnknownSubcommandCall(parsed) {
+		// Full Access skips the Decision Model, so unclassified subcommands of
+		// subcommand-aware CLIs fail closed to an explicit approval card.
+		return fullAccessAskResult(parsed, "Full Access still requires approval for unclassified subcommands (the Decision Model is skipped in this mode)"), true
 	}
 	return EvalResult{
 		Decision:          DecisionAllow,
@@ -868,6 +862,23 @@ func fullAccessShellDecision(req EvalRequest, parsed ParsedShell, fullAccess, di
 		FullAccessHostEnv: true,
 		GuardVerdict:      "skipped",
 	}, true
+}
+
+// fullAccessAskResult builds a session-approvable Full Access approval card that
+// executes on Host with the full user environment once approved.
+func fullAccessAskResult(parsed ParsedShell, reason string) EvalResult {
+	res := EvalResult{
+		Decision:             DecisionAsk,
+		Reason:               reason,
+		CanApproveSession:    parsed.Simple,
+		GuardVerdict:         "skipped",
+		HostApprovalRequired: true,
+		FullAccessHostEnv:    true,
+	}
+	if parsed.Simple {
+		res.AllowPattern = parsed.Canonical
+	}
+	return res
 }
 
 // hostShellFastAllow decides whether a Host Mode run_shell command may skip the

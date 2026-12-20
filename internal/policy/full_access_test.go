@@ -73,6 +73,8 @@ func TestFullAccess_DestructiveSniffStillAsks(t *testing.T) {
 	}{
 		{"git push", "git push origin main"},
 		{"rm .git metadata", "rm -rf .git"},
+		{"gh release create", "gh release create v1.0 --notes x"},
+		{"kubectl delete", "kubectl delete pod nginx"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,6 +214,63 @@ func TestFullAccess_BatchParity(t *testing.T) {
 	}
 	if guard.calls != 0 {
 		t.Fatalf("batch full-access must skip the guard, got %d calls", guard.calls)
+	}
+}
+
+func TestFullAccess_ReadOnlySubcommandAllows(t *testing.T) {
+	t.Parallel()
+
+	// A guard that would DENY proves the read-only subcommand path never reaches it.
+	guard := &stubGuard{resp: engine.GuardResponse{Decision: "deny", Confidence: 0.99}}
+	eval, err := NewEvaluator(stubSettings{s: fullAccessLockedSettings(t)}, guard)
+	if err != nil {
+		t.Fatalf("NewEvaluator: %v", err)
+	}
+	res, err := eval.Evaluate(t.Context(), EvalRequest{
+		Mode:      config.ModeFullAccess,
+		ToolName:  "run_shell",
+		Command:   "gh repo view --json name",
+		Autopilot: true,
+	})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if res.Decision != DecisionAllow || !res.AllowHostExec || !res.FullAccessHostEnv {
+		t.Fatalf("read-only subcommand must allow host exec in full-access, got (%+v)", res)
+	}
+	if guard.calls != 0 {
+		t.Fatalf("full-access must skip the Decision sidecar, got %d calls", guard.calls)
+	}
+}
+
+func TestFullAccess_UnknownSubcommandFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	guard := &stubGuard{resp: engine.GuardResponse{Decision: "allow", Confidence: 0.99}}
+	eval, err := NewEvaluator(stubSettings{s: fullAccessLockedSettings(t)}, guard)
+	if err != nil {
+		t.Fatalf("NewEvaluator: %v", err)
+	}
+	res, err := eval.Evaluate(t.Context(), EvalRequest{
+		Mode:      config.ModeFullAccess,
+		ToolName:  "run_shell",
+		Command:   "gh api repos/qwegnai/qwegn",
+		Autopilot: true,
+	})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if res.Decision != DecisionAsk || res.AllowHostExec {
+		t.Fatalf("unclassified subcommand must fail closed to ask in full-access, got (%+v)", res)
+	}
+	if !res.HostApprovalRequired || !res.FullAccessHostEnv {
+		t.Fatalf("unclassified subcommand card must execute on Host once approved, got (%+v)", res)
+	}
+	if !strings.Contains(res.Reason, "unclassified subcommands") {
+		t.Fatalf("expected unclassified-subcommand reason, got %q", res.Reason)
+	}
+	if guard.calls != 0 {
+		t.Fatalf("full-access must skip the Decision sidecar, got %d calls", guard.calls)
 	}
 }
 

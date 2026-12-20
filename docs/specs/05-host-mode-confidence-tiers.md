@@ -46,7 +46,12 @@ A Host Mode `run_shell` command skips the Decision sidecar entirely when **all**
 
 * Host Mode is requested and not disk-blocked (`locked.allow_unsandboxed_exec=true`);
 * no disk `tool_rules.ask` / `tool_rules.deny` hit (`explicitAsk == ""`, static denies first);
-* no Autopilot high-risk pattern match (`matchAutopilotHighRiskShell == ""`);
+* no Autopilot high-risk pattern match (`matchAutopilotHighRiskShell == ""`), which
+  is subcommand-aware for CLIs with mixed read-only/destructive subcommands
+  (`internal/policy/subcommand_risk.go`): read-only subcommands such as `gh repo view`
+  or `kubectl get` clear the sniff, destructive subcommands such as `gh release create`
+  or `kubectl delete` decline the fast path, and unclassified subcommands fall
+  through to the Decision sidecar;
 * `IsReadOnlyShellAST(command, parsed)` — LangPOSIX-clean, exclusively read-only simple
   commands / pipelines / lists, no output redirection beyond `/dev/null`, no command
   substitution, no `eval`/`exec`/`xargs`;
@@ -111,6 +116,10 @@ fail-closed invariant for everything the AST cannot prove.
   session-approvability, mutating-autopilot no-soft-allow.
 * `internal/policy/sandbox_gate_test.go`: rail and degradation assertions now use
   mutating commands, since read-only host commands take the fast path.
+* `internal/policy/subcommand_risk_test.go`: curated subcommand classification for
+  subcommand-aware CLIs (gh, kubectl, helm, terraform, launchctl, rsync) — read-only
+  subcommands clear the sniff, destructive subcommands decline the fast path, and
+  unclassified subcommands fall through to the Decision sidecar.
 * `make lint` (DAG + golangci-lint) and the full unit suite pass; the only failures in
   an agent sandbox are pre-existing `TMPDIR`-under-`~/.qwg` workspace-validation
   artifacts unrelated to Host Mode policy.

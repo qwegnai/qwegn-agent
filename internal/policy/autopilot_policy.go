@@ -31,24 +31,33 @@ func autopilotHighRiskCommandReason(base string) (string, bool) {
 		return "remote SCP transfer requires approval", true
 	case "sftp":
 		return "remote SFTP transfer requires approval", true
-	case "rsync":
-		return "rsync transfer requires approval", true
 	case "nc":
 		return "raw network socket tool nc requires approval", true
 	case "ncat":
 		return "raw network socket tool ncat requires approval", true
-	case "launchctl":
-		return "launchctl service control requires approval", true
-	case "kubectl":
-		return "kubectl cluster operation requires approval", true
-	case "helm":
-		return "helm cluster operation requires approval", true
-	case "terraform":
-		return "terraform infrastructure operation requires approval", true
-	case "gh":
-		return "GitHub CLI external operation requires approval", true
 	default:
 		return "", false
+	}
+}
+
+// subcommandDestructiveReason names the destructive subcommand class for
+// approval cards produced by the subcommand-aware sniff.
+func subcommandDestructiveReason(bin string) string {
+	switch bin {
+	case "gh":
+		return "GitHub CLI destructive subcommand requires approval"
+	case "kubectl":
+		return "kubectl destructive cluster operation requires approval"
+	case "helm":
+		return "helm destructive release operation requires approval"
+	case "terraform":
+		return "terraform destructive infrastructure operation requires approval"
+	case "launchctl":
+		return "launchctl destructive service control requires approval"
+	case "rsync":
+		return "rsync transfer requires approval"
+	default:
+		return bin + " destructive subcommand requires approval"
 	}
 }
 
@@ -80,9 +89,20 @@ func matchAutopilotHighRiskRegex(norm string) string {
 
 // matchAutopilotHighRiskShell returns an approval reason when an unattended Autopilot shell
 // command targets remote systems, publishes packages, or performs destructive/irreversible ops.
+// Subcommand-aware CLIs (gh, kubectl, helm, terraform, launchctl, rsync) are classified by
+// subcommand: curated read-only subcommands clear the sniff, curated destructive subcommands
+// and unclassified ones with a destructive default (rsync) stop for approval, and unclassified
+// subcommands otherwise fall through to the Decision Model (interactive modes) or fail closed
+// (Full Access, via hasUnknownSubcommandCall).
 func matchAutopilotHighRiskShell(rawCmd string, parsed ParsedShell) string {
-	for _, bin := range parsed.Commands {
-		base := strings.ToLower(filepath.Base(strings.TrimSpace(bin)))
+	for _, call := range parsed.Calls {
+		base := strings.ToLower(filepath.Base(strings.TrimSpace(call.Bin)))
+		if risk, ok := classifySubcommandRisk(base, call.Args); ok {
+			if risk == subcommandRiskDestructive {
+				return fmt.Sprintf("Autopilot confirmation: %s (%q)", subcommandDestructiveReason(base), base)
+			}
+			continue
+		}
 		if msg, ok := autopilotHighRiskCommandReason(base); ok {
 			return fmt.Sprintf("Autopilot confirmation: %s (%q)", msg, base)
 		}

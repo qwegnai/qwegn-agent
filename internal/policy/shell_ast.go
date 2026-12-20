@@ -10,15 +10,23 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
+// ShellCall is one unwrapped binary invocation found in the AST, with its
+// post-binary arguments (wrapper commands like env/nohup/xargs already stripped).
+type ShellCall struct {
+	Bin  string
+	Args []string
+}
+
 // ParsedShell captures POSIX AST analysis for red-line checks and simple-command allow-glob gating.
 type ParsedShell struct {
 	Simple       bool
 	Program      string
 	Args         []string
 	Canonical    string
-	Commands     []string // Unwrapped binary basenames across the full AST.
-	RedLineHit   string   // Non-empty when a local hard red-line matched.
-	RejectReason string   // Non-empty when Simple == false.
+	Commands     []string    // Unwrapped binary basenames across the full AST.
+	Calls        []ShellCall // Same invocations with arguments, for subcommand-aware risk classification.
+	RedLineHit   string      // Non-empty when a local hard red-line matched.
+	RejectReason string      // Non-empty when Simple == false.
 }
 
 // ParseShellCommand parses command with LangPOSIX (falling back to LangBash for deny inspection)
@@ -52,7 +60,7 @@ func ParseShellCommandWithHome(command, realHomeDir string) (ParsedShell, error)
 	}
 
 	if file != nil {
-		res.Commands, res.RedLineHit = inspectAST(file, trimmed, realHomeDir)
+		res.Commands, res.Calls, res.RedLineHit = inspectAST(file, trimmed, realHomeDir)
 		if posixOK {
 			extractSimpleCommand(file, &res)
 		}
@@ -177,9 +185,10 @@ func extractStrictLiteralWord(word *syntax.Word) (string, string) {
 	return sb.String(), ""
 }
 
-func inspectAST(file *syntax.File, rawCmd, realHomeDir string) ([]string, string) {
+func inspectAST(file *syntax.File, rawCmd, realHomeDir string) ([]string, []ShellCall, string) {
 	var (
 		commands []string
+		calls    []ShellCall
 		redLine  string
 	)
 
@@ -187,9 +196,10 @@ func inspectAST(file *syntax.File, rawCmd, realHomeDir string) ([]string, string
 		if redLine != "" {
 			return false
 		}
-		bin, hit := inspectASTNode(node, realHomeDir)
+		bin, args, hit := inspectASTNode(node, realHomeDir)
 		if bin != "" {
 			commands = append(commands, bin)
+			calls = append(calls, ShellCall{Bin: bin, Args: args})
 		}
 		if hit != "" {
 			redLine = hit
@@ -201,35 +211,35 @@ func inspectAST(file *syntax.File, rawCmd, realHomeDir string) ([]string, string
 	if redLine == "" {
 		redLine = detectRawRedLine(rawCmd, realHomeDir)
 	}
-	return commands, redLine
+	return commands, calls, redLine
 }
 
-func inspectASTNode(node syntax.Node, realHomeDir string) (string, string) {
+func inspectASTNode(node syntax.Node, realHomeDir string) (string, []string, string) {
 	switch n := node.(type) {
 	case *syntax.CallExpr:
 		words := extractBestEffortWords(n.Args)
 		if len(words) == 0 {
-			return "", ""
+			return "", nil, ""
 		}
 		bin, rest := unwrapWrapperCommand(words)
 		if bin == "" {
-			return "", ""
+			return "", nil, ""
 		}
-		return bin, checkCommandRedLine(bin, rest)
+		return bin, rest, checkCommandRedLine(bin, rest)
 	case *syntax.BinaryCmd:
 		if n.Op == syntax.Pipe {
-			return "", checkPipeToShell(n)
+			return "", nil, checkPipeToShell(n)
 		}
 	case *syntax.Redirect:
 		target := bestEffortWord(n.Word)
 		if strings.HasPrefix(strings.ToLower(target), "/dev/disk") {
-			return "", "redirect targeting /dev/disk*"
+			return "", nil, "redirect targeting /dev/disk*"
 		}
-		return "", checkSensitivePathRef(target, realHomeDir)
+		return "", nil, checkSensitivePathRef(target, realHomeDir)
 	case *syntax.Lit:
-		return "", checkSensitivePathRef(n.Value, realHomeDir)
+		return "", nil, checkSensitivePathRef(n.Value, realHomeDir)
 	}
-	return "", ""
+	return "", nil, ""
 }
 
 func unwrapWrapperCommand(words []string) (string, []string) {

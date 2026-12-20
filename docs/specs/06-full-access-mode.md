@@ -59,7 +59,13 @@ Full Access applies to `run_shell` only and forces Host scope
 2. **Disk ask rules** (`explicitAsk`) → Ask. Unchanged; ask rules win over Full Access.
 3. **Destructive sniff** (`fullAccessShellDecision` → `matchAutopilotHighRiskShell`):
    force push, `rm .git`, package publish, sudo-class network tools, destructive
-   SQL → Ask with a session-approvable card. The sniff never calls the Decision
+   SQL, and destructive subcommands of subcommand-aware CLIs (`gh release create`,
+   `kubectl delete`, `helm uninstall`, `terraform apply`, `launchctl bootstrap`,
+   non-dry-run `rsync`) → Ask with a session-approvable card. Curated read-only
+   subcommands (`gh repo view`, `kubectl get`, `helm list`, `terraform plan`,
+   `launchctl list`, `rsync --dry-run`) clear the sniff and run immediately.
+   Unclassified subcommands of subcommand-aware CLIs fail closed to Ask because
+   Full Access skips the Decision Model. The sniff never calls the Decision
    sidecar.
 4. **Everything else** → immediate `Allow` with `AllowHostExec=true`; no rail, no
    sidecar call, no approval card.
@@ -86,8 +92,9 @@ parallel tool batches behave identically.
   two-key opt-in (`locked.allow_full_access=true` — set on disk or via the
   confirmed drawer toggle — plus the session choosing the mode) and the
   destructive sniff covers irreversible operations.
-* **Sniff reuse:** the destructive set is the Autopilot high-risk regex list
-  (`internal/policy/autopilot_policy.go`), keeping one curated definition; extending
+* **Sniff reuse:** the destructive set is the Autopilot high-risk regex list plus
+  the curated subcommand classifier (`internal/policy/autopilot_policy.go`,
+  `internal/policy/subcommand_risk.go`), keeping one curated definition; extending
   it affects both Autopilot and Full Access.
 * **No per-session "always allow" for destructive commands beyond Approve Session:**
   the sniff card stays session-approvable for simple commands, so repeated
@@ -96,8 +103,13 @@ parallel tool batches behave identically.
 ## 4. Tests
 
 * `internal/policy/full_access_test.go`: unlocked fail-closed to ask, locked benign
-  allow with zero guard calls, destructive sniff Ask (git push, rm .git), red-line
-  Deny, ask-rule precedence, host-disk-lock fail-closed, EvaluateBatch parity.
+  allow with zero guard calls, destructive sniff Ask (git push, rm .git, gh release
+  create, kubectl delete), read-only subcommand allow (gh repo view), unclassified
+  subcommand fail-closed (gh api), red-line Deny, ask-rule precedence,
+  host-disk-lock fail-closed, EvaluateBatch parity.
+* `internal/policy/subcommand_risk_test.go`: curated subcommand classification for
+  gh/kubectl/helm/terraform/launchctl/rsync (read-only vs destructive vs unknown)
+  and sniff integration via `matchAutopilotHighRiskShell`.
 * `internal/config`: `ValidateErgonomic` full-access gating (locked/unlocked),
   `PatchErgonomic` gates `default_approval_mode=full-access` on the unlocked key
   (disk or same-patch atomic unlock), and the `allow_full_access` toggle
