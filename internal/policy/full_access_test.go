@@ -30,7 +30,7 @@ func TestFullAccess_UnlockedFailsClosed(t *testing.T) {
 	if res.Decision != DecisionAsk {
 		t.Fatalf("unlocked full-access must fail closed to ask, got (%+v)", res)
 	}
-	if res.AllowHostExec {
+	if res.AllowHostExec || res.FullAccessHostEnv {
 		t.Fatalf("unlocked full-access must not run outside Seatbelt, got (%+v)", res)
 	}
 	if guard.calls != 1 {
@@ -56,8 +56,8 @@ func TestFullAccess_LockedBenignRunsOutsideSeatbelt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
-	if res.Decision != DecisionAllow || !res.AllowHostExec {
-		t.Fatalf("locked full-access benign command must allow host exec, got (%+v)", res)
+	if res.Decision != DecisionAllow || !res.AllowHostExec || !res.FullAccessHostEnv {
+		t.Fatalf("locked full-access benign command must allow host exec with FullAccessHostEnv, got (%+v)", res)
 	}
 	if guard.calls != 0 {
 		t.Fatalf("full-access must skip the Decision sidecar, got %d calls", guard.calls)
@@ -93,6 +93,9 @@ func TestFullAccess_DestructiveSniffStillAsks(t *testing.T) {
 			}
 			if res.Decision != DecisionAsk || res.AllowHostExec {
 				t.Fatalf("destructive command %q must stop for approval, got (%+v)", tc.cmd, res)
+			}
+			if !res.HostApprovalRequired || !res.FullAccessHostEnv {
+				t.Fatalf("approved destructive command %q must execute on Host with FullAccessHostEnv, got (%+v)", tc.cmd, res)
 			}
 			if !strings.Contains(res.Reason, "destructive or irreversible") {
 				t.Fatalf("expected destructive-sniff reason for %q, got %q", tc.cmd, res.Reason)
@@ -178,8 +181,8 @@ func TestFullAccess_HostDiskLockFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
-	if res.Decision != DecisionAsk || res.AllowHostExec {
-		t.Fatalf("disk-locked host exec must fail closed to ask, got (%+v)", res)
+	if res.Decision != DecisionAsk || res.AllowHostExec || res.FullAccessHostEnv {
+		t.Fatalf("disk-locked host exec must fail closed to ask without FullAccessHostEnv, got (%+v)", res)
 	}
 	if !strings.Contains(res.Reason, "allow_unsandboxed_exec") {
 		t.Fatalf("expected disk-lock reason, got %q", res.Reason)
@@ -201,10 +204,10 @@ func TestFullAccess_BatchParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvaluateBatch: %v", err)
 	}
-	if results[0].Decision != DecisionAllow || !results[0].AllowHostExec {
+	if results[0].Decision != DecisionAllow || !results[0].AllowHostExec || !results[0].FullAccessHostEnv {
 		t.Fatalf("batch benign full-access got (%+v)", results[0])
 	}
-	if results[1].Decision != DecisionAsk || results[1].AllowHostExec {
+	if results[1].Decision != DecisionAsk || results[1].AllowHostExec || !results[1].HostApprovalRequired || !results[1].FullAccessHostEnv {
 		t.Fatalf("batch destructive full-access got (%+v)", results[1])
 	}
 	if guard.calls != 0 {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +44,7 @@ type ShellRequest struct {
 	SandboxExtraWritePaths []string
 	AllowLoopback          bool
 	HostExec               bool // Host Mode: only set by policy after live Decision Model approval or explicit user approval.
+	FullAccessEnv          bool // Full Access Mode: inherit full user login-shell env (scrubbing only harness-private & loader-hijack vars).
 	Timeout                time.Duration
 	MaxOutputBytes         int64
 	OnOutput               func(stream string, chunk []byte)
@@ -91,10 +93,19 @@ func WithKillGrace(d time.Duration) Option {
 	}
 }
 
+// WithHostEnvProvider overrides the login-shell environment resolver (for deterministic tests).
+func WithHostEnvProvider(provider HostEnvProvider) Option {
+	return func(r *SeatbeltRunner) error {
+		r.hostEnv = newHostEnvCache(provider)
+		return nil
+	}
+}
+
 // SeatbeltRunner runs POSIX shell commands inside macOS inline -p Seatbelt jails.
 type SeatbeltRunner struct {
 	sandboxExecPath string
 	killGrace       time.Duration
+	hostEnv         *hostEnvCache
 }
 
 var _ Runner = (*SeatbeltRunner)(nil)
@@ -104,13 +115,25 @@ func NewSeatbeltRunner(opts ...Option) (*SeatbeltRunner, error) {
 	r := &SeatbeltRunner{
 		sandboxExecPath: defaultSandboxExecPath,
 		killGrace:       killGracePeriod,
+		hostEnv:         newHostEnvCache(nil),
 	}
 	for _, opt := range opts {
 		if err := opt(r); err != nil {
 			return nil, err
 		}
 	}
+	if r.hostEnv == nil {
+		r.hostEnv = newHostEnvCache(nil)
+	}
 	return r, nil
+}
+
+// RefreshHostEnv clears the cached login-shell environment so the next Host Mode
+// command re-probes the user's shell startup files.
+func (r *SeatbeltRunner) RefreshHostEnv() {
+	if r != nil && r.hostEnv != nil {
+		r.hostEnv.Invalidate()
+	}
 }
 
 // RenderProfile validates opts and returns the inline SBPL profile string.
@@ -161,7 +184,7 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 		cmd = exec.CommandContext(runCtx, r.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
 	}
 	cmd.Dir = vp.workspace
-	cmd.Env = buildCommandEnv(vp, req.HostExec, req.EnvAllowlist, req.EnvVars)
+	cmd.Env = buildCommandEnv(runCtx, vp, req.HostExec, req.FullAccessEnv, req.EnvAllowlist, req.EnvVars, r.hostEnv)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Delegate process-group termination to terminateProcessGroup (SIGTERM -> killGrace -> SIGKILL on -pgid).
 	cmd.Cancel = func() error { return nil }
@@ -190,59 +213,144 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 }
 
 // buildCommandEnv selects the environment profile for one command execution:
-// Host Mode keeps secrets and injection vectors scrubbed but enriches PATH and
-// exposes the real HOME so host developer tooling works; sandboxed execution keeps
-// the fully scrubbed scratch-env profile.
-func buildCommandEnv(vp validatedProfileParams, hostMode bool, allowlist []string, envVars map[string]string) []string {
+// Host Mode and Full Access inherit the user's cached login-shell environment
+// (decoupled from scratch-env overrides); sandboxed execution keeps the fully
+// scrubbed scratch-env profile unchanged.
+func buildCommandEnv(
+	ctx context.Context,
+	vp validatedProfileParams,
+	hostMode, fullAccess bool,
+	allowlist []string,
+	envVars map[string]string,
+	cache *hostEnvCache,
+) []string {
 	if hostMode {
-		return buildHostEnv(vp, allowlist, envVars)
+		var loginEnv map[string]string
+		if cache != nil {
+			loginEnv = cache.Resolve(ctx, vp.realHome)
+		}
+		return buildHostEnv(vp, fullAccess, allowlist, envVars, loginEnv)
 	}
 	return buildScrubbedEnv(vp.scratchEnv, vp.extraReads, allowlist, envVars)
 }
 
-// buildHostEnv returns the Host Mode child environment: real $HOME plus an enriched
-// PATH so host developer tooling (docker, gh, brew, nvm, cargo) works, while agent
-// state, dynamic-loader hijacks, shell startup injection, and credentials stay scrubbed.
-func buildHostEnv(vp validatedProfileParams, allowlist []string, envVars map[string]string) []string {
-	base := buildScrubbedEnv(vp.scratchEnv, vp.extraReads, nil, nil)
-	filtered := make([]string, 0, len(base)+8)
-	fixed := make(map[string]struct{}, len(base))
-	for _, entry := range base {
-		key, val, ok := strings.Cut(entry, "=")
-		if !ok {
+// buildHostEnv returns the Host Mode / Full Access child environment derived from
+// the user's cached login-shell environment rather than buildScrubbedEnv so real
+// XDG_*, ~/.gitconfig, TMPDIR, SSH_AUTH_SOCK, and login PATH work naturally.
+func buildHostEnv(
+	vp validatedProfileParams,
+	fullAccess bool,
+	allowlist []string,
+	envVars map[string]string,
+	loginEnv map[string]string,
+) []string {
+	envMap := make(map[string]string, len(loginEnv)+len(envVars)+8)
+	for key, val := range loginEnv {
+		if isAlwaysScrubbedHostKey(key) {
 			continue
 		}
-		if isHostScrubbedKey(key) {
+		if !fullAccess && isHostCredentialEnvKey(key) {
 			continue
 		}
-		switch key {
-		case "PATH":
-			val = buildHostPath(val, vp.realHome)
-		case "HOME":
-			val = vp.realHome
-		}
-		filtered = append(filtered, key+"="+val)
-		fixed[key] = struct{}{}
+		envMap[key] = val
 	}
-	filtered = appendUserEnvVars(filtered, fixed, envVars)
-	filtered = appendAllowlistEnvVars(filtered, fixed, allowlist)
-	return filtered
+
+	envMap["HOME"] = vp.realHome
+	envMap["PATH"] = mergeHostPath(loginEnv["PATH"], os.Getenv("PATH"), sandboxPATH, vp.realHome)
+	setDefaultEnv(envMap, "GIT_TERMINAL_PROMPT", "0")
+	setDefaultEnv(envMap, "LC_ALL", "en_US.UTF-8")
+	setDefaultEnv(envMap, "LANG", "en_US.UTF-8")
+
+	applyHostUserOverrides(envMap, envVars, allowlist, loginEnv)
+
+	keys := slices.Sorted(maps.Keys(envMap))
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+envMap[k])
+	}
+	return out
 }
 
-func isHostScrubbedKey(key string) bool {
+func setDefaultEnv(envMap map[string]string, key, fallback string) {
+	if envMap[key] == "" {
+		envMap[key] = fallback
+	}
+}
+
+func applyHostUserOverrides(
+	envMap map[string]string,
+	envVars map[string]string,
+	allowlist []string,
+	loginEnv map[string]string,
+) {
+	explicit := make(map[string]struct{}, len(envVars))
+	for key, val := range envVars {
+		if !config.IsAllowedEnvKey(key) || isAlwaysScrubbedHostKey(key) {
+			continue
+		}
+		envMap[key] = val
+		explicit[key] = struct{}{}
+	}
+	for _, key := range allowlist {
+		if !config.IsAllowedEnvKey(key) || isAlwaysScrubbedHostKey(key) {
+			continue
+		}
+		if _, set := explicit[key]; set {
+			continue
+		}
+		if val, ok := loginEnv[key]; ok {
+			envMap[key] = val
+			continue
+		}
+		if val, ok := os.LookupEnv(key); ok {
+			envMap[key] = val
+		}
+	}
+}
+
+// isAlwaysScrubbedHostKey matches harness-private credentials and dynamic-loader
+// or shell-startup injection vectors that are stripped in both Host Mode and Full Access.
+func isAlwaysScrubbedHostKey(key string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(key))
 	if upper == "" {
 		return false
 	}
-	for _, scrubbed := range hostScrubbedEnvKeys() {
-		if upper == strings.ToUpper(scrubbed) {
-			return true
-		}
+	if strings.HasPrefix(upper, "QWG_") || strings.HasPrefix(upper, "DYLD_") || strings.HasPrefix(upper, "LD_") {
+		return true
 	}
-	return strings.HasPrefix(upper, "QWG_") ||
-		strings.HasPrefix(upper, "DYLD_") ||
-		strings.HasPrefix(upper, "LD_") ||
-		strings.HasSuffix(upper, "_API_KEY") ||
+	switch upper {
+	case "QWEN_API_KEY",
+		"EXA_API_KEY",
+		"TAVILY_API_KEY",
+		"BRAVE_SEARCH_API_KEY",
+		"SEARXNG_URL",
+		"BASH_ENV",
+		"ENV",
+		"ZDOTDIR",
+		"IFS",
+		"SHELLOPTS",
+		"PYTHONSTARTUP",
+		"NODE_OPTIONS",
+		"PERL5OPT",
+		"RUBYOPT":
+		return true
+	default:
+		return false
+	}
+}
+
+// isHostCredentialEnvKey matches user CLI token/secret variables that stay scrubbed
+// in regular Host Mode unless explicitly allowlisted, while Full Access inherits them.
+func isHostCredentialEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
+	}
+	switch upper {
+	case "GITHUB_TOKEN", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "AZURE_CLIENT_SECRET":
+		return true
+	}
+	return strings.HasSuffix(upper, "_API_KEY") ||
 		strings.HasSuffix(upper, "_AUTH_TOKEN") ||
 		strings.HasSuffix(upper, "_SECRET") ||
 		strings.HasSuffix(upper, "_PASSWORD")
@@ -263,9 +371,9 @@ func hostExtraPathDirs() []string {
 	}
 }
 
-// buildHostPath enriches the sandbox PATH with the user's real PATH entries and
-// standard local bin directories so host-installed CLIs resolve under Host Mode.
-func buildHostPath(sandboxPath, realHome string) string {
+// mergeHostPath orders PATH entries so the user's login-shell PATH takes precedence,
+// followed by the daemon PATH, probed local bin directories, and sandboxPATH as fallback.
+func mergeHostPath(loginPath, processPath, fallbackPath, realHome string) string {
 	var dirs []string
 	seen := make(map[string]struct{})
 	addDir := func(dir string, mustExist bool) {
@@ -285,10 +393,10 @@ func buildHostPath(sandboxPath, realHome string) string {
 		seen[trimmed] = struct{}{}
 		dirs = append(dirs, trimmed)
 	}
-	for _, p := range filepath.SplitList(sandboxPath) {
+	for _, p := range filepath.SplitList(loginPath) {
 		addDir(p, false)
 	}
-	for _, p := range filepath.SplitList(os.Getenv("PATH")) {
+	for _, p := range filepath.SplitList(processPath) {
 		addDir(p, false)
 	}
 	if realHome != "" {
@@ -300,37 +408,10 @@ func buildHostPath(sandboxPath, realHome string) string {
 			addDir(nvmBins[0], true)
 		}
 	}
-	return strings.Join(dirs, string(os.PathListSeparator))
-}
-
-// hostScrubbedEnvKeys are never inherited into Host Mode commands even when the
-// allowlist or user env vars mention them: agent state, dynamic loader hijacks,
-// shell startup injection, and every QWG/API credential the agent process holds.
-func hostScrubbedEnvKeys() []string {
-	return []string{
-		"QWG_ENGINE_URL",
-		"QWG_API_KEY",
-		"QWG_TOKEN",
-		"QWEN_API_KEY",
-		"DYLD_INSERT_LIBRARIES",
-		"DYLD_LIBRARY_PATH",
-		"DYLD_FRAMEWORK_PATH",
-		"DYLD_FALLBACK_LIBRARY_PATH",
-		"LD_PRELOAD",
-		"LD_LIBRARY_PATH",
-		"BASH_ENV",
-		"ENV",
-		"ZDOTDIR",
-		"SHELLOPTS",
-		"PYTHONSTARTUP",
-		"NODE_OPTIONS",
-		"PERL5OPT",
-		"RUBYOPT",
-		"GITHUB_TOKEN",
-		"GH_TOKEN",
-		"AWS_SECRET_ACCESS_KEY",
-		"AZURE_CLIENT_SECRET",
+	for _, p := range filepath.SplitList(fallbackPath) {
+		addDir(p, false)
 	}
+	return strings.Join(dirs, string(os.PathListSeparator))
 }
 
 type pipeSet struct {

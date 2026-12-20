@@ -88,6 +88,7 @@ type EvalResult struct {
 	AllowPattern          string // Canonical pattern persisted on approve_session.
 	AllowHostExec         bool   // True only when the Decision Model cleared the Host Mode rail or the user approved a HOST card.
 	HostApprovalRequired  bool   // True when an Approve click must run outside Seatbelt instead of downgrading to Seatbelt.
+	FullAccessHostEnv     bool   // True when an unlocked Full Access session executes on Host and should inherit user CLI token env vars.
 	SandboxFallbackCode   string // Non-empty when a host-scope request was overridden back to Seatbelt.
 	SandboxFallbackReason string
 	GuardVerdict          string // "allow", "confirm", "deny", "skipped"
@@ -783,9 +784,16 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 	res := e.finalizeShellDecision(mode, req.Autopilot, wantsHost, explicitAsk, req.Command, parsed, req.SessionAllowRules, guardRes, rail)
 	if res.Decision != DecisionDeny {
 		applySandboxGateToResult(&res, wantsHost, diskBlockedHost, rail)
+		markFullAccessHostEnv(&res, fullAccess, diskBlockedHost)
 	}
 	res.ConcurrencySafe = concurrencySafe
 	return res, nil
+}
+
+func markFullAccessHostEnv(res *EvalResult, fullAccess, diskBlocked bool) {
+	if fullAccess && !diskBlocked && (res.AllowHostExec || res.HostApprovalRequired) {
+		res.FullAccessHostEnv = true
+	}
 }
 
 // resolveModeWithLocks downgrades approval modes that require disk opt-in when
@@ -841,10 +849,12 @@ func fullAccessShellDecision(req EvalRequest, parsed ParsedShell, fullAccess, di
 	}
 	if hit := matchAutopilotHighRiskShell(req.Command, parsed); hit != "" {
 		res := EvalResult{
-			Decision:          DecisionAsk,
-			Reason:            fmt.Sprintf("Full Access still requires approval for destructive or irreversible commands (%s)", hit),
-			CanApproveSession: parsed.Simple,
-			GuardVerdict:      "skipped",
+			Decision:             DecisionAsk,
+			Reason:               fmt.Sprintf("Full Access still requires approval for destructive or irreversible commands (%s)", hit),
+			CanApproveSession:    parsed.Simple,
+			GuardVerdict:         "skipped",
+			HostApprovalRequired: true,
+			FullAccessHostEnv:    true,
 		}
 		if parsed.Simple {
 			res.AllowPattern = parsed.Canonical
@@ -852,10 +862,11 @@ func fullAccessShellDecision(req EvalRequest, parsed ParsedShell, fullAccess, di
 		return res, true
 	}
 	return EvalResult{
-		Decision:      DecisionAllow,
-		Reason:        "allowed outside Seatbelt under Full Access mode (destructive sniff cleared)",
-		AllowHostExec: true,
-		GuardVerdict:  "skipped",
+		Decision:          DecisionAllow,
+		Reason:            "allowed outside Seatbelt under Full Access mode (destructive sniff cleared)",
+		AllowHostExec:     true,
+		FullAccessHostEnv: true,
+		GuardVerdict:      "skipped",
 	}, true
 }
 

@@ -299,6 +299,7 @@ func (e *Evaluator) finalizePendingShell(p pendingShellEval, guardRes EvalResult
 	res := e.finalizeShellDecision(p.mode, p.req.Autopilot, p.wantsHost, p.explicitAsk, p.req.Command, p.parsed, p.req.SessionAllowRules, guardRes, p.rail)
 	if res.Decision != DecisionDeny {
 		applySandboxGateToResult(&res, p.wantsHost, p.diskBlocked, p.rail)
+		markFullAccessHostEnv(&res, p.mode == config.ModeFullAccess, p.diskBlocked)
 	}
 	res.ConcurrencySafe = p.concurrencySafe
 	return res

@@ -386,7 +386,9 @@ func (m *Manager) runParallelWorkers(
 			}
 
 			throttler := newOutputThrottler(m.hub, sess.ID, run.turnID, slot.toolRun.ID, m.nowFn)
-			env := m.buildToolExecEnv(run, sess, slot.toolRun, bundle, settings, userGoal, maxSteps, budget, slot.item.evalRes.AllowHostExec, throttler)
+			allowHost := slot.item.evalRes.AllowHostExec
+			fullAccessEnv := allowHost && slot.item.evalRes.FullAccessHostEnv
+			env := m.buildToolExecEnv(run, sess, slot.toolRun, bundle, settings, userGoal, maxSteps, budget, allowHost, fullAccessEnv, throttler)
 			if hasBatchExec {
 				slot.rawOut, slot.execErr = batchExec.ExecuteRaw(ctx, env, slot.item.tc.Function.Name, json.RawMessage(slot.item.tc.Function.Arguments))
 			} else {

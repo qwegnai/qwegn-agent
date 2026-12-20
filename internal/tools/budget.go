@@ -173,6 +173,7 @@ type ExecEnv struct {
 	SandboxExtraWritePaths  []string
 	AllowBackgroundLoopback bool
 	AllowHostExec           bool
+	FullAccessHostEnv       bool
 	Processes               ProcessController
 	WebToolsEnabled         bool
 	WebSearchProvider       string

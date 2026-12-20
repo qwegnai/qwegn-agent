@@ -50,6 +50,7 @@ type BackgroundRequest struct {
 	SandboxExtraWritePaths []string
 	AllowLoopback          bool
 	HostExec               bool // Host Mode: only set by policy after live Decision Model approval or explicit user approval.
+	FullAccessEnv          bool // Full Access Mode: inherit full user login-shell env (scrubbing only harness-private & loader-hijack vars).
 	OnChange               func(sessionID string)
 }
 
@@ -107,6 +108,7 @@ type managedProcess struct {
 type ProcessManager struct {
 	sandboxExecPath string
 	killGrace       time.Duration
+	hostEnv         *hostEnvCache
 
 	wg sync.WaitGroup
 
@@ -120,6 +122,7 @@ type ProcessManager struct {
 func NewProcessManager(runner *SeatbeltRunner) *ProcessManager {
 	execPath := defaultSandboxExecPath
 	grace := killGracePeriod
+	var hostEnv *hostEnvCache
 	if runner != nil {
 		if runner.sandboxExecPath != "" {
 			execPath = runner.sandboxExecPath
@@ -127,10 +130,15 @@ func NewProcessManager(runner *SeatbeltRunner) *ProcessManager {
 		if runner.killGrace > 0 {
 			grace = runner.killGrace
 		}
+		hostEnv = runner.hostEnv
+	}
+	if hostEnv == nil {
+		hostEnv = newHostEnvCache(nil)
 	}
 	return &ProcessManager{
 		sandboxExecPath: execPath,
 		killGrace:       grace,
+		hostEnv:         hostEnv,
 		bySession:       make(map[string][]*managedProcess),
 	}
 }
@@ -383,7 +391,7 @@ func (pm *ProcessManager) launchManagedProcess(req BackgroundRequest, vp validat
 		cmd = exec.CommandContext(procCtx, pm.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
 	}
 	cmd.Dir = vp.workspace
-	cmd.Env = buildCommandEnv(vp, req.HostExec, req.EnvAllowlist, req.EnvVars)
+	cmd.Env = buildCommandEnv(procCtx, vp, req.HostExec, req.FullAccessEnv, req.EnvAllowlist, req.EnvVars, pm.hostEnv)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Group termination is explicitly orchestrated by terminateGroup (-pgid).
 	cmd.Cancel = func() error { return nil }

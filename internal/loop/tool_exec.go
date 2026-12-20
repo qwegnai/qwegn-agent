@@ -92,7 +92,8 @@ func (m *Manager) executePreparedToolCall(
 	}
 
 	allowHostExec := evalRes.AllowHostExec || (hostApproved && !evalRes.GuardRedLine)
-	return m.runAuthorizedTool(ctx, run, sess, tool, toolRun, tc, userGoal, maxSteps, budget, allowHostExec), triggeredApproval
+	fullAccessEnv := allowHostExec && evalRes.FullAccessHostEnv
+	return m.runAuthorizedTool(ctx, run, sess, tool, toolRun, tc, userGoal, maxSteps, budget, allowHostExec, fullAccessEnv), triggeredApproval
 }
 
 func (m *Manager) emitPolicyEvalWarnings(sessID, toolName string, evalReq policy.EvalRequest, evalRes policy.EvalResult) {
@@ -335,7 +336,7 @@ func (m *Manager) runAuthorizedTool(
 	tc engine.ToolCall,
 	userGoal string,
 	maxSteps, budget int,
-	allowHostExec bool,
+	allowHostExec, fullAccessEnv bool,
 ) bool {
 	startedAt := m.nowFn().UTC()
 	toolRun.Status = store.ToolRunRunning
@@ -360,7 +361,7 @@ func (m *Manager) runAuthorizedTool(
 	defer func() { _ = jail.Close() }()
 
 	throttler := newOutputThrottler(m.hub, sess.ID, run.turnID, toolRun.ID, m.nowFn)
-	env := m.buildToolExecEnv(run, sess, toolRun, bundle, settings, userGoal, maxSteps, budget, allowHostExec, throttler)
+	env := m.buildToolExecEnv(run, sess, toolRun, bundle, settings, userGoal, maxSteps, budget, allowHostExec, fullAccessEnv, throttler)
 
 	budgeted, execErr := m.tools.Execute(ctx, env, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 	throttler.Flush()
@@ -375,7 +376,7 @@ func (m *Manager) buildToolExecEnv(
 	settings config.Settings,
 	userGoal string,
 	maxSteps, budget int,
-	allowHostExec bool,
+	allowHostExec, fullAccessEnv bool,
 	throttler *outputThrottler,
 ) tools.ExecEnv {
 	jail := bundle.Jail
@@ -396,6 +397,7 @@ func (m *Manager) buildToolExecEnv(
 		SandboxExtraWritePaths:  append(append([]string{}, settings.Locked.SandboxExtraWritePaths...), bundle.AdditionalRoots...),
 		AllowBackgroundLoopback: settings.Locked.AllowBackgroundLoopback,
 		AllowHostExec:           allowHostExec,
+		FullAccessHostEnv:       fullAccessEnv,
 		Processes:               m.processes,
 		WebToolsEnabled:         ResolveSessionWebEnabled(sess.ParamsJSON, settings),
 		WebSearchProvider:       settings.Ergonomic.WebSearchProvider,
