@@ -707,10 +707,10 @@ func (c *subagentCoordinator) streamSynthesisAssistant(
 		RepetitionPenalty: sampling.RepetitionPenalty,
 		MaxTokens:         &maxTok,
 		ReasoningEffort:   effort,
-		CachePrompt:     true,
-		CacheSalt:       sess.CacheSalt,
-		SessionID:       sess.QwgSessionID,
-		RequestID:       "req_" + store.NewID(),
+		CachePrompt:       true,
+		CacheSalt:         sess.CacheSalt,
+		SessionID:         sess.QwgSessionID,
+		RequestID:         "req_" + store.NewID(),
 	}
 	var textBuf, reasBuf strings.Builder
 	var out assembledAssistant

@@ -17,43 +17,66 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/store"
 )
 
-func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var req struct {
-		Content           string                 `json:"content"`
-		Attachments       []loop.AttachmentInput `json:"attachments"`
-		ContextRefs       []loop.ContextRef      `json:"context_refs"`
-		IdempotencyKey    string                 `json:"idempotency_key"`
-		Temperature       *float64               `json:"temperature,omitempty"`
-		TopP              *float64               `json:"top_p,omitempty"`
-		TopK              *int                   `json:"top_k,omitempty"`
-		RepetitionPenalty *float64               `json:"repetition_penalty,omitempty"`
-		ReasoningEffort   string                 `json:"reasoning_effort,omitempty"`
-	}
-	if !decodeStrictJSON(w, r, largeMaxBodyBytes, false, &req) {
-		return
-	}
+type startTurnRequest struct {
+	Content           string                 `json:"content"`
+	Attachments       []loop.AttachmentInput `json:"attachments"`
+	ContextRefs       []loop.ContextRef      `json:"context_refs"`
+	IdempotencyKey    string                 `json:"idempotency_key"`
+	Temperature       *float64               `json:"temperature,omitempty"`
+	TopP              *float64               `json:"top_p,omitempty"`
+	TopK              *int                   `json:"top_k,omitempty"`
+	RepetitionPenalty *float64               `json:"repetition_penalty,omitempty"`
+	ReasoningEffort   string                 `json:"reasoning_effort,omitempty"`
+}
+
+func parseTurnSamplingRequest(req startTurnRequest) (*loop.SamplingParams, error) {
 	if err := validateSamplingRange(req.Temperature, req.TopP, req.TopK, req.RepetitionPenalty, ""); err != nil {
-		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
-		return
+		return nil, err
 	}
 	if req.ReasoningEffort != "" {
 		switch req.ReasoningEffort {
 		case "inherit", "auto", "off", "low", "medium", "high", "xhigh":
 		default:
-			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", fmt.Sprintf("invalid reasoning_effort %q", req.ReasoningEffort), nil)
-			return
+			return nil, fmt.Errorf("invalid reasoning_effort %q", req.ReasoningEffort)
 		}
 	}
-	var turnSampling *loop.SamplingParams
-	if req.Temperature != nil || req.TopP != nil || req.TopK != nil || req.RepetitionPenalty != nil || req.ReasoningEffort != "" {
-		turnSampling = &loop.SamplingParams{
-			Temperature:       req.Temperature,
-			TopP:              req.TopP,
-			TopK:              req.TopK,
-			RepetitionPenalty: req.RepetitionPenalty,
-			ReasoningEffort:   req.ReasoningEffort,
-		}
+	if req.Temperature == nil && req.TopP == nil && req.TopK == nil && req.RepetitionPenalty == nil && req.ReasoningEffort == "" {
+		return nil, nil
+	}
+	return &loop.SamplingParams{
+		Temperature:       req.Temperature,
+		TopP:              req.TopP,
+		TopK:              req.TopK,
+		RepetitionPenalty: req.RepetitionPenalty,
+		ReasoningEffort:   req.ReasoningEffort,
+	}, nil
+}
+
+func (s *Server) writeStartTurnError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+	case errors.Is(err, loop.ErrInvalidTurnInput):
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+	case errors.Is(err, loop.ErrSessionBusy):
+		writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Session already has an active turn.", nil)
+	case errors.Is(err, loop.ErrIdempotencyConflict):
+		writeAPIError(w, r, http.StatusConflict, "conflict_error", "IDEMPOTENCY_CONFLICT", "idempotency_key reused with different payload.", nil)
+	default:
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "TURN_START_ERROR", "Failed to start turn.", nil)
+	}
+}
+
+func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req startTurnRequest
+	if !decodeStrictJSON(w, r, largeMaxBodyBytes, false, &req) {
+		return
+	}
+	turnSampling, err := parseTurnSamplingRequest(req)
+	if err != nil {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		return
 	}
 
 	info, err := s.loop.StartTurn(r.Context(), id, loop.TurnRequest{
@@ -64,18 +87,7 @@ func (s *Server) handleStartTurn(w http.ResponseWriter, r *http.Request) {
 		Sampling:       turnSampling,
 	})
 	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrNotFound):
-			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
-		case errors.Is(err, loop.ErrInvalidTurnInput):
-			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
-		case errors.Is(err, loop.ErrSessionBusy):
-			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Session already has an active turn.", nil)
-		case errors.Is(err, loop.ErrIdempotencyConflict):
-			writeAPIError(w, r, http.StatusConflict, "conflict_error", "IDEMPOTENCY_CONFLICT", "idempotency_key reused with different payload.", nil)
-		default:
-			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "TURN_START_ERROR", "Failed to start turn.", nil)
-		}
+		s.writeStartTurnError(w, r, err)
 		return
 	}
 

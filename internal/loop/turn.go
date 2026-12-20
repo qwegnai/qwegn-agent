@@ -628,6 +628,51 @@ type turnPromptFlags struct {
 	compactionID    string
 }
 
+func pickFirstFloat(vals ...*float64) *float64 {
+	for _, v := range vals {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func pickFirstInt(vals ...*int) *int {
+	for _, v := range vals {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func resolveSamplingCascade(turnP *SamplingParams, sessP SamplingParams, globalTemp *float64, presetP *config.PresetSampling) (out SamplingParams, turnEffort, presetEffort string) {
+	var tTemp, tTopP, tRep, pTemp, pTopP, pRep *float64
+	var tTopK, pTopK *int
+	if turnP != nil {
+		tTemp, tTopP, tTopK, tRep, turnEffort = turnP.Temperature, turnP.TopP, turnP.TopK, turnP.RepetitionPenalty, turnP.ReasoningEffort
+	}
+	if presetP != nil {
+		pTemp, pTopP, pTopK, pRep, presetEffort = presetP.Temperature, presetP.TopP, presetP.TopK, presetP.RepetitionPenalty, presetP.ReasoningEffort
+	}
+	out = SamplingParams{
+		Temperature:       pickFirstFloat(tTemp, sessP.Temperature, globalTemp, pTemp),
+		TopP:              pickFirstFloat(tTopP, sessP.TopP, pTopP),
+		TopK:              pickFirstInt(tTopK, sessP.TopK, pTopK),
+		RepetitionPenalty: pickFirstFloat(tRep, sessP.RepetitionPenalty, pRep),
+	}
+	return out, turnEffort, presetEffort
+}
+
+func resolveEffortCascade(candidates ...string) string {
+	for _, c := range candidates {
+		if c != "" && c != "inherit" {
+			return c
+		}
+	}
+	return ""
+}
+
 func (m *Manager) resolveEffectiveStepSampling(run *activeRun, sess store.Session, settings config.Settings, compID string) (out SamplingParams, effort, configuredEffort string) {
 	sessP := ParseSessionSamplingParams(sess.ParamsJSON)
 	var presetP *config.PresetSampling
@@ -638,50 +683,8 @@ func (m *Manager) resolveEffectiveStepSampling(run *activeRun, sess store.Sessio
 	if run != nil {
 		turnP = run.turnSampling
 	}
-	pickFloat := func(turn, session, global, preset *float64) *float64 {
-		for _, v := range []*float64{turn, session, global, preset} {
-			if v != nil {
-				return v
-			}
-		}
-		return nil
-	}
-	pickInt := func(turn, session, preset *int) *int {
-		for _, v := range []*int{turn, session, preset} {
-			if v != nil {
-				return v
-			}
-		}
-		return nil
-	}
-	var tTemp, tTopP, tRep *float64
-	var tTopK *int
-	var tEffort string
-	if turnP != nil {
-		tTemp, tTopP, tTopK, tRep, tEffort = turnP.Temperature, turnP.TopP, turnP.TopK, turnP.RepetitionPenalty, turnP.ReasoningEffort
-	}
-	var pTemp, pTopP, pRep *float64
-	var pTopK *int
-	var pEffort string
-	if presetP != nil {
-		pTemp, pTopP, pTopK, pRep, pEffort = presetP.Temperature, presetP.TopP, presetP.TopK, presetP.RepetitionPenalty, presetP.ReasoningEffort
-	}
-	out = SamplingParams{
-		Temperature:       pickFloat(tTemp, sessP.Temperature, settings.Ergonomic.DefaultTemperature, pTemp),
-		TopP:              pickFloat(tTopP, sessP.TopP, nil, pTopP),
-		TopK:              pickInt(tTopK, sessP.TopK, pTopK),
-		RepetitionPenalty: pickFloat(tRep, sessP.RepetitionPenalty, nil, pRep),
-	}
-	effort = tEffort
-	if effort == "" || effort == "inherit" {
-		effort = sessP.ReasoningEffort
-	}
-	if effort == "" || effort == "inherit" {
-		effort = settings.Ergonomic.DefaultReasoningEffort
-	}
-	if effort == "" || effort == "inherit" {
-		effort = pEffort
-	}
+	out, turnEffort, presetEffort := resolveSamplingCascade(turnP, sessP, settings.Ergonomic.DefaultTemperature, presetP)
+	effort = resolveEffortCascade(turnEffort, sessP.ReasoningEffort, settings.Ergonomic.DefaultReasoningEffort, presetEffort)
 	out.ReasoningEffort = effort
 	configuredEffort = strings.ToLower(strings.TrimSpace(effort))
 	modelID := stringValue(sess.ModelID)
@@ -693,11 +696,6 @@ func (m *Manager) resolveEffectiveStepSampling(run *activeRun, sess store.Sessio
 		m.clearLatchedEffort(sess.ID)
 	}
 	return out, effort, configuredEffort
-}
-
-func (m *Manager) resolveEffectiveStepParams(sess store.Session, settings config.Settings, compID string) (temp *float64, effort, configuredEffort string) {
-	p, eff, cfg := m.resolveEffectiveStepSampling(nil, sess, settings, compID)
-	return p.Temperature, eff, cfg
 }
 
 func (m *Manager) latchDecisionRouteEffort(sessionID, modelID, compID, configuredEffort, route string) {
