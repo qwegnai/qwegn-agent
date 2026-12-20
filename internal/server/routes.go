@@ -319,7 +319,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 	summaries := make([]map[string]any, 0, len(page.Sessions))
 	for _, sess := range page.Sessions {
-		summaries = append(summaries, buildSessionSummaryDTO(sess, settings, budget, 0, isPathInRoots(sess.WorkspacePath, engineRoots)))
+		summaries = append(summaries, buildSessionSummaryDTO(sess, settings, budget, 0, isPathInRoots(sess.WorkspacePath, engineRoots), ""))
 	}
 	var nextCursor *string
 	if page.NextCursor != "" {
@@ -505,7 +505,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	budget := s.fetchContextBudget(r.Context())
 	vaultOK := wsPath != "" && s.isVaultAuthorized(r.Context(), wsPath)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"session":           buildSessionSummaryDTO(created, settings, budget, 0, vaultOK),
+		"session":           buildSessionSummaryDTO(created, settings, budget, 0, vaultOK, ""),
 		"messages":          []loop.MessageDTO{},
 		"tool_runs":         []loop.ToolRunDTO{},
 		"pending_approvals": []loop.ApprovalDTO{},
@@ -610,7 +610,7 @@ func buildSessionSnapshotDTO(snap loop.SessionSnapshot, settings config.Settings
 	}
 
 	return map[string]any{
-		"session":           buildSessionSummaryDTO(snap.Session, settings, snap.ContextBudget, stepCount, vaultOK),
+		"session":           buildSessionSummaryDTO(snap.Session, settings, snap.ContextBudget, stepCount, vaultOK, snap.ActiveWorktreePath),
 		"messages":          msgs,
 		"tool_runs":         runs,
 		"pending_approvals": approvals,
@@ -675,7 +675,7 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	budget := s.fetchContextBudget(r.Context())
 	vaultOK := updated.WorkspacePath != "" && s.isVaultAuthorized(r.Context(), updated.WorkspacePath)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session": buildSessionSummaryDTO(updated, settings, budget, 0, vaultOK),
+		"session": buildSessionSummaryDTO(updated, settings, budget, 0, vaultOK, ""),
 	})
 }
 
@@ -838,6 +838,7 @@ func buildSessionSummaryDTO(
 	settings config.Settings,
 	contextBudget, stepCount int,
 	vaultAuthorized bool,
+	activeWorktreePath string,
 ) map[string]any {
 	params := json.RawMessage("{}")
 	if sess.ParamsJSON != "" && json.Valid([]byte(sess.ParamsJSON)) {
@@ -848,14 +849,22 @@ func buildSessionSummaryDTO(
 		p := string(sess.PauseReason)
 		pauseReason = &p
 	}
+	// When the session is actively working inside a linked worktree, report that
+	// worktree's branch/name instead of the workspace root's (spec 03 context pill).
+	branchPath := sess.WorkspacePath
+	if activeWorktreePath != "" {
+		if b := config.ReadGitBranch(activeWorktreePath); b != "" {
+			branchPath = activeWorktreePath
+		}
+	}
 	return map[string]any{
 		"id":                         sess.ID,
 		"project_id":                 sess.ProjectID,
 		"preset_id":                  sess.PresetID,
 		"title":                      sess.Title,
 		"workspace_root":             sess.WorkspacePath,
-		"git_branch":                 config.ReadGitBranch(sess.WorkspacePath),
-		"git_worktree":               config.ReadGitWorktreeName(sess.WorkspacePath),
+		"git_branch":                 config.ReadGitBranch(branchPath),
+		"git_worktree":               config.ReadGitWorktreeName(branchPath),
 		"vault_authorized":           vaultAuthorized,
 		"approval_mode":              string(sess.ApprovalMode),
 		"status":                     string(sess.Status),

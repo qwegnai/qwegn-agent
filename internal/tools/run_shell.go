@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
@@ -13,6 +15,7 @@ import (
 
 type runShellArgs struct {
 	Command        string `json:"command"`
+	Cwd            string `json:"cwd"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	Background     bool   `json:"background"`
 	Label          string `json:"label"`
@@ -32,6 +35,7 @@ func executeRunShell(ctx context.Context, runner sandbox.Runner, env ExecEnv, ra
 
 	res, err := runner.RunShell(ctx, sandbox.ShellRequest{
 		Command:                args.Command,
+		Cwd:                    args.Cwd,
 		WorkspaceRoot:          env.Jail.WorkspacePath(),
 		ScratchEnvDir:          env.Jail.ScratchEnvDir(),
 		AgentDataDir:           env.AgentDataDir,
@@ -77,6 +81,13 @@ func validateRunShellRequest(rawArgs json.RawMessage, runner sandbox.Runner, env
 	if env.Jail == nil || env.Jail.WorkspaceRoot() == nil {
 		return runShellArgs{}, 0, ErrNoWorkspace
 	}
+	if cwd := strings.TrimSpace(args.Cwd); cwd != "" {
+		resolved, err := resolveShellCwd(cwd, env.Jail.WorkspacePath())
+		if err != nil {
+			return runShellArgs{}, 0, err
+		}
+		args.Cwd = resolved
+	}
 	if runner == nil && !args.Background {
 		return runShellArgs{}, 0, errors.New("run_shell: sandbox runner unavailable")
 	}
@@ -91,6 +102,21 @@ func validateRunShellRequest(rawArgs json.RawMessage, runner sandbox.Runner, env
 		}
 	}
 	return args, timeout, nil
+}
+
+// resolveShellCwd resolves a run_shell cwd argument against the workspace root
+// and verifies it stays inside the workspace. Relative paths resolve against
+// the workspace; absolute paths must already be inside it.
+func resolveShellCwd(cwd, workspaceRoot string) (string, error) {
+	if !filepath.IsAbs(cwd) {
+		cwd = filepath.Join(workspaceRoot, cwd)
+	}
+	clean := filepath.Clean(cwd)
+	rel, err := filepath.Rel(workspaceRoot, clean)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: run_shell cwd %q must stay inside the workspace", ErrInvalidArgs, cwd)
+	}
+	return clean, nil
 }
 
 func combineShellOutput(stdout, stderr []byte, exitCode int, errorCode string) []byte {
@@ -130,6 +156,7 @@ func executeBackgroundShell(ctx context.Context, env ExecEnv, args runShellArgs)
 	info, err := env.Processes.Start(ctx, sandbox.BackgroundRequest{
 		SessionID:              env.SessionID,
 		Command:                args.Command,
+		Cwd:                    args.Cwd,
 		Label:                  args.Label,
 		WorkspaceRoot:          env.Jail.WorkspacePath(),
 		ScratchEnvDir:          env.Jail.ScratchEnvDir(),

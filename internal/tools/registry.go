@@ -351,7 +351,7 @@ func runShellToolDef() engine.ToolDef {
 		Function: engine.ToolFunction{
 			Name:        "run_shell",
 			Description: "Run a POSIX shell command inside a network-isolated macOS Seatbelt sandbox rooted at the workspace (optionally in background for daemons/dev servers).",
-			Parameters:  json.RawMessage(`{"type":"object","required":["command"],"properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional shorter timeout cap in seconds; omit to use the user's configured Tool Timeout setting."},"background":{"type":"boolean","description":"Start as a session-owned background process and return immediately with its process_id"},"label":{"type":"string","description":"Optional short label when background=true (e.g. 'dev-server')"}},"additionalProperties":false}`),
+			Parameters:  json.RawMessage(`{"type":"object","required":["command"],"properties":{"command":{"type":"string"},"cwd":{"type":"string","description":"Optional working directory for the command, relative to the workspace root or absolute inside it. Always pass this: the worktree path (e.g. 'out/worktrees/<task>') when running inside a linked worktree, or '.' when at the workspace root. The session context pill reflects the cwd's git branch."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600,"description":"Optional shorter timeout cap in seconds; omit to use the user's configured Tool Timeout setting."},"background":{"type":"boolean","description":"Start as a session-owned background process and return immediately with its process_id"},"label":{"type":"string","description":"Optional short label when background=true (e.g. 'dev-server')"}},"additionalProperties":false}`),
 		},
 	}
 }

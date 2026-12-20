@@ -34,6 +34,7 @@ const (
 // ShellRequest configures one /bin/sh -c -- command execution (sandboxed by default).
 type ShellRequest struct {
 	Command                string
+	Cwd                    string // Optional working directory inside WorkspaceRoot (run_shell cwd parameter); empty means WorkspaceRoot.
 	WorkspaceRoot          string
 	ScratchEnvDir          string
 	AgentDataDir           string
@@ -183,7 +184,15 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 		//nolint:gosec // G204: sandboxExecPath is fixed to /usr/bin/sandbox-exec and command runs inside Seatbelt.
 		cmd = exec.CommandContext(runCtx, r.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
 	}
-	cmd.Dir = vp.workspace
+	cmdDir := vp.workspace
+	if req.Cwd != "" {
+		resolved, err := validateShellCwd(req.Cwd, vp.workspace)
+		if err != nil {
+			return ShellResult{}, err
+		}
+		cmdDir = resolved
+	}
+	cmd.Dir = cmdDir
 	cmd.Env = buildCommandEnv(runCtx, vp, req.HostExec, req.FullAccessEnv, req.EnvAllowlist, req.EnvVars, r.hostEnv)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Delegate process-group termination to terminateProcessGroup (SIGTERM -> killGrace -> SIGKILL on -pgid).
@@ -210,6 +219,21 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 	res, resErr := buildShellResult(outBuf, errBuf, time.Since(started), timeout, waitErr, timedOut, canceled, runCtx.Err())
 	res.Sandboxed = !req.HostExec
 	return res, resErr
+}
+
+// validateShellCwd resolves cwd against workspaceRoot and verifies it stays
+// inside the workspace. Relative paths resolve against the workspace root;
+// absolute paths must already be inside it.
+func validateShellCwd(cwd, workspaceRoot string) (string, error) {
+	if !filepath.IsAbs(cwd) {
+		cwd = filepath.Join(workspaceRoot, cwd)
+	}
+	clean := filepath.Clean(cwd)
+	rel, err := filepath.Rel(workspaceRoot, clean)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("sandbox: cwd %q must stay inside the workspace root", cwd)
+	}
+	return clean, nil
 }
 
 // buildCommandEnv selects the environment profile for one command execution:

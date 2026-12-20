@@ -74,22 +74,23 @@ type LiveTurnSnapshot struct {
 
 // SessionSnapshot captures the complete session state for GET /v1/agent/sessions/:id.
 type SessionSnapshot struct {
-	Session          store.Session
-	Messages         []store.Message
-	PartsByMessage   map[string][]store.MessagePart
-	ToolRuns         []store.ToolRun
-	PendingApprovals []store.ApprovalView
-	PendingQuestions []store.UserQuestion
-	Plan             *store.SessionPlan
-	Processes        []ProcessDTO
-	Subagents        []store.AgentRun
-	AgentEdges       []store.AgentEdge
-	Compactions      []store.Compaction
-	LiveTurn         *LiveTurnSnapshot
-	SnapshotSeq      uint64
-	RingOldestSeq    uint64
-	ContextTokens    int
-	ContextBudget    int
+	Session            store.Session
+	ActiveWorktreePath string // Linked-worktree path the session most recently ran run_shell inside ("" when none).
+	Messages           []store.Message
+	PartsByMessage     map[string][]store.MessagePart
+	ToolRuns           []store.ToolRun
+	PendingApprovals   []store.ApprovalView
+	PendingQuestions   []store.UserQuestion
+	Plan               *store.SessionPlan
+	Processes          []ProcessDTO
+	Subagents          []store.AgentRun
+	AgentEdges         []store.AgentEdge
+	Compactions        []store.Compaction
+	LiveTurn           *LiveTurnSnapshot
+	SnapshotSeq        uint64
+	RingOldestSeq      uint64
+	ContextTokens      int
+	ContextBudget      int
 }
 
 // SessionStore is the narrow store contract consumed by Manager.
@@ -391,6 +392,8 @@ type Manager struct {
 	latchedEfforts      map[string]latchedEffortEntry
 	wsLocks             map[string]*sync.RWMutex
 	idem                *idempotencyCache
+	worktreeMu          sync.Mutex
+	activeWorktrees     map[string]string
 	queueMu             sync.Mutex
 	queueLaunchMu       sync.Mutex
 	queues              map[string][]*QueuedMessage
@@ -470,6 +473,7 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error) {
 		instructionSessions: make(map[string]*sessionInstructionState),
 		latchedEfforts:      make(map[string]latchedEffortEntry),
 		wsLocks:             make(map[string]*sync.RWMutex),
+		activeWorktrees:     make(map[string]string),
 		queues:              make(map[string][]*QueuedMessage),
 		shutdownCh:          make(chan struct{}),
 	}

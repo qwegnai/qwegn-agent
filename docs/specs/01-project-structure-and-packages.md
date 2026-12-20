@@ -1079,8 +1079,9 @@ type LiveTurnSnapshot struct {
 }
 
 type SessionSnapshot struct {
-    Session          store.Session
-    Messages         []store.Message
+    Session             store.Session
+    ActiveWorktreePath  string // Linked-worktree path the session most recently ran run_shell inside ("" when none); overrides the context pill's branch resolution
+    Messages            []store.Message
     PartsByMessage   map[string][]store.MessagePart
     ToolRuns         []store.ToolRun
     PendingApprovals []store.ApprovalView

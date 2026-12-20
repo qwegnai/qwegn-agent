@@ -320,6 +320,17 @@ export function createAgentStore() {
       case "skills.updated": if (Array.isArray(data.skills)) { state.skills = data.skills.slice(); emit("catalog"); } return "applied";
       case "queue.updated": applyQueueSse(state, data); emit("queue"); return "applied";
       case "process.updated": applyProcessSse(state, data); emit("process"); return "applied";
+      case "session.context":
+        if (state.activeSession) {
+          state.activeSession = {
+            ...state.activeSession,
+            git_branch: data.git_branch || "",
+            git_worktree: data.git_worktree || "",
+          };
+          upsertSessionSummary(state.activeSession, true);
+          emit("context");
+        }
+        return "applied";
       case "message.created": applyMessageCreatedSse(state, data); emit("transcript"); return "applied";
       case "subagent.started": case "subagent.progress": case "subagent.completed": applySubagentSse(state, eventName, data); emit("subagent"); return "applied";
       case "question.requested": case "question.resolved": applyQuestionSse(state, eventName, data, upsertSessionSummary); emit("question"); return "applied";

@@ -453,6 +453,7 @@ Response `200`:
 | `tool.started` | `turn_id`, `tool_run` (`ToolRunDTO`) |
 | `tool.output` | `turn_id`, `tool_run_id`, `stream` (`"stdout"\|"stderr"`), `chunk` (`<= 4 KiB`, throttled `<= 20 Hz`), `truncated` |
 | `tool.completed` | `turn_id`, `tool_run` (`ToolRunDTO`) |
+| `session.context` | `git_branch`, `git_worktree`, `workspace_root` — emitted when a `run_shell` `cwd` moves the session's active linked worktree (set/clear), so the WebUI context pill updates live |
 | `tool.undone` | `tool_run_id`, `rel_path`, `edit_action`, `undone_at`, `forced` |
 | `approval.requested` | `turn_id`, `approval` (`ApprovalDTO`) |
 | `approval.resolved` | `approval_id`, `tool_run_id`, `decision` (`"approved_once"\|"approved_session"\|"denied"\|"expired"`), `resolved_at` |
@@ -1007,6 +1008,7 @@ Verified against `QWHttpServer+Cognitive.swift:21-34,160-171` and `QWCognitiveRa
      * Every argument word contains **only** static literal parts (`*syntax.Lit`, `*syntax.SglQuoted`, or `*syntax.DblQuoted` containing only `*syntax.Lit` — **zero** `CmdSubst`, `ProcSubst`, `ParamExp`, `ArithmExp`);
      * Every unquoted `*syntax.Lit` rejects shell-active/expansion characters `(`, `)`, `` ` ``, `$`, `;`, `&`, `|`, `<`, `>`, `\n`, or leading `~`/`=` (defense-in-depth against glob qualifiers or shell dialect extensions);
      * Reconstruct canonical argv (`strings.Join(argv, " ")`) and match against `allow` glob (`path.Match`). Compound commands (`go test && curl evil`) NEVER match `allow` globs.
+  4. **`cwd` parameter:** `run_shell` accepts an optional `cwd` (relative to the workspace root or absolute inside it). The tool layer resolves it against the jail workspace and rejects anything outside (`ErrInvalidArgs`); the sandbox runner re-validates and uses it as `cmd.Dir` (default: workspace root). After each `run_shell` execution the loop records the `cwd`'s linked worktree (via `config.ReadGitWorktreeName`) as the session's active worktree and emits `session.context`; a `cwd` at the workspace root clears it.
 
 ### 5.4 Approval Mode Matrix (3 UI Modes + Disk-Locked `auto`)
 

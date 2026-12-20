@@ -23,23 +23,23 @@ Follow this cadence on every `qwegn-agent` task so `main` stays green for `qwegn
      git worktree add -b <type>/<task> out/worktrees/<task> main
      ```
    - Leave any existing sibling worktrees untouched.
+   - **Always pass `cwd` to `run_shell`:** the worktree path (e.g. `out/worktrees/<task>`) for every command inside the worktree, or `"."` for commands at the workspace root. This keeps the session context pill reflecting the active branch and avoids `cd` chains inside command strings.
 3. **Implement Within Architecture & Style Boundaries:**
    - Keep `go.mod` limited to the 4 allowlisted direct dependencies (`./scripts/check_dag.sh`), `CGO_ENABLED=0`, and Go `1.27`.
    - Keep every file under `internal/ui/assets/` `<= 500` lines (`800` hard cap), 100% offline, zero `innerHTML`, zero inline `on*=` handlers.
    - Write hermetic tests: use `RealHomeDir: filepath.Join(base, "home")`, inject `sandbox.WithHostEnvProvider` or mock `sandbox.Runner`, register shared teardown with `t.Cleanup(...)` when subtests call `t.Parallel()`, canonicalize temp paths via `filepath.EvalSymlinks` on macOS (`/var` -> `/private/var`), and keep `goleak` clean.
    - Sync affected `docs/specs/*.md` if protocols, policy modes, storage schemas, or UI contracts changed.
 4. **Run Full Verification Gates Inside the Worktree:**
-   - Format and run the full local CI pipeline:
+   - Format and run the full local CI pipeline (pass `cwd` instead of `cd`):
      ```bash
-     cd out/worktrees/<task>
-     make fmt && make ci
+     run_shell(command="make fmt && make ci", cwd="out/worktrees/<task>")
      ```
-   - Whenever touching `//go:build integration`, `internal/sandbox`, or `internal/policy`, also run integration lint and targeted integration tests:
+   - Whenever touching `//go:build integration`, `internal/sandbox`, or `internal/policy`, also run integration lint and targeted integration tests (with `cwd="out/worktrees/<task>"`):
      ```bash
-     go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run --build-tags=integration ./...
-     go test -race -tags=integration -count=1 ./internal/sandbox/... ./internal/policy/...
+     run_shell(command="go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run --build-tags=integration ./...", cwd="out/worktrees/<task>")
+     run_shell(command="go test -race -tags=integration -count=1 ./internal/sandbox/... ./internal/policy/...", cwd="out/worktrees/<task>")
      ```
-   - Remove build artifacts (`rm -rf bin`) and verify `git status --short` contains only intended files.
+   - Remove build artifacts (`rm -rf bin`, with `cwd="out/worktrees/<task>"`) and verify `git status --short` contains only intended files.
 5. **Commit, Fast-Forward Merge, Clean Up & Push:**
    - Commit inside the worktree using conventional commits (`feat|fix|docs|style|ci(scope): ...`).
    - From the primary repo root, merge fast-forward (rebase the worktree onto `main` and re-run `make ci` if `main` moved), delete **only your own** worktree and branch, then push `main`:

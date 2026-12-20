@@ -39,6 +39,7 @@ var (
 type BackgroundRequest struct {
 	SessionID              string
 	Command                string
+	Cwd                    string // Optional working directory inside WorkspaceRoot (run_shell cwd parameter); empty means WorkspaceRoot.
 	Label                  string
 	WorkspaceRoot          string
 	ScratchEnvDir          string
@@ -390,7 +391,19 @@ func (pm *ProcessManager) launchManagedProcess(req BackgroundRequest, vp validat
 		// #nosec G204 -- fixed /usr/bin/sandbox-exec wrapping validated inline Seatbelt profile.
 		cmd = exec.CommandContext(procCtx, pm.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
 	}
-	cmd.Dir = vp.workspace
+	cmdDir := vp.workspace
+	if req.Cwd != "" {
+		resolved, err := validateShellCwd(req.Cwd, vp.workspace)
+		if err != nil {
+			procCancel()
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			pipes.closeWrites()
+			return nil, err
+		}
+		cmdDir = resolved
+	}
+	cmd.Dir = cmdDir
 	cmd.Env = buildCommandEnv(procCtx, vp, req.HostExec, req.FullAccessEnv, req.EnvAllowlist, req.EnvVars, pm.hostEnv)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Group termination is explicitly orchestrated by terminateGroup (-pgid).

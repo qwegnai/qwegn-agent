@@ -458,6 +458,10 @@ func (m *Manager) applyToolExecutionResult(
 	_ = m.store.UpdateToolRun(context.Background(), toolRun)
 	m.emitToolEvent(sess.ID, run.turnID, "tool.completed", toolRun)
 
+	if toolRun.ToolName == "run_shell" {
+		m.trackShellWorktree(sess.ID, sess.WorkspacePath, extractStringArg(tc.Function.Arguments, "cwd"))
+	}
+
 	if ctx.Err() == nil {
 		m.appendToolResultMessage(ctx, sess.ID, tc.ID, tc.Function.Name, toolRun.ID, budgeted.OutputBlobID, truncateUTF8Bytes(excerpt, tools.MaxLLMExcerptBytes), isErr)
 	}
@@ -469,6 +473,76 @@ func (m *Manager) applyToolExecutionResult(
 		m.recordAutopilotToolOutcome(run, tc, toolRun.ExitCode, errCode, isErr, excerpt)
 	}
 	return isErr
+}
+
+// ActiveWorktree returns the linked-worktree path the session most recently
+// executed a run_shell command inside, or "" when none is tracked.
+func (m *Manager) ActiveWorktree(sessionID string) string {
+	m.worktreeMu.Lock()
+	defer m.worktreeMu.Unlock()
+	return m.activeWorktrees[sessionID]
+}
+
+// trackShellWorktree records the active linked worktree for a session after a
+// run_shell execution and emits a session.context SSE event when it changes.
+// A cwd inside a linked worktree sets the context; a cwd at the workspace root
+// clears it; any other workspace subdirectory leaves it unchanged. An empty cwd
+// (parameter omitted) also leaves it unchanged.
+func (m *Manager) trackShellWorktree(sessionID, workspaceRoot, cwd string) {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return
+	}
+	if !filepath.IsAbs(cwd) {
+		cwd = filepath.Join(workspaceRoot, cwd)
+	}
+	inWorktree := config.ReadGitWorktreeName(cwd) != ""
+	atRoot := isSamePath(cwd, workspaceRoot)
+	if !inWorktree && !atRoot {
+		return
+	}
+
+	m.worktreeMu.Lock()
+	prev, had := m.activeWorktrees[sessionID]
+	if inWorktree {
+		if had && prev == cwd {
+			m.worktreeMu.Unlock()
+			return
+		}
+		m.activeWorktrees[sessionID] = cwd
+	} else {
+		if !had {
+			m.worktreeMu.Unlock()
+			return
+		}
+		delete(m.activeWorktrees, sessionID)
+	}
+	m.worktreeMu.Unlock()
+
+	reportPath := workspaceRoot
+	if inWorktree {
+		reportPath = cwd
+	}
+	m.emitSessionContext(sessionID, workspaceRoot, config.ReadGitBranch(reportPath), config.ReadGitWorktreeName(reportPath))
+}
+
+// emitSessionContext publishes the session.context SSE event so the WebUI context
+// pill reflects the active worktree branch without waiting for a session refetch.
+func (m *Manager) emitSessionContext(sessionID, workspaceRoot, branch, worktree string) {
+	payload, _ := json.Marshal(map[string]any{
+		"git_branch":     branch,
+		"git_worktree":   worktree,
+		"workspace_root": workspaceRoot,
+	})
+	m.hub.Publish(sessionID, Event{
+		Type:      "session.context",
+		Payload:   payload,
+		Timestamp: m.nowFn().UTC(),
+	})
+}
+
+func isSamePath(a, b string) bool {
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
 
 func applyBudgetedFieldsToToolRun(toolRun *store.ToolRun, budgeted tools.BudgetedOutput) {
