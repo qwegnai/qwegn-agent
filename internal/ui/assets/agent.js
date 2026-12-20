@@ -176,11 +176,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
 
   async function createNewSession(initial = {}) {
     try {
-      const payload = { ...initial };
-      if (!payload.project_id && store.getState().activeProjectId) {
-        payload.project_id = store.getState().activeProjectId;
-      }
-      const detail = await api.createSession(payload);
+      const detail = await api.createSession({ ...initial });
       if (destroyed || !detail?.session) return null;
       store.hydrateSessionDetail(detail);
       subscribeToSession(detail.session.id);
@@ -432,7 +428,8 @@ export function mountAgentApp(rootEl, bridge = {}) {
       if (destroyed) return;
       const active = store.getState().activeSession;
       if (!active || active.status === "running" || active.status === "awaiting_approval") {
-        await createNewSession({ title: "Smoke Probe Follow-up" });
+        const pid = active ? (active.project_id || "") : (store.getState().activeProjectId || "");
+        await createNewSession(pid ? { title: "Smoke Probe Follow-up", project_id: pid } : { title: "Smoke Probe Follow-up" });
       }
       transcript.prefillFromSmokeProbe(promptText, probeRaw);
     },

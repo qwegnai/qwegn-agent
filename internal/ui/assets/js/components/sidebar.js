@@ -48,7 +48,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     type: "button",
     className: "btn btn-primary btn-sm",
     text: "+ New",
-    on: { click: () => callbacks.onCreateSession(store.getState().activeProjectId || "") },
+    on: { click: () => { const st = store.getState(); callbacks.onCreateSession(st.activeSession ? (st.activeSession.project_id || "") : (st.activeProjectId || "")); } },
   });
 
   const newProjBtn = h("button", {
