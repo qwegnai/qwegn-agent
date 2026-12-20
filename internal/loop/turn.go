@@ -669,11 +669,12 @@ func (m *Manager) buildChatMessages(
 	if hasComp {
 		compID = comp.ID
 	}
+	instructionsSection := m.resolveSessionInstructionsBaseline(sess, compID)
 	skillsSection, hasSkills := m.resolveSessionSkillsBaseline(sess, compID)
 	apEnabled := ResolveSessionAutopilot(sess.ParamsJSON).Enabled
 	planMode := ResolveSessionPlanMode(sess.ParamsJSON)
 	goalMode := ResolveSessionGoalMode(sess.ParamsJSON)
-	sysPrompt := resolveSystemPrompt(sess.PresetID, sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, skillsSection, apEnabled || goalMode, planMode, goalMode, comp.SummaryText, hasComp)
+	sysPrompt := resolveSystemPrompt(sess.PresetID, sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, instructionsSection, skillsSection, apEnabled || goalMode, planMode, goalMode, comp.SummaryText, hasComp)
 	flags := turnPromptFlags{appendLoadSkill: hasSkills, compactionID: compID}
 	out := m.appendActiveChatHistory(ctx, []engine.ChatMessage{{Role: "system", Content: sysPrompt}}, msgs, partsByMsg, &flags)
 	return out, flags, nil
@@ -731,7 +732,7 @@ func flushOrphanedToolCalls(out []engine.ChatMessage, pendingCalls []engine.Tool
 	return out
 }
 
-func resolveSystemPrompt(presetID, sessPrompt, defaultPrompt, skillsSection string, autopilot, planMode, goalMode bool, compSummary string, hasComp bool) string {
+func resolveSystemPrompt(presetID, sessPrompt, defaultPrompt, instructionsSection, skillsSection string, autopilot, planMode, goalMode bool, compSummary string, hasComp bool) string {
 	var sysPrompt string
 	effectivePreset := strings.TrimSpace(presetID)
 	if planMode {
@@ -747,6 +748,9 @@ func resolveSystemPrompt(presetID, sessPrompt, defaultPrompt, skillsSection stri
 		if sysPrompt == "" {
 			sysPrompt = defaultAgentSystemPrompt
 		}
+	}
+	if strings.TrimSpace(instructionsSection) != "" {
+		sysPrompt += "\n\n" + strings.TrimSpace(instructionsSection)
 	}
 	if strings.TrimSpace(skillsSection) != "" {
 		sysPrompt += "\n\n" + strings.TrimSpace(skillsSection)

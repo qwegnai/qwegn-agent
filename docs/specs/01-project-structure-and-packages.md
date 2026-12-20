@@ -44,6 +44,7 @@ qwegn-agent/
 │   │   ├── settings.go                 # ApprovalMode, Settings, ErgonomicSettings, LockedSettings, SettingsPatch
 │   │   ├── manager.go                  # Atomic 0o600 read/write Manager + patch validation
 │   │   ├── workspace.go                # ValidateWorkspaceRoot (QWHttpSecurity parity + ~/.qwg block), ValidateLoopbackURL
+│   │   ├── instructions.go             # Common/Qwegn-only AGENTS.md discovery (4 paths, os.OpenRoot, 16/24 KiB budgets)
 │   │   └── bootstrap.go                # Supervised stdin JSON bootstrap decoder
 │   ├── ui/                             # L0: embed.FS static Agent WebUI (/ui/agent/*)
 │   │   ├── embed.go                    # //go:embed assets/*, hardened http.Handler (nosniff, no dir listing)
@@ -93,6 +94,7 @@ qwegn-agent/
 │   ├── loop/                           # L3: Decoupled turn loop, atomic compaction, RAM SSE ring buffer
 │   │   ├── manager.go                  # Per-session single-writer turn locks, StartTurn, Stop, Undo, Shutdown
 │   │   ├── turn.go                     # 25-step / 3-repeat-error paused rails, tool dispatch, approval wait
+│   │   ├── instructions_prompt.go      # Per-(session, workspace, compaction) latched AGENTS.md prompt block
 │   │   ├── compactor.go                # 75% contextBudget atomic (assistant+tool) compaction + 2-step fallback
 │   │   ├── events.go                   # EventHub (1,024-event RAM ring buffer, snapshot_seq, Last-Event-ID)
 │   │   └── undo.go                     # Active-run guard + tools.UndoEdit + store state persistence
