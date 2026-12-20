@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,7 +17,7 @@ CREATE TABLE sessions (
   fork_from_seq          INTEGER,
   title                  TEXT NOT NULL,
   workspace_path         TEXT NOT NULL DEFAULT '',
-  approval_mode          TEXT NOT NULL CHECK (approval_mode IN ('read-only','ask','sandbox-auto','auto')),
+  approval_mode          TEXT NOT NULL CHECK (approval_mode IN ('read-only','ask','sandbox-auto','auto','full-access')),
   model_id               TEXT,
   system_prompt          TEXT NOT NULL DEFAULT '',
   params_json            TEXT NOT NULL DEFAULT '{}',
@@ -154,7 +155,7 @@ CREATE TABLE projects (
   workspace_path        TEXT NOT NULL DEFAULT '',
   default_preset_id     TEXT NOT NULL DEFAULT 'coding-agent',
   default_system_prompt TEXT NOT NULL DEFAULT '',
-  default_approval_mode TEXT NOT NULL DEFAULT 'ask' CHECK (default_approval_mode IN ('read-only','ask','sandbox-auto','auto')),
+  default_approval_mode TEXT NOT NULL DEFAULT 'ask' CHECK (default_approval_mode IN ('read-only','ask','sandbox-auto','auto','full-access')),
   collapsed             INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
   created_at            INTEGER NOT NULL,
   updated_at            INTEGER NOT NULL
@@ -234,6 +235,76 @@ CREATE TABLE agent_edges (
 CREATE INDEX idx_agent_edges_parent ON agent_edges(parent_session_id);
 `
 
+// schemaV5DDL rebuilds sessions and projects so the approval_mode CHECK accepts
+// 'full-access' (the v1/v2 DDL omitted it, making Full Access mode updates fail
+// at the SQL level). The DROP/RENAME requires foreign_keys enforcement OFF,
+// which migrate() sets outside the transaction; PRAGMA foreign_key_check then
+// verifies referential consistency before user_version is bumped.
+const schemaV5DDL = `
+CREATE TABLE sessions_v5 (
+  id                     TEXT PRIMARY KEY,
+  parent_session_id      TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+  fork_from_seq          INTEGER,
+  title                  TEXT NOT NULL,
+  workspace_path         TEXT NOT NULL DEFAULT '',
+  approval_mode          TEXT NOT NULL CHECK (approval_mode IN ('read-only','ask','sandbox-auto','auto','full-access')),
+  model_id               TEXT,
+  system_prompt          TEXT NOT NULL DEFAULT '',
+  params_json            TEXT NOT NULL DEFAULT '{}',
+  cache_salt             TEXT NOT NULL,
+  qwg_session_id         TEXT NOT NULL,
+  qwg_node_id            TEXT,
+  import_source_id       TEXT,
+  enabled_mcps_json      TEXT NOT NULL DEFAULT '["qwegn"]',
+  tokens_input           INTEGER NOT NULL DEFAULT 0 CHECK (tokens_input >= 0),
+  tokens_output          INTEGER NOT NULL DEFAULT 0 CHECK (tokens_output >= 0),
+  tokens_cache_read      INTEGER NOT NULL DEFAULT 0 CHECK (tokens_cache_read >= 0),
+  last_prompt_tokens     INTEGER NOT NULL DEFAULT 0 CHECK (last_prompt_tokens >= 0),
+  summary_files          INTEGER NOT NULL DEFAULT 0 CHECK (summary_files >= 0),
+  status                 TEXT NOT NULL CHECK (status IN ('idle','running','awaiting_approval','paused','error','archived')),
+  pause_reason           TEXT CHECK (pause_reason IS NULL OR pause_reason IN ('max_steps','repeated_tool_errors')),
+  interrupted_on_restart INTEGER NOT NULL DEFAULT 0 CHECK (interrupted_on_restart IN (0, 1)),
+  created_at             INTEGER NOT NULL,
+  updated_at             INTEGER NOT NULL,
+  project_id             TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  preset_id              TEXT NOT NULL DEFAULT 'coding-agent'
+);
+
+INSERT INTO sessions_v5 (id, parent_session_id, fork_from_seq, title, workspace_path, approval_mode, model_id, system_prompt, params_json, cache_salt, qwg_session_id, qwg_node_id, import_source_id, enabled_mcps_json, tokens_input, tokens_output, tokens_cache_read, last_prompt_tokens, summary_files, status, pause_reason, interrupted_on_restart, created_at, updated_at, project_id, preset_id)
+SELECT id, parent_session_id, fork_from_seq, title, workspace_path, approval_mode, model_id, system_prompt, params_json, cache_salt, qwg_session_id, qwg_node_id, import_source_id, enabled_mcps_json, tokens_input, tokens_output, tokens_cache_read, last_prompt_tokens, summary_files, status, pause_reason, interrupted_on_restart, created_at, updated_at, project_id, preset_id
+FROM sessions;
+
+DROP TABLE sessions;
+
+ALTER TABLE sessions_v5 RENAME TO sessions;
+
+CREATE INDEX idx_sessions_updated       ON sessions(updated_at DESC, id DESC);
+CREATE UNIQUE INDEX idx_sessions_import ON sessions(import_source_id) WHERE import_source_id IS NOT NULL;
+CREATE INDEX idx_sessions_project       ON sessions(project_id, updated_at DESC);
+
+CREATE TABLE projects_v5 (
+  id                    TEXT PRIMARY KEY,
+  name                  TEXT NOT NULL,
+  workspace_path        TEXT NOT NULL DEFAULT '',
+  default_preset_id     TEXT NOT NULL DEFAULT 'coding-agent',
+  default_system_prompt TEXT NOT NULL DEFAULT '',
+  default_approval_mode TEXT NOT NULL DEFAULT 'ask' CHECK (default_approval_mode IN ('read-only','ask','sandbox-auto','auto','full-access')),
+  collapsed             INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
+  created_at            INTEGER NOT NULL,
+  updated_at            INTEGER NOT NULL
+);
+
+INSERT INTO projects_v5 (id, name, workspace_path, default_preset_id, default_system_prompt, default_approval_mode, collapsed, created_at, updated_at)
+SELECT id, name, workspace_path, default_preset_id, default_system_prompt, default_approval_mode, collapsed, created_at, updated_at
+FROM projects;
+
+DROP TABLE projects;
+
+ALTER TABLE projects_v5 RENAME TO projects;
+
+CREATE INDEX idx_projects_updated ON projects(updated_at DESC, id DESC);
+`
+
 func (s *Store) migrate(ctx context.Context) error {
 	var version int
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
@@ -251,6 +322,14 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+
+	// The v5 rebuild drops and renames tables; SQLite requires foreign_keys
+	// enforcement OFF outside the transaction for that. SetMaxOpenConns(1) makes
+	// this pragma apply to the migration transaction's single connection.
+	if _, err := s.db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+		return fmt.Errorf("store: disable foreign keys for migration: %w", err)
+	}
+	defer func() { _, _ = s.db.ExecContext(ctx, "PRAGMA foreign_keys=ON") }()
 
 	return s.withImmediateTx(ctx, func(tx *sql.Tx) error {
 		return s.applyPendingMigrationsTx(ctx, tx, version)
@@ -286,6 +365,35 @@ func (s *Store) applyPendingMigrationsTx(ctx context.Context, tx *sql.Tx, versio
 		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 4"); err != nil {
 			return fmt.Errorf("store: set user_version: %w", err)
 		}
+		version = 4
+	}
+	if version == 4 {
+		if err := applySchemaV5Tx(ctx, tx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applySchemaV5Tx rebuilds sessions/projects with the corrected approval_mode
+// CHECK, verifies referential consistency, and stamps user_version 5.
+func applySchemaV5Tx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV5DDL); err != nil {
+		return fmt.Errorf("store: apply v5 schema: %w", err)
+	}
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("store: v5 foreign key check: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.Next() {
+		return errors.New("store: v5 rebuild produced foreign key violations")
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store: v5 foreign key check: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 5"); err != nil {
+		return fmt.Errorf("store: set user_version: %w", err)
 	}
 	return nil
 }
