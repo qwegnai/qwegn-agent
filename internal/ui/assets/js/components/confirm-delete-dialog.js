@@ -115,6 +115,9 @@ export function createConfirmDeleteDialog(rootEl) {
     }
 
     ackInput.checked = false;
+    ackLabelText.textContent = isAuto
+      ? "I confirm permanently deleting this automation, its grants, and run history."
+      : "I confirm permanently deleting this Agent history, scratch, and workspace entry.";
     submitBtn.disabled = true;
     submitBtn.textContent = isProj ? "Delete Project" : (isAuto ? "Delete Automation" : "Delete Conversation");
     dialog.returnValue = "cancel";

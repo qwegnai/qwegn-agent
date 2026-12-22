@@ -165,11 +165,18 @@ ON CONFLICT(run_id, step_key) DO UPDATE SET
 	return nil
 }
 
-// ListAutomationSteps returns steps for runID ordered by started_at ASC.
+// ListAutomationSteps returns steps for runID ordered in 4-step pipeline execution order.
 func (s *Store) ListAutomationSteps(ctx context.Context, runID string) ([]AutomationStep, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT run_id, step_key, status, output_json, output_blob_sha256, error_text, started_at, finished_at
-FROM automation_steps WHERE run_id = ? ORDER BY started_at ASC`, runID)
+FROM automation_steps WHERE run_id = ?
+ORDER BY CASE step_key
+  WHEN 'git_checkpoint' THEN 1
+  WHEN 'preflight' THEN 2
+  WHEN 'agent_turn' THEN 3
+  WHEN 'notify' THEN 4
+  ELSE 5
+END, started_at ASC`, runID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list automation steps: %w", err)
 	}

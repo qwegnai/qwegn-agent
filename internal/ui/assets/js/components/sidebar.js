@@ -154,7 +154,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
       h("div", { className: "agent-sidebar-actions" }, newBtn, newProjBtn, collapseBtn)
     ),
     newProjFormEl,
-    h("div", { className: "agent-copy-wrap" }, searchEl, runsChipBtn),
+    h("div", { className: "agent-search-row" }, searchEl, runsChipBtn),
     listEl,
     loadMoreBtn,
     importer.el,

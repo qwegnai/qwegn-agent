@@ -1,14 +1,44 @@
 /**
  * View B inside #agent-automations-dialog: Inspector for trigger/webhook/preflight,
- * harvested two-tier grants, and recent runs -> 4-step pipeline.
+ * harvested two-tier grants, and recent runs -> ordered 4-step pipeline.
  */
 
 import { h, replaceContent } from "../dom.js";
+
+const STEP_LABELS = {
+  git_checkpoint: "1. Git Checkpoint",
+  preflight: "2. Preflight",
+  agent_turn: "3. Agent Turn",
+  notify: "4. Notify",
+};
+const STEP_ORDER = { git_checkpoint: 1, preflight: 2, agent_turn: 3, notify: 4 };
 
 function buildWebhookUrl(bridge, slug) {
   const rawBase = typeof bridge?.getApiBase === "function" ? bridge.getApiBase() : "";
   const base = String(rawBase || window.location.origin || "").replace(/\/+$/, "");
   return `${base}/v1/agent/webhooks/${encodeURIComponent(slug || "")}`;
+}
+
+function buildHmacSnippet(url) {
+  return [
+    'TS=$(date +%s)',
+    'BODY=\'{"event":"ping"}\'',
+    'SIG=$(printf \'%s.%s\' "$TS" "$BODY" \\',
+    '  | openssl dgst -sha256 -hmac "$QWG_WEBHOOK_SECRET" -hex | awk \'{print $2}\')',
+    `curl -sS -X POST "${url}" \\`,
+    '  -H "Content-Type: application/json" \\',
+    '  -H "X-Qwegn-Timestamp: $TS" \\',
+    '  -H "X-Qwegn-Signature-256: sha256=$SIG" \\',
+    '  -d "$BODY"',
+  ].join("\n");
+}
+
+function runPill(status) {
+  if (status === "completed") return { tone: "ok", label: "✓ Completed" };
+  if (status === "failed") return { tone: "error", label: "✕ Failed" };
+  if (status === "running") return { tone: "running", label: "◐ Running" };
+  if (status === "queued") return { tone: "running", label: "◌ Queued" };
+  return { tone: "muted", label: status || "skipped" };
 }
 
 export function createAutomationsInspector({ api, bridge, controller, toolDialogs, onBack, onEdit, onDeleted, onOpenSession }) {
@@ -20,6 +50,7 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
   const triggerBody = h("div", { className: "agent-auto-form-grid" });
   const grantsBody = h("div", { className: "agent-auto-cards" });
   const runsBody = h("div", { className: "agent-auto-cards" });
+  const pipelineNote = h("p", { className: "agent-auto-menu-sub", hidden: true });
   const pipelineBody = h("div", { className: "agent-auto-pipeline" });
 
   const enableBtn = h("button", {
@@ -45,12 +76,7 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
     type: "button",
     className: "btn btn-sm",
     text: "Run Dry-Run",
-    on: {
-      click: async () => {
-        if (!current) return;
-        await controller.startDryRun(current, onOpenSession);
-      },
-    },
+    on: { click: async () => { if (current) await controller.startDryRun(current, onOpenSession); } },
   });
 
   const runNowBtn = h("button", {
@@ -75,20 +101,19 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
     type: "button",
     className: "btn btn-sm",
     text: "Edit",
-    on: { click: () => { if (current) onEdit?.(current); } },
+    on: { click: (ev) => { if (current) onEdit?.(current, ev.currentTarget); } },
   });
 
   const deleteBtn = h("button", {
     type: "button",
     className: "btn btn-danger btn-sm",
     text: "Delete",
-    on: {
-      click: async () => {
-        if (!current) return;
-        await controller.deleteAutomationEntity(current, () => onDeleted?.(current.id));
-      },
-    },
+    on: { click: async () => { if (current) await controller.deleteAutomationEntity(current, () => onDeleted?.(current.id)); } },
   });
+
+  const trigDetails = h("details", { className: "agent-auto-section", open: true }, h("summary", { text: "Trigger, Preflight & Webhook" }), triggerBody);
+  const grantsDetails = h("details", { className: "agent-auto-section", open: true }, h("summary", { text: "Permissions & Grants" }), grantsBody);
+  const runsDetails = h("details", { className: "agent-auto-section", open: true }, h("summary", { text: "Recent Runs & 4-Step Pipeline" }), runsBody, pipelineNote, pipelineBody);
 
   const el = h(
     "section",
@@ -101,12 +126,15 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
     ),
     pauseBanner,
     headerMeta,
-    h("details", { className: "agent-auto-section", open: true }, h("summary", { text: "Trigger, Preflight & Webhook" }), triggerBody),
-    h("details", { className: "agent-auto-section", open: true }, h("summary", { text: "Permissions & Grants" }), grantsBody),
-    h("details", { className: "agent-auto-section", open: true }, h("summary", { text: "Recent Runs & 4-Step Pipeline" }), runsBody, pipelineBody)
+    trigDetails,
+    grantsDetails,
+    runsDetails
   );
 
   async function load(id) {
+    // Always clear previous run's pipeline view so steps never bleed across automations.
+    pipelineBody.replaceChildren();
+    pipelineNote.hidden = true;
     try {
       detailData = await api.getAutomation(id);
       current = detailData?.automation || null;
@@ -127,39 +155,33 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
       h("span", { text: "Name" }), h("strong", { text: current.name }),
       h("span", { text: "Trigger" }), h("span", { className: "mono", text: current.trigger_type }),
       h("span", { text: "Policy" }), h("span", { className: "mono", text: `${current.policy_mode} (sandbox)` }),
-      h("span", { text: "Workspace" }), h("span", { className: "mono", text: current.workspace_path || "(none)" }),
+      h("span", { text: "Workspace" }), h("span", { className: "mono agent-auto-path", title: current.workspace_path || "", text: current.workspace_path || "(none)" }),
     ]);
 
-    const trigNodes = [
-      h("pre", { className: "mono", text: current.trigger_config_json || "{}" }),
-    ];
+    const trigNodes = [h("pre", { className: "agent-auto-code-snippet mono", text: current.trigger_config_json || "{}" })];
     if (current.preflight_script) {
       trigNodes.push(h("div", null, h("strong", { text: "Preflight: " }), h("code", { className: "mono", text: current.preflight_script })));
     }
     if (current.trigger_type === "webhook" && current.webhook_slug) {
       const url = buildWebhookUrl(bridge, current.webhook_slug);
+      const snippet = buildHmacSnippet(url);
       const secret = detailData?.webhook_secret || "";
-      const copyBtn = h("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "Copy URL",
-        on: { click: () => navigator.clipboard?.writeText(url).then(() => bridge?.showToast?.("Webhook URL copied.", false)) },
-      });
-      const rotateBtn = h("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "Rotate Secret",
-        on: {
-          click: async () => {
-            await api.rotateWebhookSecret(current.id);
-            bridge?.showToast?.("Webhook secret rotated.", false);
-            await load(current.id);
-          },
-        },
-      });
       trigNodes.push(
-        h("div", { className: "agent-copy-wrap" }, h("code", { className: "mono", text: url }), copyBtn, rotateBtn),
-        secret ? h("div", { className: "agent-auto-menu-sub mono", text: `HMAC secret: ${secret.slice(0, 12)}… (gen ${current.webhook_secret_gen})` }) : null
+        h(
+          "div",
+          { className: "agent-copy-wrap" },
+          h("code", { className: "mono", text: url }),
+          h("button", { type: "button", className: "btn btn-sm", text: "Copy URL", on: { click: () => navigator.clipboard?.writeText(url).then(() => bridge?.showToast?.("Webhook URL copied.", false)) } }),
+          h("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "Rotate Secret",
+            on: { click: async () => { await api.rotateWebhookSecret(current.id); bridge?.showToast?.("Webhook secret rotated.", false); await load(current.id); } },
+          })
+        ),
+        secret ? h("p", { className: "agent-auto-menu-sub mono", text: `HMAC secret: ${secret.slice(0, 12)}… (gen ${current.webhook_secret_gen})` }) : null,
+        h("pre", { className: "agent-auto-code-snippet mono", text: snippet }),
+        h("button", { type: "button", className: "btn btn-sm", text: "Copy HMAC Snippet", on: { click: () => navigator.clipboard?.writeText(snippet).then(() => bridge?.showToast?.("HMAC snippet copied.", false)) } })
       );
     }
     replaceContent(triggerBody, trigNodes);
@@ -197,26 +219,16 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
     const runs = Array.isArray(detailData?.runs) ? detailData.runs : [];
     if (runs.length === 0) {
       replaceContent(runsBody, [h("p", { className: "agent-auto-menu-sub", text: "No runs recorded yet." })]);
-      pipelineBody.replaceChildren();
     } else {
       replaceContent(runsBody, runs.slice(0, 10).map((r) => {
-        const tone = r.status === "completed" ? "ok" : (r.status === "failed" ? "error" : "muted");
-        const openBtn = r.session_id ? h("button", {
-          type: "button",
-          className: "btn btn-sm",
-          text: "Open Run",
-          on: { click: () => onOpenSession?.(r.session_id) },
-        }) : null;
-        const stepsBtn = h("button", {
-          type: "button",
-          className: "btn btn-sm",
-          text: "Steps",
-          on: { click: () => loadPipeline(r.id) },
-        });
+        const pill = runPill(r.status);
+        const openBtn = r.session_id ? h("button", { type: "button", className: "btn btn-sm", text: "Open Run", on: { click: () => onOpenSession?.(r.session_id) } }) : null;
+        const stepsBtn = h("button", { type: "button", className: "btn btn-sm", text: "Steps", on: { click: () => loadPipeline(r.id) } });
         return h(
           "div",
           { className: "agent-auto-card" },
-          h("div", { className: "agent-auto-card-head" }, h("span", { className: "agent-auto-badge", dataset: { tone }, text: r.status }), h("span", { className: "agent-auto-card-meta", text: `${r.trigger_source} · ${r.summary || ""}` })),
+          h("div", { className: "agent-auto-card-head" }, h("span", { className: "agent-auto-badge", dataset: { tone: pill.tone }, text: pill.label }), h("span", { className: "agent-auto-card-meta", text: r.trigger_source })),
+          r.summary ? h("p", { className: "agent-auto-menu-sub", text: r.summary }) : null,
           h("div", { className: "agent-row-actions" }, stepsBtn, openBtn)
         );
       }));
@@ -225,21 +237,30 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
 
   async function loadPipeline(runId) {
     if (!current) return;
+    pipelineBody.replaceChildren();
+    pipelineNote.hidden = true;
     try {
       const detail = await api.getAutomationRun(current.id, runId);
-      const steps = Array.isArray(detail?.steps) ? detail.steps : [];
+      const rawSteps = Array.isArray(detail?.steps) ? detail.steps : [];
+      if (rawSteps.length === 0) {
+        pipelineNote.textContent = "No pipeline steps recorded for this run (dry-run sessions execute interactively).";
+        pipelineNote.hidden = false;
+        return;
+      }
+      const steps = rawSteps.slice().sort((a, b) => (STEP_ORDER[a.step_key] || 99) - (STEP_ORDER[b.step_key] || 99));
       replaceContent(pipelineBody, steps.map((s) => {
+        const pill = runPill(s.status);
         const blobBtn = s.output_blob_sha256 ? h("button", {
           type: "button",
           className: "btn btn-sm",
           text: "View Log",
-          on: { click: () => toolDialogs?.openBlobViewer?.({ output_blob_id: s.output_blob_sha256, tool_name: s.step_key }) },
+          on: { click: () => toolDialogs?.openBlobViewer?.({ output_blob_id: s.output_blob_sha256, tool_name: STEP_LABELS[s.step_key] || s.step_key }) },
         }) : null;
         return h(
           "div",
           { className: "agent-auto-step" },
-          h("strong", { text: s.step_key }),
-          h("div", { className: "agent-auto-card-meta", text: s.status }),
+          h("strong", { text: STEP_LABELS[s.step_key] || s.step_key }),
+          h("span", { className: "agent-auto-badge", dataset: { tone: pill.tone }, text: pill.label }),
           s.error_text ? h("div", { className: "agent-auto-menu-sub", text: s.error_text }) : null,
           blobBtn
         );

@@ -465,6 +465,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     prefillAutomationGuide() {
       composerInput.value = 'Load the built-in automation skill (load_skill("automation")) and guide me step-by-step using ask_user to create an automation: ';
       persistActiveDraft();
+      updateComposerState(store.getState());
       composerInput.focus();
     },
     clearSessionDraft(ids) {

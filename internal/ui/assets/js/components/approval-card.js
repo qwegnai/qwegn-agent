@@ -106,7 +106,7 @@ export function renderApprovalCard(approval, ctx) {
       )
     );
   }
-  if (approval.guard_reason) {
+  if (approval.guard_reason && approval.guard_reason.trim() !== String(approval.risk_summary || "").trim()) {
     guardBadges.push(h("span", { className: "agent-guard-reason", text: approval.guard_reason }));
   }
 

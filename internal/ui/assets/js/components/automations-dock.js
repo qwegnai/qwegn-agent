@@ -61,6 +61,7 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
     )
   );
 
+  const chevEl = h("span", { "aria-hidden": "true", text: "▾" });
   const countBadge = h("span", {
     className: "agent-auto-badge",
     dataset: { tone: "muted" },
@@ -76,11 +77,13 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
       on: {
         click: () => {
           collapsed = !collapsed;
+          chevEl.textContent = collapsed ? "▸" : "▾";
           toggleBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
           listEl.hidden = collapsed;
         },
       },
     },
+    chevEl,
     h("span", { className: "agent-auto-dock-title" }, "Automations", countBadge)
   );
 
@@ -92,6 +95,17 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
     "aria-label": "Create automation",
     title: "Create automation",
     text: "+",
+  });
+
+  // Fallback popover positioning when CSS Anchor Positioning (position-area) is unavailable.
+  menuEl.addEventListener("toggle", (ev) => {
+    if (ev.newState !== "open" || CSS.supports("position-area", "block-end")) return;
+    const rect = addBtn.getBoundingClientRect();
+    menuEl.style.position = "fixed";
+    menuEl.style.inset = "auto";
+    menuEl.style.margin = "0";
+    menuEl.style.top = `${Math.min(window.innerHeight - 120, rect.bottom + 4)}px`;
+    menuEl.style.left = `${Math.max(8, Math.min(window.innerWidth - 232, rect.left - 180))}px`;
   });
 
   const manageBtn = h("button", {
@@ -122,8 +136,8 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
     const items = Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
     const enabledCount = items.filter((a) => a.enabled).length;
     const activeRuns = state.automationSummary?.active_runs || 0;
-    countBadge.textContent = activeRuns > 0 ? `${enabledCount} · ${activeRuns}▶` : String(enabledCount);
-    countBadge.dataset.tone = activeRuns > 0 ? "ok" : (enabledCount > 0 ? "ok" : "muted");
+    countBadge.textContent = activeRuns > 0 ? `${enabledCount} · ${activeRuns}◐` : String(enabledCount);
+    countBadge.dataset.tone = activeRuns > 0 ? "running" : (enabledCount > 0 ? "ok" : "muted");
 
     if (items.length === 0) {
       replaceContent(listEl, [emptyEl]);
@@ -147,8 +161,8 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
         }
       });
 
-      const tone = auto.auto_paused_reason ? "error" : (auto.enabled ? "ok" : "muted");
-      const glyph = auto.auto_paused_reason ? "⚠" : (auto.enabled ? "●" : "○");
+      const tone = auto.auto_paused_reason ? "error" : (auto.enabled ? "ok" : "warn");
+      const glyph = auto.auto_paused_reason ? "⚠" : (auto.enabled ? "●" : "◇");
       const rowBtn = h(
         "button",
         {

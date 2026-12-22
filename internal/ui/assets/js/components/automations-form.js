@@ -3,7 +3,7 @@
  * dirty-state guard, Escape -> cancel confirm, and AbortController validation preview.
  */
 
-import { h, replaceContent } from "../dom.js";
+import { h } from "../dom.js";
 import { createSegmentedRadios } from "./settings-groups.js";
 
 const TRIGGER_OPTIONS = [
@@ -38,7 +38,21 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
   const cfgInput = h("textarea", { rows: "3", className: "input mono", placeholder: '{"every":"5m"}' });
   const preflightInput = h("input", { type: "text", className: "input select-sm mono", placeholder: "Optional preflight command (exit 2 skips)" });
   const promptInput = h("textarea", { rows: "4", className: "input", placeholder: "Instructions executed inside Seatbelt sandbox…" });
-  const previewOut = h("div", { className: "agent-auto-menu-sub mono" });
+  const previewOut = h("p", { className: "agent-auto-menu-sub mono", hidden: true });
+  const errorBox = h("p", { className: "agent-auto-error-box", role: "alert", hidden: true });
+
+  const setError = (msg) => {
+    const clean = String(msg || "").trim();
+    errorBox.textContent = clean;
+    errorBox.hidden = !clean;
+    if (clean) previewOut.hidden = true;
+  };
+  const setPreview = (msg) => {
+    const clean = String(msg || "").trim();
+    previewOut.textContent = clean;
+    previewOut.hidden = !clean;
+    if (clean) errorBox.hidden = true;
+  };
 
   const markDirty = () => { dirty = true; };
   for (const el of [nameInput, wsInput, cfgInput, preflightInput, promptInput]) el.addEventListener("input", markDirty);
@@ -98,24 +112,24 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
       click: async () => {
         const draft = readDraft();
         if (draft.trigger_config === null) {
-          previewOut.textContent = "Invalid trigger_config JSON.";
+          setError("Invalid trigger_config JSON.");
           return;
         }
         if (validateAbort) validateAbort.abort();
         validateAbort = new AbortController();
-        previewOut.textContent = "Validating…";
+        setPreview("Validating…");
         try {
           const res = await api.validateAutomation(draft, validateAbort.signal);
           if (!res.valid) {
-            previewOut.textContent = (res.errors || ["Invalid"]).join("; ");
+            setError((res.errors || ["Invalid"]).join("; "));
             return;
           }
-          const parts = ["Valid"];
+          const parts = ["✓ Valid draft"];
           if (Array.isArray(res.next_fire_times) && res.next_fire_times.length > 0) parts.push(`Next: ${res.next_fire_times[0]}`);
           if (res.watched_dir_count) parts.push(`Dirs: ${res.watched_dir_count}`);
-          previewOut.textContent = parts.join(" · ");
+          setPreview(parts.join(" · "));
         } catch (err) {
-          if (err?.name !== "AbortError") previewOut.textContent = err?.message || "Validation failed.";
+          if (err?.name !== "AbortError") setError(err?.message || "Validation failed.");
         }
       },
     },
@@ -129,7 +143,7 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
       click: async () => {
         const draft = readDraft();
         if (draft.trigger_config === null) {
-          previewOut.textContent = "Invalid trigger_config JSON.";
+          setError("Invalid trigger_config JSON.");
           return;
         }
         saveBtn.disabled = true;
@@ -150,10 +164,11 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
           if (resp?.automation) {
             dirty = false;
             dirtyBar.hidden = true;
+            setError("");
             await onSaved?.(resp.automation);
           }
         } catch (err) {
-          previewOut.textContent = err?.message || "Failed to save automation.";
+          setError(err?.message || "Failed to save automation.");
         } finally {
           saveBtn.disabled = false;
         }
@@ -164,17 +179,22 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
   const el = h(
     "section",
     { className: "agent-auto-view", dataset: { view: "form", active: "false" }, hidden: true },
-    dirtyBar,
     h(
       "div",
       { className: "agent-auto-form-grid" },
       h("label", null, h("span", { className: "agent-field-label", text: "Name" }), nameInput),
-      h("div", null, h("span", { className: "agent-field-label", text: "Workspace" }), h("div", { className: "agent-copy-wrap" }, wsInput, pickBtn)),
-      h("div", null, trigLabel, trigSeg.groupEl),
+      h("div", { className: "agent-auto-field-stack" }, h("span", { className: "agent-field-label", text: "Workspace" }), h("div", { className: "agent-copy-wrap" }, wsInput, pickBtn)),
+      h("div", { className: "agent-auto-field-stack" }, trigLabel, trigSeg.groupEl),
       h("label", null, h("span", { className: "agent-field-label", text: "Trigger Config (JSON)" }), cfgInput),
       h("label", null, h("span", { className: "agent-field-label", text: "Preflight Script (optional)" }), preflightInput),
       h("label", null, h("span", { className: "agent-field-label", text: "Prompt" }), promptInput),
-      previewOut,
+      errorBox,
+      previewOut
+    ),
+    h(
+      "div",
+      { className: "agent-drawer-foot" },
+      dirtyBar,
       h(
         "div",
         { className: "agent-row-actions" },
@@ -188,7 +208,8 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
   function load(existing) {
     dirty = false;
     dirtyBar.hidden = true;
-    previewOut.textContent = "";
+    setError("");
+    setPreview("");
     editingId = existing?.id || "";
     nameInput.value = existing?.name || "";
     wsInput.value = existing?.workspace_path || store.getState().activeSession?.workspace_root || "";
@@ -198,12 +219,12 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
     preflightInput.value = existing?.preflight_script || "";
     promptInput.value = existing?.prompt || "";
     saveBtn.textContent = editingId ? "Save Changes" : "Save Disabled Draft";
-    replaceContent(previewOut, []);
   }
 
   return {
     el,
     load,
+    isEditing: () => Boolean(editingId),
     isDirty: () => dirty,
     requestDiscardConfirm: () => { dirtyBar.hidden = false; },
   };

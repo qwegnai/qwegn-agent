@@ -213,6 +213,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
   const automationsDrawer = createAutomationsDrawer(rootEl, {
     store, api, bridge, controller: automationsController, toolDialogs,
     onSelectSession: (id) => hydrateAndSubscribe(id),
+    onGuideAutomation: () => onGuideAutomation(),
   });
   const deleteEntity = (kind, item) => automationsController.deleteSessionOrProject(kind, item, {
     closeStreamOnly, clearSessionDraft: (ids) => transcript.clearSessionDraft(ids), hydrateAndSubscribe,

@@ -24,8 +24,8 @@ export function renderAutomationCard(run, state, opts = {}) {
 
   const live = state.automationsById instanceof Map ? state.automationsById.get(embedded.id) : null;
   const auto = live || embedded;
-  const tone = auto.auto_paused_reason ? "error" : (auto.enabled ? "ok" : "muted");
-  const statusLabel = auto.auto_paused_reason ? "⚠ Auto-Paused" : (auto.enabled ? "● Enabled" : "○ Disabled Draft");
+  const tone = auto.auto_paused_reason ? "error" : (auto.enabled ? "ok" : "warn");
+  const statusLabel = auto.auto_paused_reason ? "⚠ Auto-Paused" : (auto.enabled ? "● Active" : "◇ Disabled · Draft");
 
   const dryRunBtn = h("button", {
     type: "button",
