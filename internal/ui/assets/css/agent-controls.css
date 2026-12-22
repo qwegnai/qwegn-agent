@@ -1,18 +1,25 @@
-/* Agent Controls — Status Bar & Composer Selects
- * The host base.css `.select` rule leaves the native macOS popup-button
- * appearance: uncontrolled widget metrics, a detached system chevron, and a
- * light widget in a dark shell. Normalize the agent status-bar and composer
- * selects to the host control metrics (var(--control-h)) with a centered
- * inline chevron. Settings-drawer selects keep their base-select treatment
- * (agent-settings.css) and are not matched by these container-scoped rules. */
+/* Agent Controls — Standardized Layout Tokens, Status Bar, Sidebar,
+ * Workspace Bar, Composer Bar, and Select Normalization.
+ * Keeps pane-level responsiveness on named CSS containers (agent-shell, agent-main). */
 
+#agent-root {
+  --agent-space-1: 4px;
+  --agent-space-2: 8px;
+  --agent-space-3: 12px;
+  --agent-space-4: 16px;
+  --agent-control-h: var(--control-h, 28px);
+}
+
+/* Status Bar & Composer Selects (single crisp inline SVG chevron) */
 .agent-status-controls select.select,
 .chat-composer-right select.select {
   appearance: none;
   -webkit-appearance: none;
   box-sizing: border-box;
-  min-block-size: var(--control-h, 28px);
-  padding: 4px 26px 4px 9px;
+  display: inline-block;
+  min-block-size: var(--agent-control-h);
+  block-size: var(--agent-control-h);
+  padding: 0 26px 0 9px;
   border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
   border-radius: var(--radius-sm, 6px);
   background-color: #0b0d11;
@@ -21,7 +28,7 @@
   background-position: right 8px center;
   background-size: 10px 6px;
   color: var(--ink, #f5f7fa);
-  font: 500 11.5px/1.2 var(--font-sans, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+  font: 500 11.5px/calc(var(--agent-control-h) - 2px) var(--font-sans, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
   text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
@@ -30,20 +37,228 @@
   transition: border-color 120ms ease;
 }
 
+.agent-status-controls select.select::picker-icon,
+.chat-composer-right select.select::picker-icon { display: none; }
+
 .agent-status-controls select.select:hover,
-.chat-composer-right select.select:hover {
-  border-color: var(--border-strong, rgba(255, 255, 255, 0.28));
-}
+.chat-composer-right select.select:hover { border-color: var(--border-strong, rgba(255, 255, 255, 0.28)); }
 
 .agent-status-controls select.select:focus-visible,
-.chat-composer-right select.select:focus-visible {
-  outline: 2px solid var(--accent, #67c8ff);
-  outline-offset: 2px;
+.chat-composer-right select.select:focus-visible { outline: 2px solid var(--accent, #67c8ff); outline-offset: 2px; }
+
+.agent-status-controls select.select option,
+.chat-composer-right select.select option { background-color: #0b0d11; color: var(--ink, #f5f7fa); }
+
+/* Status Bar — single aligned row on desktop, clean 2-row break on narrow containers */
+#agent-root .agent-status-bar {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--agent-space-2) var(--agent-space-3);
+  padding: var(--agent-space-2) var(--agent-space-3);
+  min-inline-size: 0;
 }
 
-/* Long option labels (e.g. Full Access) truncate instead of stretching the bar. */
-.agent-status-controls select.select option,
-.chat-composer-right select.select option {
-  background-color: #0b0d11;
-  color: var(--ink, #f5f7fa);
+#agent-root .agent-status-group,
+#agent-root .agent-status-controls {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--agent-space-2);
+  min-inline-size: 0;
+}
+
+#agent-root .agent-mode-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+#agent-root .agent-status-bar :is(.btn, .agent-conn-pill, .agent-warn-pill, select.select) {
+  white-space: nowrap;
+  flex-shrink: 0;
+  block-size: var(--agent-control-h);
+}
+
+/* Sidebar — aligned headers, balanced action buttons, crisp project rows */
+#agent-root .agent-sidebar-head {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+#agent-root .agent-sidebar-head .panel-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-inline-size: 0;
+}
+
+#agent-root .agent-sidebar-actions {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  gap: var(--agent-space-1);
+}
+
+#agent-root .agent-sidebar-actions .btn {
+  white-space: nowrap;
+  padding-inline: 7px;
+  block-size: var(--agent-control-h);
+}
+
+#agent-root .agent-project-row,
+#agent-root .agent-project-toggle { align-items: center; }
+
+#agent-root .agent-project-actions {
+  width: auto;
+  min-inline-size: 24px;
+}
+
+#agent-root .agent-project-del { order: -1; }
+#agent-root #agent-collapse-sidebar-btn { min-inline-size: 24px; padding-inline: 0; }
+#agent-root .agent-mcp-header-row { padding-inline: 0; }
+
+/* Workspace Bar — single aligned row on desktop, 2-row grid in narrow main pane */
+#agent-root .agent-workspace-form {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--agent-space-2);
+  min-inline-size: 0;
+}
+
+#agent-root .agent-workspace-form > .agent-field-label {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+#agent-root .agent-ws-input {
+  flex: 1 1 0;
+  min-inline-size: 120px;
+  block-size: var(--agent-control-h);
+  text-overflow: ellipsis;
+}
+
+#agent-root .agent-workspace-picker-btns {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+#agent-root .agent-workspace-picker-btns .btn {
+  white-space: nowrap;
+  block-size: var(--agent-control-h);
+}
+
+/* Composer Bar — full-width textarea + aligned non-wrapping toolbar/controls */
+#agent-root .chat-composer-input {
+  display: block;
+  inline-size: 100%;
+  min-block-size: 64px;
+  max-block-size: 200px;
+  resize: vertical;
+  padding: var(--agent-space-2) 10px;
+  line-height: 1.45;
+  box-sizing: border-box;
+}
+
+#agent-root .chat-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: var(--agent-space-2) var(--agent-space-3);
+  min-inline-size: 0;
+}
+
+#agent-root .chat-composer-left {
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+#agent-root .agent-composer-toolbar {
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-inline-size: max-content;
+}
+
+#agent-root .agent-tb-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+#agent-root .chat-composer-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: var(--agent-space-2);
+  flex-shrink: 0;
+}
+
+#agent-root .chat-composer-right :is(.btn, select.select) {
+  white-space: nowrap;
+  flex-shrink: 0;
+  block-size: var(--agent-control-h);
+}
+
+#agent-root .chat-effort-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--agent-ink-muted, #8b94a5);
+  white-space: nowrap;
+}
+
+#agent-root .chat-attachments-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#agent-root .chat-scroll-bottom-btn {
+  position: absolute;
+  inset-inline-end: 16px;
+  inset-block-end: 12px;
+  z-index: 10;
+}
+
+/* Container-Scoped Responsive Breakpoints */
+@container agent-shell (max-width: 860px) {
+  #agent-root .agent-status-bar { flex-wrap: wrap; }
+  #agent-root .agent-status-controls {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+}
+
+@container agent-main (max-width: 680px) {
+  #agent-root .agent-workspace-form {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: var(--agent-space-2);
+  }
+  #agent-root .agent-workspace-picker-btns {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+}
+
+@container agent-main (max-width: 740px) {
+  #agent-root .chat-composer-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--agent-space-2);
+  }
+  #agent-root .chat-composer-right { justify-content: flex-end; }
 }

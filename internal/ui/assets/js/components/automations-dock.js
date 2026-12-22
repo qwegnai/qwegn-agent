@@ -171,7 +171,7 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
           title: `${auto.name} (${triggerLabel(auto.trigger_type)})`,
           on: { click: () => onOpenDrawer?.(auto.id) },
         },
-        h("span", { "aria-hidden": "true", className: "agent-auto-badge", dataset: { tone }, text: glyph }),
+        h("span", { "aria-hidden": "true", className: "agent-auto-dock-glyph", dataset: { tone }, text: glyph }),
         h("span", { className: "agent-auto-dock-name", text: auto.name || "Untitled" })
       );
       return h("li", { className: "agent-auto-dock-row" }, rowBtn, sw);

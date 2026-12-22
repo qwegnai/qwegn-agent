@@ -37,7 +37,7 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
 
   const liveEl = h("div", { className: "agent-dialog-live sr-only", role: "status", "aria-live": "polite" });
   const titleEl = h("h1", { id: "agent-automations-title", className: "agent-drawer-title", text: "Automations" });
-  const summaryEl = h("p", { className: "agent-auto-card-meta", text: "" });
+  const summaryEl = h("p", { className: "agent-auto-summary", text: "" });
   const listContainer = h("div", { className: "agent-auto-cards" });
 
   const searchInput = h("input", {
@@ -104,9 +104,9 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
     { className: "agent-auto-view", dataset: { view: "list", active: "true" } },
     h(
       "div",
-      { className: "agent-auto-toolbar" },
-      h("div", { className: "agent-auto-chips", role: "toolbar", "aria-label": "Filter automations" }, chipEls.map((c) => c.btn)),
-      h("search", null, searchInput)
+      { className: "agent-auto-filter-bar" },
+      h("search", null, searchInput),
+      h("div", { className: "agent-auto-chips", role: "toolbar", "aria-label": "Filter automations" }, chipEls.map((c) => c.btn))
     ),
     summaryEl,
     listContainer
@@ -192,35 +192,23 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
     if (openerEl && openerEl.isConnected) openerEl.focus();
   });
 
-  function switchView(next, dir = "forward", restoreFocus = null) {
-    const apply = () => {
-      activeView = next;
-      const isList = next === "list";
-      const isInsp = next === "inspector";
-      const isForm = next === "form";
-      viewListEl.hidden = !isList;
-      inspector.el.hidden = !isInsp;
-      form.el.hidden = !isForm;
-      viewListEl.dataset.active = isList ? "true" : "false";
-      inspector.el.dataset.active = isInsp ? "true" : "false";
-      form.el.dataset.active = isForm ? "true" : "false";
-      dialog.setAttribute("closedby", isForm ? "closerequest" : "any");
-      titleEl.textContent = isForm ? (form.isEditing() ? "Edit Automation" : "New Automation") : (isInsp ? "Automation Inspector" : "Automations");
-      guideBtn.hidden = !isList;
-      newManualBtn.hidden = !isList;
-      if (isList) renderList(store.getState());
-      if (restoreFocus) restoreFocus();
-    };
-    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-    if (!reduced && typeof document.startViewTransition === "function" && dialog.open) {
-      try {
-        document.startViewTransition({ update: apply, types: [dir] });
-        return;
-      } catch (_) {
-        // Fallback when View Transitions types are unsupported.
-      }
-    }
-    apply();
+  function switchView(next, _dir = "forward", restoreFocus = null) {
+    activeView = next;
+    const isList = next === "list";
+    const isInsp = next === "inspector";
+    const isForm = next === "form";
+    viewListEl.hidden = !isList;
+    inspector.el.hidden = !isInsp;
+    form.el.hidden = !isForm;
+    viewListEl.dataset.active = isList ? "true" : "false";
+    inspector.el.dataset.active = isInsp ? "true" : "false";
+    form.el.dataset.active = isForm ? "true" : "false";
+    dialog.setAttribute("closedby", isForm ? "closerequest" : "any");
+    titleEl.textContent = isForm ? (form.isEditing() ? "Edit Automation" : "New Automation") : (isInsp ? "Automation Inspector" : "Automations");
+    guideBtn.hidden = !isList;
+    newManualBtn.hidden = !isList;
+    if (isList) renderList(store.getState());
+    if (restoreFocus) restoreFocus();
   }
 
   function popView() {
@@ -286,10 +274,10 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
     }));
   }
 
-  async function openInspector(id, triggerEl = null, push = true) {
+  async function openInspector(id, triggerEl = null, push = true, animate = true) {
     if (push) focusStack.push({ view: activeView, autoId: selectedId || id, triggerEl });
     selectedId = id;
-    switchView("inspector", "forward");
+    switchView("inspector", "forward", null, animate);
     await inspector.load(id);
   }
 
@@ -327,15 +315,17 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
 
   return {
     open(automationId = "") {
+      const wasOpen = dialog.open;
       showDialog();
-      if (automationId) openInspector(automationId, null, true);
-      else switchView("list", "backward");
+      if (automationId) openInspector(automationId, null, true, wasOpen);
+      else switchView("list", "backward", null, wasOpen);
     },
     openNewManual() {
+      const wasOpen = dialog.open;
       showDialog();
       focusStack.length = 0;
       form.load(null);
-      switchView("form", "forward");
+      switchView("form", "forward", null, wasOpen);
     },
     close,
     update(state) {

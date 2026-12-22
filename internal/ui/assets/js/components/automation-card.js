@@ -81,7 +81,7 @@ export function renderAutomationCard(run, state, opts = {}) {
       { className: "agent-auto-card-meta" },
       h("span", { text: `Trigger: ${auto.trigger_type}` }),
       h("span", { text: `Policy: ${auto.policy_mode}` }),
-      auto.workspace_path ? h("span", { className: "mono", text: auto.workspace_path }) : null
+      auto.workspace_path ? h("span", { className: "mono agent-auto-path", title: auto.workspace_path, text: auto.workspace_path }) : null
     ),
     auto.auto_paused_reason ? h("p", { className: "agent-auto-pause-banner", text: auto.auto_paused_reason }) : null,
     h("div", { className: "agent-auto-inline-actions" }, dryRunBtn, enableBtn, inspectBtn)

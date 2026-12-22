@@ -147,7 +147,7 @@ export function renderEmptyConversationStage(rootEl, emptyStageEl, composerInput
       { className: "agent-empty-project-pill" },
       h("strong", { text: projName }),
       branch ? h("span", { className: "agent-project-branch-pill", text: `⎇ ${branch}` }) : null,
-      h("span", { className: "mono", text: cwd })
+      h("span", { className: "mono agent-empty-project-path", title: cwd, text: cwd })
     ),
     h("h1", { className: "agent-empty-heading", text: sess ? `Start a session in ${projName}` : "Start a new Qwegn Agent session" }),
     h(

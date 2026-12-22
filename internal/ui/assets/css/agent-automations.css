@@ -1,5 +1,5 @@
 /* Automations Dock, Inline Draft Card, Session Banner, and Slide-Over Drawer.
- * Aligned strictly to #agent-root semantic tokens from agent.css and agent-settings.css. */
+ * Aligned strictly to #agent-root semantic tokens from agent.css and agent-controls.css. */
 
 /* Ensure native [hidden] always wins over component display rules inside #agent-root. */
 #agent-root [hidden] { display: none !important; }
@@ -10,38 +10,41 @@
 #agent-root.is-empty-chat:has(.is-sidebar-collapsed) .agent-main-head > :not(#agent-expand-sidebar-btn) { display: none; }
 
 /* Sidebar search + Runs filter row */
-.agent-search-row { display: flex; align-items: center; gap: 6px; min-inline-size: 0; }
+.agent-search-row { display: flex; align-items: center; gap: 6px; min-inline-size: 0; flex-wrap: nowrap; }
 .agent-search-row > search { flex: 1 1 auto; min-inline-size: 0; }
+.agent-search-row > .btn { flex-shrink: 0; white-space: nowrap; }
 
-/* Sidebar Automations Dock */
+/* Sidebar Automations Dock — flush with Sessions and MCP SERVERS headers */
 .agent-auto-dock {
   display: flex;
   flex-direction: column;
   gap: 6px;
   flex-shrink: 0;
-  padding: 8px 10px;
+  padding: 8px 0 0;
   border-top: 1px solid var(--border, rgba(255, 255, 255, 0.1));
-  max-block-size: 176px;
+  max-block-size: 184px;
   overflow-y: auto;
 }
-.agent-auto-dock-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.agent-auto-dock-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 6px; padding: 2px 0 4px; }
 .agent-auto-dock-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-inline-size: 0;
+  white-space: nowrap;
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--agent-ink-muted, #8b94a5);
 }
-.agent-auto-dock-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.agent-auto-dock-actions { display: inline-flex; align-items: center; flex-wrap: nowrap; gap: 4px; flex-shrink: 0; }
 .agent-auto-dock-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .agent-auto-dock-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   padding: 4px 6px;
   border-radius: var(--radius-sm, 6px);
   border: 1px solid transparent;
@@ -50,16 +53,28 @@
 .agent-auto-dock-row-btn {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-inline-size: 0;
   background: none;
   border: 0;
-  padding: 2px;
+  padding: 2px 0;
   text-align: start;
   color: var(--ink, #f5f7fa);
   cursor: pointer;
 }
 .agent-auto-dock-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.agent-auto-dock-glyph {
+  inline-size: 18px;
+  block-size: 18px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  line-height: 1;
+  flex-shrink: 0;
+  border: 1px solid currentColor;
+}
 
 /* Popover quick-create menu */
 .agent-auto-create-menu {
@@ -94,7 +109,7 @@
   outline: 2px solid var(--accent, #67c8ff);
   outline-offset: -2px;
 }
-.agent-auto-menu-sub { margin: 0; font-size: 11.5px; color: var(--agent-ink-muted, #8b94a5); }
+.agent-auto-menu-sub { margin: 0; font-size: 11.5px; color: var(--agent-ink-muted, #8b94a5); line-height: 1.4; }
 
 /* Semantic StatePill tint pairs + non-color glyphs (ui_ux_automations_design.md §1.3) */
 .agent-auto-badge {
@@ -111,11 +126,11 @@
   flex-shrink: 0;
   border: 1px solid currentColor;
 }
-.agent-auto-badge[data-tone="ok"] { color: var(--active, #34d399); background: var(--active-soft, rgba(52, 211, 153, 0.13)); }
-.agent-auto-badge[data-tone="running"] { color: var(--accent, #67c8ff); background: var(--accent-soft, rgba(103, 200, 255, 0.12)); }
-.agent-auto-badge[data-tone="warn"] { color: var(--agent-warn-ink, #fbbf24); background: var(--agent-warn-bg, rgba(240, 180, 41, 0.13)); }
-.agent-auto-badge[data-tone="error"] { color: var(--error, #f87171); background: var(--error-soft, rgba(248, 113, 113, 0.14)); }
-.agent-auto-badge[data-tone="muted"] { color: #cbd5e1; background: rgba(203, 213, 225, 0.12); }
+:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="ok"] { color: var(--active, #34d399); background: var(--active-soft, rgba(52, 211, 153, 0.13)); }
+:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="running"] { color: var(--accent, #67c8ff); background: var(--accent-soft, rgba(103, 200, 255, 0.12)); }
+:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="warn"] { color: var(--agent-warn-ink, #fbbf24); background: var(--agent-warn-bg, rgba(240, 180, 41, 0.13)); }
+:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="error"] { color: var(--error, #f87171); background: var(--error-soft, rgba(248, 113, 113, 0.14)); }
+:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="muted"] { color: #cbd5e1; background: rgba(203, 213, 225, 0.12); }
 
 /* Inline transcript <automation-card> */
 .agent-auto-inline-card {
@@ -126,66 +141,63 @@
   border-radius: var(--radius-md, 10px);
   border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.2));
   background: var(--bg-card, #14171d);
+  container: automation-card / inline-size;
 }
-.agent-auto-inline-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.agent-auto-inline-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.agent-auto-inline-actions button {
-  min-inline-size: 112px;
-  min-block-size: var(--agent-target-min, 28px);
-  justify-content: center;
-  font-variant-numeric: tabular-nums;
-}
+.agent-auto-inline-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 8px; min-inline-size: 0; }
+.agent-auto-inline-head > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-inline-size: 0; }
+.agent-auto-inline-actions { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; }
+.agent-auto-inline-actions button { min-inline-size: 0; flex: 0 1 auto; white-space: nowrap; min-block-size: var(--agent-control-h, 28px); justify-content: center; font-variant-numeric: tabular-nums; }
 
 /* Dry-Run / Historical Run session banner */
 .agent-auto-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-wrap: nowrap;
+  gap: 10px;
+  margin: 10px 14px 0;
   padding: 8px 12px;
   border-radius: var(--radius-sm, 6px);
   border: 1px solid rgba(251, 191, 36, 0.42);
   background: var(--agent-warn-bg, rgba(240, 180, 41, 0.13));
   color: var(--ink, #f5f7fa);
   font-size: 12px;
-  margin-block-end: 8px;
 }
+.agent-auto-banner > span { flex: 1 1 auto; min-inline-size: 0; }
+.agent-auto-banner > button { flex-shrink: 0; white-space: nowrap; }
 
-/* Slide-Over Drawer Views (padded via .agent-drawer-sheet from agent-cards.css) */
-dialog#agent-automations-dialog { box-sizing: border-box; inline-size: min(460px, 94vw); }
-.agent-auto-view {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  flex: 1 1 auto;
-  min-inline-size: 0;
-  padding-block-end: 16px;
-}
-dialog#agent-automations-dialog[open] .agent-auto-view[data-active="true"] { view-transition-name: agent-automations-panel; }
-dialog#agent-automations-dialog .agent-auto-view { view-transition-name: none; }
-
-.agent-auto-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
+/* Slide-Over Drawer Shell */
+dialog#agent-automations-dialog { box-sizing: border-box; inline-size: min(480px, 94vw); }
+dialog#agent-automations-dialog .agent-drawer-head {
+  flex-wrap: nowrap;
   gap: 8px;
+  padding-block-end: 10px;
+  border-block-end: 1px solid var(--border, rgba(255, 255, 255, 0.08));
 }
-.agent-auto-toolbar > search { flex: 1 1 140px; min-inline-size: 0; }
-.agent-auto-toolbar > search > input { inline-size: 100%; }
-.agent-auto-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+dialog#agent-automations-dialog .agent-drawer-title { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+dialog#agent-automations-dialog .agent-row-actions { flex-wrap: nowrap; gap: 6px; }
+dialog#agent-automations-dialog .btn { white-space: nowrap; }
+dialog#agent-automations-dialog .btn-danger { color: #fca5a5; }
+dialog#agent-automations-dialog .agent-drawer-foot { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+dialog#agent-automations-dialog .agent-drawer-foot > .agent-row-actions { justify-content: flex-end; flex-wrap: nowrap; }
+
+.agent-auto-view { display: flex; flex-direction: column; gap: 12px; flex: 1 1 auto; min-inline-size: 0; padding-block-end: 16px; }
+@media (prefers-reduced-motion: no-preference) {
+  dialog#agent-automations-dialog[open] .agent-auto-view[data-active="true"] { animation: agent-auto-enter 140ms ease both; }
+}
+@keyframes agent-auto-enter { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: translateX(0); } }
+
+/* View A — 2-row filter bar: full-width search + single-line filter chips */
+.agent-auto-filter-bar { display: flex; flex-direction: column; gap: 8px; min-inline-size: 0; }
+.agent-auto-filter-bar > search { display: block; inline-size: 100%; min-inline-size: 0; }
+.agent-auto-filter-bar > search > input { inline-size: 100%; box-sizing: border-box; }
+.agent-auto-chips { display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+.agent-auto-summary { margin: 0; font-size: 11.5px; color: var(--agent-ink-muted, #8b94a5); font-variant-numeric: tabular-nums; }
 
 #agent-root .agent-auto-filter-chip {
   min-block-size: 24px;
   block-size: 24px;
-  padding: 2px 9px;
+  padding: 2px 10px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
@@ -194,19 +206,16 @@ dialog#agent-automations-dialog .agent-auto-view { view-transition-name: none; }
   color: var(--ink, #f5f7fa);
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 #agent-root .agent-auto-filter-chip:hover { border-color: rgba(255, 255, 255, 0.4); background: rgba(255, 255, 255, 0.05); }
-#agent-root .agent-auto-filter-chip[aria-pressed="true"] {
-  border-color: var(--accent, #67c8ff);
-  background: var(--accent-soft, rgba(103, 200, 255, 0.12));
-  color: var(--accent, #67c8ff);
-}
+#agent-root .agent-auto-filter-chip[aria-pressed="true"] { border-color: var(--accent, #67c8ff); background: var(--accent-soft, rgba(103, 200, 255, 0.12)); color: var(--accent, #67c8ff); }
 @media (pointer: coarse) {
   #agent-root .agent-auto-filter-chip { min-block-size: 36px; block-size: auto; padding: 4px 12px; }
 }
 
-/* Cards & Metadata */
-.agent-auto-cards { display: flex; flex-direction: column; gap: 8px; }
+/* Cards & Metadata — single-line headers and non-wrapping meta row */
+.agent-auto-cards { display: flex; flex-direction: column; gap: 8px; min-inline-size: 0; }
 .agent-auto-card {
   container: automation-card / inline-size;
   display: flex;
@@ -216,35 +225,39 @@ dialog#agent-automations-dialog .agent-auto-view { view-transition-name: none; }
   border-radius: var(--radius-md, 10px);
   border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
   background: var(--bg-card, #14171d);
+  min-inline-size: 0;
 }
-.agent-auto-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
+.agent-auto-card-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 8px; min-inline-size: 0; }
+.agent-auto-card-head > .agent-auto-row-focus { flex: 1 1 auto; min-inline-size: 0; overflow: hidden; }
+.agent-auto-card-head > .agent-auto-row-focus > strong,
+.agent-auto-card-head > code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-inline-size: 0; flex: 1 1 auto; }
 .agent-auto-card-meta {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 6px 10px;
+  gap: 8px;
   font-size: 11.5px;
   color: var(--agent-ink-muted, #8b94a5);
   font-variant-numeric: tabular-nums;
   min-inline-size: 0;
 }
-.agent-auto-path { display: block; max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-auto-card-meta > span:not(.agent-auto-path) { flex-shrink: 0; white-space: nowrap; }
+.agent-auto-path { flex: 1 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @container automation-card (max-width: 340px) {
   .agent-auto-inline-actions { flex-direction: column; align-items: stretch; }
 }
 
-/* Inspector sections & 2x2 balanced pipeline */
+/* View B — 2-row inspector nav & uniform 3-column action bar */
+.agent-auto-insp-nav { display: flex; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 8px; }
+.agent-auto-insp-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.agent-auto-insp-actions > .btn { justify-content: center; }
+
 .agent-auto-section {
   border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
   border-radius: var(--radius-md, 10px);
   padding: 10px 12px;
   background: rgba(255, 255, 255, 0.015);
+  min-inline-size: 0;
 }
 .agent-auto-section > summary {
   cursor: pointer;
@@ -266,7 +279,8 @@ dialog#agent-automations-dialog .agent-auto-view { view-transition-name: none; }
 .agent-auto-step {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  align-items: flex-start;
+  gap: 6px;
   padding: 8px 10px;
   border-radius: var(--radius-sm, 6px);
   border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
@@ -274,12 +288,14 @@ dialog#agent-automations-dialog .agent-auto-view { view-transition-name: none; }
   font-size: 11.5px;
   min-inline-size: 0;
 }
+.agent-auto-step > .agent-auto-badge { align-self: flex-start; }
 
-/* Webhook URL & HMAC snippet wrapping */
-.agent-copy-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-inline-size: 0; }
-.agent-copy-wrap > code {
-  flex: 1 1 100%;
-  min-inline-size: 0;
+/* Webhook box & code blocks */
+.agent-auto-webhook-box { display: flex; flex-direction: column; gap: 8px; min-inline-size: 0; }
+.agent-auto-url-box {
+  display: block;
+  inline-size: 100%;
+  box-sizing: border-box;
   overflow-wrap: anywhere;
   padding: 6px 8px;
   border-radius: var(--radius-sm, 6px);
@@ -300,14 +316,19 @@ dialog#agent-automations-dialog .agent-auto-view { view-transition-name: none; }
   white-space: pre-wrap;
 }
 
-/* Form, Error Alert, Auto-Pause & Dirty Confirm */
+/* View C — full-width aligned form fields, 1-line input row, symmetric 5-col trigger bar */
 .agent-auto-form-grid { display: flex; flex-direction: column; gap: 10px; min-inline-size: 0; }
-.agent-auto-field-stack { display: flex; flex-direction: column; gap: 4px; }
+.agent-auto-field-stack { display: flex; flex-direction: column; gap: 4px; min-inline-size: 0; }
+.agent-auto-input-row { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; min-inline-size: 0; }
+.agent-auto-input-row > input { flex: 1 1 auto; min-inline-size: 0; inline-size: auto; }
+.agent-auto-input-row > .btn { flex-shrink: 0; white-space: nowrap; }
 .agent-auto-form-grid input[type="text"],
 .agent-auto-form-grid input[type="number"],
 .agent-auto-form-grid select,
-.agent-auto-form-grid textarea { inline-size: 100%; max-inline-size: 420px; }
+.agent-auto-form-grid textarea { inline-size: 100%; box-sizing: border-box; }
 .agent-auto-form-grid label { display: flex; flex-direction: column; gap: 4px; }
+.agent-auto-form-grid .agent-segmented { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); inline-size: 100%; box-sizing: border-box; }
+.agent-auto-form-grid .agent-segmented-opt { min-inline-size: 0; padding: 3px 4px; font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
 
 .agent-auto-error-box,
 .agent-auto-pause-banner {
@@ -323,7 +344,7 @@ dialog#agent-automations-dialog .agent-auto-view { view-transition-name: none; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
   padding: 8px 10px;
   border-radius: var(--radius-sm, 6px);
@@ -331,6 +352,7 @@ dialog#agent-automations-dialog .agent-auto-view { view-transition-name: none; }
   background: var(--agent-warn-bg, rgba(240, 180, 41, 0.13));
   font-size: 12px;
 }
+.agent-auto-dirty-bar > span { flex: 1 1 auto; min-inline-size: 0; }
 .agent-auto-meta-kv { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; font-size: 12px; align-items: baseline; }
 .agent-auto-meta-kv > span:nth-child(odd) { color: var(--agent-ink-muted, #8b94a5); }
 
@@ -338,14 +360,12 @@ dialog#agent-automations-dialog .agent-auto-view { view-transition-name: none; }
 #agent-root .agent-auto-filter-chip:focus-visible,
 .agent-auto-dock-row-btn:focus-visible { outline: 2px solid var(--accent, #67c8ff); outline-offset: 2px; }
 
-/* Improve danger button contrast inside Automations drawer */
-dialog#agent-automations-dialog .btn-danger { color: #fca5a5; }
-
 @media (forced-colors: active) {
   .agent-auto-card,
   .agent-auto-inline-card,
   .agent-auto-section,
   .agent-auto-badge,
+  .agent-auto-dock-glyph,
   .agent-auto-banner,
   .agent-auto-pause-banner,
   .agent-auto-error-box { border: 1px solid CanvasText; }

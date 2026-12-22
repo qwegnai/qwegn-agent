@@ -120,10 +120,11 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
     { className: "agent-auto-view", dataset: { view: "inspector", active: "false" }, hidden: true },
     h(
       "div",
-      { className: "agent-auto-toolbar" },
+      { className: "agent-auto-insp-nav" },
       h("button", { type: "button", className: "btn btn-sm", text: "← Back", on: { click: () => onBack?.() } }),
-      h("div", { className: "agent-row-actions" }, dryRunBtn, runNowBtn, enableBtn, editBtn, deleteBtn)
+      h("div", { className: "agent-row-actions" }, editBtn, deleteBtn)
     ),
+    h("div", { className: "agent-auto-insp-actions" }, dryRunBtn, runNowBtn, enableBtn),
     pauseBanner,
     headerMeta,
     trigDetails,
@@ -169,19 +170,27 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
       trigNodes.push(
         h(
           "div",
-          { className: "agent-copy-wrap" },
-          h("code", { className: "mono", text: url }),
-          h("button", { type: "button", className: "btn btn-sm", text: "Copy URL", on: { click: () => navigator.clipboard?.writeText(url).then(() => bridge?.showToast?.("Webhook URL copied.", false)) } }),
-          h("button", {
-            type: "button",
-            className: "btn btn-sm",
-            text: "Rotate Secret",
-            on: { click: async () => { await api.rotateWebhookSecret(current.id); bridge?.showToast?.("Webhook secret rotated.", false); await load(current.id); } },
-          })
-        ),
-        secret ? h("p", { className: "agent-auto-menu-sub mono", text: `HMAC secret: ${secret.slice(0, 12)}… (gen ${current.webhook_secret_gen})` }) : null,
-        h("pre", { className: "agent-auto-code-snippet mono", text: snippet }),
-        h("button", { type: "button", className: "btn btn-sm", text: "Copy HMAC Snippet", on: { click: () => navigator.clipboard?.writeText(snippet).then(() => bridge?.showToast?.("HMAC snippet copied.", false)) } })
+          { className: "agent-auto-webhook-box" },
+          h("code", { className: "mono agent-auto-url-box", text: url }),
+          h(
+            "div",
+            { className: "agent-row-actions" },
+            h("button", { type: "button", className: "btn btn-sm", text: "Copy URL", on: { click: () => navigator.clipboard?.writeText(url).then(() => bridge?.showToast?.("Webhook URL copied.", false)) } }),
+            h("button", {
+              type: "button",
+              className: "btn btn-sm",
+              text: "Rotate Secret",
+              on: { click: async () => { await api.rotateWebhookSecret(current.id); bridge?.showToast?.("Webhook secret rotated.", false); await load(current.id); } },
+            })
+          ),
+          secret ? h("p", { className: "agent-auto-menu-sub mono", text: `HMAC secret: ${secret.slice(0, 12)}… (gen ${current.webhook_secret_gen})` }) : null,
+          h("pre", { className: "agent-auto-code-snippet mono", text: snippet }),
+          h(
+            "div",
+            { className: "agent-row-actions" },
+            h("button", { type: "button", className: "btn btn-sm", text: "Copy HMAC Snippet", on: { click: () => navigator.clipboard?.writeText(snippet).then(() => bridge?.showToast?.("HMAC snippet copied.", false)) } })
+          )
+        )
       );
     }
     replaceContent(triggerBody, trigNodes);
@@ -209,7 +218,7 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
         return h(
           "div",
           { className: "agent-auto-card" },
-          h("div", { className: "agent-auto-card-head" }, h("code", { className: "mono", text: g.pattern }), h("span", { className: "agent-auto-badge", dataset: { tone: g.status === "active" ? "ok" : "warn" }, text: g.status })),
+          h("div", { className: "agent-auto-card-head" }, h("code", { className: "mono", title: g.pattern || "", text: g.pattern }), h("span", { className: "agent-auto-badge", dataset: { tone: g.status === "active" ? "ok" : "warn" }, text: g.status })),
           h("div", { className: "agent-auto-card-meta" }, h("span", { text: g.blast_radius || g.tool_name }), h("span", { text: g.harvested_from })),
           h("div", { className: "agent-row-actions" }, actions)
         );

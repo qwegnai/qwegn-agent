@@ -181,8 +181,7 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
     h(
       "div",
       { className: "agent-status-controls" },
-      h("label", { for: "agent-mode-select", className: "agent-field-label", text: "Mode" }),
-      modeSelect,
+      h("span", { className: "agent-mode-control" }, h("label", { for: "agent-mode-select", className: "agent-field-label", text: "Mode" }), modeSelect),
       autoDiskBadge,
       automationsBtn,
       settingsBtn,

@@ -183,7 +183,7 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
       "div",
       { className: "agent-auto-form-grid" },
       h("label", null, h("span", { className: "agent-field-label", text: "Name" }), nameInput),
-      h("div", { className: "agent-auto-field-stack" }, h("span", { className: "agent-field-label", text: "Workspace" }), h("div", { className: "agent-copy-wrap" }, wsInput, pickBtn)),
+      h("div", { className: "agent-auto-field-stack" }, h("span", { className: "agent-field-label", text: "Workspace" }), h("div", { className: "agent-auto-input-row" }, wsInput, pickBtn)),
       h("div", { className: "agent-auto-field-stack" }, trigLabel, trigSeg.groupEl),
       h("label", null, h("span", { className: "agent-field-label", text: "Trigger Config (JSON)" }), cfgInput),
       h("label", null, h("span", { className: "agent-field-label", text: "Preflight Script (optional)" }), preflightInput),
