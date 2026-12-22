@@ -266,7 +266,7 @@ func TestNewSettingsFieldsAndEnvMasking(t *testing.T) {
 		t.Fatalf("valid new ergonomic settings failed: %v", err)
 	}
 	masked := e.MaskedShellEnvVars()
-	if len(masked) != 1 || masked[0].Key != "MY_APP_TOKEN" || !masked[0].Set || masked[0].Length != len("super-secret") {
+	if len(masked) != 1 || masked[0].Key != "MY_APP_TOKEN" || !masked[0].Set {
 		t.Fatalf("unexpected masked env vars: %+v", masked)
 	}
 

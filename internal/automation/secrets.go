@@ -2,18 +2,17 @@ package automation
 
 import (
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
 )
 
 const (
@@ -44,7 +43,7 @@ func newWebhookAuth(dataDir string, nowFn func() time.Time) (*webhookAuth, error
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
-	key, err := loadOrCreateMasterKey(filepath.Join(dataDir, webhookMasterKeyFile))
+	key, err := config.LoadOrCreateMasterKey(filepath.Join(dataDir, webhookMasterKeyFile))
 	if err != nil {
 		return nil, err
 	}
@@ -54,44 +53,6 @@ func newWebhookAuth(dataDir string, nowFn func() time.Time) (*webhookAuth, error
 		replay:    make(map[string]time.Time),
 		buckets:   make(map[string]*tokenBucket),
 	}, nil
-}
-
-func loadOrCreateMasterKey(keyPath string) ([]byte, error) {
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
-		return nil, fmt.Errorf("automation: mkdir key dir: %w", err)
-	}
-	//nolint:gosec // G304: daemon-owned webhook_master.key inside canonical dataDir.
-	if raw, err := os.ReadFile(keyPath); err == nil {
-		decoded, decErr := base64.RawURLEncoding.DecodeString(strings.TrimSpace(string(raw)))
-		if decErr == nil && len(decoded) == 32 {
-			return decoded, nil
-		}
-		return nil, errors.New("automation: existing webhook_master.key is malformed")
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("automation: read webhook_master.key: %w", err)
-	}
-
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		return nil, fmt.Errorf("automation: generate webhook master key: %w", err)
-	}
-	encoded := []byte(base64.RawURLEncoding.EncodeToString(key) + "\n")
-	//nolint:gosec // G304: daemon-owned webhook_master.key created atomically 0600 inside dataDir.
-	f, err := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return loadOrCreateMasterKey(keyPath)
-		}
-		return nil, fmt.Errorf("automation: create webhook_master.key: %w", err)
-	}
-	if _, err := f.Write(encoded); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("automation: write webhook_master.key: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return nil, fmt.Errorf("automation: close webhook_master.key: %w", err)
-	}
-	return key, nil
 }
 
 // deriveSecret deterministically derives whsec_<base64url> for (automationID, secretGen).

@@ -106,14 +106,13 @@ type ErgonomicSettings struct {
 	ShellEnvVars             map[string]string `json:"shell_env_vars"`
 }
 
-// MaskedShellEnvVar exposes metadata for a stored global env var without leaking its value.
+// MaskedShellEnvVar exposes key presence metadata for a stored global env var without leaking its value or length.
 type MaskedShellEnvVar struct {
-	Key    string `json:"key"`
-	Set    bool   `json:"set"`
-	Length int    `json:"length"`
+	Key string `json:"key"`
+	Set bool   `json:"set"`
 }
 
-// MaskedShellEnvVars returns sorted key metadata for ShellEnvVars with zero plaintext values.
+// MaskedShellEnvVars returns sorted key metadata for ShellEnvVars with zero plaintext values or byte lengths.
 func (e ErgonomicSettings) MaskedShellEnvVars() []MaskedShellEnvVar {
 	if len(e.ShellEnvVars) == 0 {
 		return []MaskedShellEnvVar{}
@@ -126,9 +125,8 @@ func (e ErgonomicSettings) MaskedShellEnvVars() []MaskedShellEnvVar {
 	out := make([]MaskedShellEnvVar, 0, len(keys))
 	for _, k := range keys {
 		out = append(out, MaskedShellEnvVar{
-			Key:    k,
-			Set:    true,
-			Length: len(e.ShellEnvVars[k]),
+			Key: k,
+			Set: true,
 		})
 	}
 	return out
@@ -143,24 +141,25 @@ type ToolRules struct {
 
 // LockedSettings holds security-sensitive policy keys editable only on disk or CLI.
 type LockedSettings struct {
-	EngineURL               string    `json:"engine_url"`
-	AllowAutoMode           bool      `json:"allow_auto_mode"`
-	AllowUnsandboxedExec    bool      `json:"allow_unsandboxed_exec"`
-	AllowFullAccess         bool      `json:"allow_full_access"`
-	ShellEnvAllowlist       []string  `json:"shell_env_allowlist"`
-	ToolRules               ToolRules `json:"tool_rules"`
-	AllowedWorkspaceRoots   []string  `json:"allowed_workspace_roots"`
-	SandboxExtraReadPaths   []string  `json:"sandbox_extra_read_paths"`
-	SandboxExtraWritePaths  []string  `json:"sandbox_extra_write_paths"`
-	ApprovalTTLSeconds      int       `json:"approval_ttl_seconds"`
-	AllowWebTools           bool      `json:"allow_web_tools"`
-	AllowBackgroundLoopback bool      `json:"allow_loopback_background"`
-	WebSearchEndpoint       string    `json:"web_search_endpoint"`
-	WebDomainAllowlist      []string  `json:"web_domain_allowlist"`
-	WebDomainDenylist       []string  `json:"web_domain_denylist"`
-	BrowserURLAllowlist     []string  `json:"browser_url_allowlist"`
-	BrowserURLDenylist      []string  `json:"browser_url_denylist"`
-	MaxDownloadBytes        int64     `json:"max_download_bytes"`
+	EngineURL                 string    `json:"engine_url"`
+	AllowAutoMode             bool      `json:"allow_auto_mode"`
+	AllowUnsandboxedExec      bool      `json:"allow_unsandboxed_exec"`
+	AllowFullAccess           bool      `json:"allow_full_access"`
+	AllowUnattendedEnvSecrets bool      `json:"allow_unattended_env_secrets"`
+	ShellEnvAllowlist         []string  `json:"shell_env_allowlist"`
+	ToolRules                 ToolRules `json:"tool_rules"`
+	AllowedWorkspaceRoots     []string  `json:"allowed_workspace_roots"`
+	SandboxExtraReadPaths     []string  `json:"sandbox_extra_read_paths"`
+	SandboxExtraWritePaths    []string  `json:"sandbox_extra_write_paths"`
+	ApprovalTTLSeconds        int       `json:"approval_ttl_seconds"`
+	AllowWebTools             bool      `json:"allow_web_tools"`
+	AllowBackgroundLoopback   bool      `json:"allow_loopback_background"`
+	WebSearchEndpoint         string    `json:"web_search_endpoint"`
+	WebDomainAllowlist        []string  `json:"web_domain_allowlist"`
+	WebDomainDenylist         []string  `json:"web_domain_denylist"`
+	BrowserURLAllowlist       []string  `json:"browser_url_allowlist"`
+	BrowserURLDenylist        []string  `json:"browser_url_denylist"`
+	MaxDownloadBytes          int64     `json:"max_download_bytes"`
 }
 
 // Settings represents the full GET /v1/agent/settings payload and on-disk settings.json.
@@ -233,6 +232,7 @@ func LockedKeys() []string {
 		"engine_url",
 		"allow_auto_mode",
 		"allow_unsandboxed_exec",
+		"allow_unattended_env_secrets",
 		"shell_env_allowlist",
 		"tool_rules",
 		"allowed_workspace_roots",
@@ -557,25 +557,7 @@ func IsAllowedEnvKey(key string) bool {
 			return false
 		}
 	}
-	if strings.HasPrefix(key, "DYLD_") || strings.HasPrefix(key, "LD_") {
-		return false
-	}
-	return !isForbiddenEnvKey(key)
-}
-
-func isForbiddenEnvKey(key string) bool {
-	switch key {
-	case "QWG_API_KEY", "QWG_AGENT_TOKEN", "BASH_ENV", "ENV", "ZDOTDIR", "IFS",
-		"HOME", "PATH", "TMPDIR", "GOCACHE", "GOPATH", "GOMODCACHE",
-		"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT",
-		"PYTHONDONTWRITEBYTECODE", "NO_COLOR", "TERM", "LC_ALL", "LANG",
-		"GOFLAGS", "DEVELOPER_DIR", "SDKROOT",
-		"EXA_API_KEY", "TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "SEARXNG_URL":
-		return true
-	default:
-		return false
-	}
+	return !IsForbiddenSecretEnvKey(key)
 }
 
 func isValidReasoningEffort(effort string) bool {

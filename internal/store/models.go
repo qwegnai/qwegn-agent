@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 6
+const CurrentSchemaVersion = 7
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
@@ -31,6 +31,12 @@ var (
 	ErrAutomationSpecChanged = errors.New("store: automation spec changed since review")
 	// ErrAutomationRateLimited reports that an automation exceeded max_runs_per_hour.
 	ErrAutomationRateLimited = errors.New("store: automation hourly run limit exceeded")
+	// ErrSecretRequestExpired reports that a secret_request expired before resolution.
+	ErrSecretRequestExpired = errors.New("store: secret request expired")
+	// ErrSecretRequestAlreadyResolved reports that a secret_request was already resolved.
+	ErrSecretRequestAlreadyResolved = errors.New("store: secret request already resolved")
+	// ErrSecretRequestPending reports another pending secret_request already exists for the session.
+	ErrSecretRequestPending = errors.New("store: another secret request is already pending for this session")
 )
 
 // SessionOrigin enumerates valid sessions.origin values.
@@ -539,6 +545,7 @@ type RecoveryReport struct {
 	FailedAutomationSteps   int
 	ExpiredApprovals        int
 	ExpiredQuestions        int
+	ExpiredSecretRequests   int
 	ResetSessions           int
 }
 
@@ -577,39 +584,41 @@ const (
 
 // Automation maps 1:1 to the automations SQLite table.
 type Automation struct {
-	ID                     string                `json:"id"`
-	Name                   string                `json:"name"`
-	Description            string                `json:"description"`
-	Enabled                bool                  `json:"enabled"`
-	ProjectID              *string               `json:"project_id,omitempty"`
-	WorkspacePath          string                `json:"workspace_path"`
-	TriggerType            AutomationTriggerType `json:"trigger_type"`
-	TriggerConfigJSON      string                `json:"trigger_config_json"`
-	Prompt                 string                `json:"prompt"`
-	SessionMode            string                `json:"session_mode"` // "ephemeral" | "reuse"
-	ReuseSessionID         *string               `json:"reuse_session_id,omitempty"`
-	PolicyMode             config.ApprovalMode   `json:"policy_mode"`     // "read-only" | "sandbox-auto"
-	ExecutionScope         string                `json:"execution_scope"` // "sandbox"
-	ModelID                *string               `json:"model_id,omitempty"`
-	ReasoningEffort        *string               `json:"reasoning_effort,omitempty"`
-	PreflightScript        string                `json:"preflight_script"`
-	NoAgent                bool                  `json:"no_agent"`
-	CheckpointGit          bool                  `json:"checkpoint_git"`
-	AllowUnscreenedWebhook bool                  `json:"allow_unscreened_webhook"`
-	IdleTimeoutSec         int                   `json:"idle_timeout_sec"`
-	RetentionRuns          int                   `json:"retention_runs"`
-	MaxRunsPerHour         int                   `json:"max_runs_per_hour"`
-	NotifyPolicy           string                `json:"notify_policy"` // "always" | "on_error" | "never"
-	AllowOnBattery         bool                  `json:"allow_on_battery"`
-	WebhookSlug            *string               `json:"webhook_slug,omitempty"`
-	WebhookSecretGen       int                   `json:"webhook_secret_gen"`
-	SpecSHA256             string                `json:"spec_sha256"`
-	ConsecutiveFailures    int                   `json:"consecutive_failures"`
-	AutoPausedReason       *string               `json:"auto_paused_reason,omitempty"`
-	Revision               int                   `json:"revision"`
-	CreatedAt              time.Time             `json:"created_at"`
-	UpdatedAt              time.Time             `json:"updated_at"`
-	DeletedAt              *time.Time            `json:"deleted_at,omitempty"`
+	ID                     string                  `json:"id"`
+	Name                   string                  `json:"name"`
+	Description            string                  `json:"description"`
+	Enabled                bool                    `json:"enabled"`
+	ProjectID              *string                 `json:"project_id,omitempty"`
+	WorkspacePath          string                  `json:"workspace_path"`
+	TriggerType            AutomationTriggerType   `json:"trigger_type"`
+	TriggerConfigJSON      string                  `json:"trigger_config_json"`
+	Prompt                 string                  `json:"prompt"`
+	SessionMode            string                  `json:"session_mode"` // "ephemeral" | "reuse"
+	ReuseSessionID         *string                 `json:"reuse_session_id,omitempty"`
+	PolicyMode             config.ApprovalMode     `json:"policy_mode"`     // "read-only" | "sandbox-auto"
+	ExecutionScope         string                  `json:"execution_scope"` // "sandbox"
+	ModelID                *string                 `json:"model_id,omitempty"`
+	ReasoningEffort        *string                 `json:"reasoning_effort,omitempty"`
+	PreflightScript        string                  `json:"preflight_script"`
+	NoAgent                bool                    `json:"no_agent"`
+	CheckpointGit          bool                    `json:"checkpoint_git"`
+	AllowUnscreenedWebhook bool                    `json:"allow_unscreened_webhook"`
+	SecretBindingsJSON     string                  `json:"secret_bindings_json"`
+	SecretBindingsSnapshot []SecretBindingSnapshot `json:"secret_bindings_snapshot,omitempty"`
+	IdleTimeoutSec         int                     `json:"idle_timeout_sec"`
+	RetentionRuns          int                     `json:"retention_runs"`
+	MaxRunsPerHour         int                     `json:"max_runs_per_hour"`
+	NotifyPolicy           string                  `json:"notify_policy"` // "always" | "on_error" | "never"
+	AllowOnBattery         bool                    `json:"allow_on_battery"`
+	WebhookSlug            *string                 `json:"webhook_slug,omitempty"`
+	WebhookSecretGen       int                     `json:"webhook_secret_gen"`
+	SpecSHA256             string                  `json:"spec_sha256"`
+	ConsecutiveFailures    int                     `json:"consecutive_failures"`
+	AutoPausedReason       *string                 `json:"auto_paused_reason,omitempty"`
+	Revision               int                     `json:"revision"`
+	CreatedAt              time.Time               `json:"created_at"`
+	UpdatedAt              time.Time               `json:"updated_at"`
+	DeletedAt              *time.Time              `json:"deleted_at,omitempty"`
 }
 
 // AutomationPatch holds partial updates applied by UpdateAutomation.
@@ -634,6 +643,7 @@ type AutomationPatch struct {
 	NoAgent                *bool
 	CheckpointGit          *bool
 	AllowUnscreenedWebhook *bool
+	SecretBindingsJSON     *string
 	IdleTimeoutSec         *int
 	RetentionRuns          *int
 	MaxRunsPerHour         *int
@@ -653,6 +663,74 @@ type AutomationGrant struct {
 	Status        string    `json:"status"`         // "active" | "candidate"
 	HarvestedFrom string    `json:"harvested_from"` // "dry_run_session" | "dry_run_once" | "user_manual"
 	CreatedAt     time.Time `json:"created_at"`
+}
+
+// SecretBindingSnapshot captures immutable secret posture hashed into automations.spec_sha256.
+type SecretBindingSnapshot struct {
+	Name         string   `json:"name"`
+	SecretID     string   `json:"secret_id,omitempty"`
+	ExposureMode string   `json:"exposure_mode,omitempty"`
+	AllowedHosts []string `json:"allowed_hosts,omitempty"`
+	AllowedBins  []string `json:"allowed_bins,omitempty"`
+}
+
+// SecretRequestStatus enumerates valid secret_requests.status values.
+type SecretRequestStatus string
+
+const (
+	SecretRequestPending        SecretRequestStatus = "pending"
+	SecretRequestGrantedOnce    SecretRequestStatus = "granted_once"
+	SecretRequestGrantedSession SecretRequestStatus = "granted_session"
+	SecretRequestDenied         SecretRequestStatus = "denied"
+	SecretRequestExpired        SecretRequestStatus = "expired"
+)
+
+// VaultSecret maps 1:1 to the vault_secrets SQLite table.
+type VaultSecret struct {
+	ID            string     `json:"id"`
+	Name          string     `json:"name"`
+	Description   string     `json:"description"`
+	ExposureMode  string     `json:"exposure_mode"` // "http" | "pipe_fd" | "env"
+	Scope         string     `json:"scope"`         // "global" | "workspace"
+	WorkspacePath string     `json:"workspace_path"`
+	AllowedHosts  []string   `json:"allowed_hosts"`
+	AllowedBins   []string   `json:"allowed_bins"`
+	HeaderName    string     `json:"header_name"`
+	HeaderFormat  string     `json:"header_format"`
+	Ciphertext    []byte     `json:"-"`
+	Nonce         []byte     `json:"-"`
+	KeyVersion    int        `json:"key_version"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+	LastUsedAt    *time.Time `json:"last_used_at,omitempty"`
+}
+
+// SecretRequest maps 1:1 to the secret_requests SQLite table.
+type SecretRequest struct {
+	ID           string              `json:"id"`
+	SessionID    string              `json:"session_id"`
+	ToolRunID    string              `json:"tool_run_id"`
+	SecretName   string              `json:"secret_name"`
+	ExposureMode string              `json:"exposure_mode"`
+	TargetHint   string              `json:"target_hint"`
+	Reason       string              `json:"reason"`
+	Status       SecretRequestStatus `json:"status"`
+	CreatedAt    time.Time           `json:"created_at"`
+	ExpiresAt    time.Time           `json:"expires_at"`
+	ResolvedAt   *time.Time          `json:"resolved_at,omitempty"`
+}
+
+// VaultAuditEntry maps 1:1 to the vault_audit_log SQLite table.
+type VaultAuditEntry struct {
+	ID         string    `json:"id"`
+	SecretID   *string   `json:"secret_id,omitempty"`
+	SecretName string    `json:"secret_name"`
+	ActorKind  string    `json:"actor_kind"` // "user" | "session" | "automation" | "mcp"
+	ActorID    string    `json:"actor_id"`
+	Action     string    `json:"action"`
+	Target     string    `json:"target"`
+	Reason     string    `json:"reason"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // SchedulerJob maps 1:1 to the scheduler_jobs SQLite table.

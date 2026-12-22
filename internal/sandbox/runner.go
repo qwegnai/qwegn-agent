@@ -34,7 +34,9 @@ const (
 // ShellRequest configures one /bin/sh -c -- command execution (sandboxed by default).
 type ShellRequest struct {
 	Command                string
-	Cwd                    string // Optional working directory inside WorkspaceRoot (run_shell cwd parameter); empty means WorkspaceRoot.
+	DirectExec             []string   // Optional direct argv (no /bin/sh -c -- wrapper); used for pipe_fd isolation.
+	ExtraFiles             []*os.File // Optional inherited FDs (FD 3+); RunShell closes parent handles after Start/error.
+	Cwd                    string     // Optional working directory inside WorkspaceRoot (run_shell cwd parameter); empty means WorkspaceRoot.
 	WorkspaceRoot          string
 	ScratchEnvDir          string
 	AgentDataDir           string
@@ -146,10 +148,13 @@ func (r *SeatbeltRunner) RenderProfile(opts ProfileOptions) (string, error) {
 	return vp.profileText, nil
 }
 
-// RunShell executes req.Command via /usr/bin/sandbox-exec -p <sbpl> ... /bin/sh -c -- <cmd>.
+// RunShell executes req.Command via /usr/bin/sandbox-exec -p <sbpl> ... /bin/sh -c -- <cmd>,
+// or req.DirectExec directly inside Seatbelt when non-empty (no shell wrapper).
+// Ownership of every non-nil *os.File in req.ExtraFiles transfers to RunShell.
 func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellResult, error) {
-	if req.Command == "" {
-		return ShellResult{}, errors.New("sandbox: command must not be empty")
+	defer closeExtraFiles(&req.ExtraFiles)
+	if req.Command == "" && len(req.DirectExec) == 0 {
+		return ShellResult{}, errors.New("sandbox: command or direct exec must not be empty")
 	}
 	vp, err := validateProfileOptions(ProfileOptions{
 		WorkspaceRoot:          req.WorkspaceRoot,
@@ -176,13 +181,9 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var cmd *exec.Cmd
-	if req.HostExec {
-		//nolint:gosec // G204: HostExec is reachable only after live Decision Model approval or explicit user approval, with AST red-lines enforced.
-		cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", "--", req.Command)
-	} else {
-		//nolint:gosec // G204: sandboxExecPath is fixed to /usr/bin/sandbox-exec and command runs inside Seatbelt.
-		cmd = exec.CommandContext(runCtx, r.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
+	cmd, err := r.buildExecCmd(runCtx, vp, req)
+	if err != nil {
+		return ShellResult{}, err
 	}
 	cmdDir := vp.workspace
 	if req.Cwd != "" {
@@ -194,6 +195,9 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 	}
 	cmd.Dir = cmdDir
 	cmd.Env = buildCommandEnv(runCtx, vp, req.HostExec, req.FullAccessEnv, req.EnvAllowlist, req.EnvVars, r.hostEnv)
+	if len(req.ExtraFiles) > 0 {
+		cmd.ExtraFiles = append([]*os.File(nil), req.ExtraFiles...)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Delegate process-group termination to terminateProcessGroup (SIGTERM -> killGrace -> SIGKILL on -pgid).
 	cmd.Cancel = func() error { return nil }
@@ -207,11 +211,13 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 
 	started := time.Now()
 	if err := cmd.Start(); err != nil {
+		closeExtraFiles(&req.ExtraFiles)
 		pipes.closeWrites()
 		pipes.closeReads()
 		return ShellResult{}, fmt.Errorf("sandbox: start command: %w", err)
 	}
-	// Close write ends in the parent immediately so EOF arrives as soon as child processes close theirs.
+	// Close extra FDs and write ends immediately in parent so child owns them cleanly.
+	closeExtraFiles(&req.ExtraFiles)
 	pipes.closeWrites()
 	defer pipes.closeReads()
 
@@ -219,6 +225,63 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 	res, resErr := buildShellResult(outBuf, errBuf, time.Since(started), timeout, waitErr, timedOut, canceled, runCtx.Err())
 	res.Sandboxed = !req.HostExec
 	return res, resErr
+}
+
+func (r *SeatbeltRunner) buildExecCmd(runCtx context.Context, vp validatedProfileParams, req ShellRequest) (*exec.Cmd, error) {
+	if len(req.DirectExec) > 0 {
+		bin := strings.TrimSpace(req.DirectExec[0])
+		if bin == "" {
+			return nil, errors.New("sandbox: direct exec binary must not be empty")
+		}
+		resolved := bin
+		if !filepath.IsAbs(bin) {
+			found, err := lookPathInPATH(bin, sandboxPATH)
+			if err != nil {
+				return nil, fmt.Errorf("sandbox: resolve direct exec %q: %w", bin, err)
+			}
+			resolved = found
+		}
+		directArgs := append([]string{resolved}, req.DirectExec[1:]...)
+		if req.HostExec {
+			//nolint:gosec // G204: HostExec is reachable only after policy/user approval.
+			return exec.CommandContext(runCtx, resolved, req.DirectExec[1:]...), nil
+		}
+		//nolint:gosec // G204: sandboxExecPath is fixed to /usr/bin/sandbox-exec and command runs inside Seatbelt.
+		return exec.CommandContext(runCtx, r.sandboxExecPath, vp.sandboxExecDirectArgs(directArgs)...), nil
+	}
+	if req.HostExec {
+		//nolint:gosec // G204: HostExec is reachable only after live Decision Model approval or explicit user approval, with AST red-lines enforced.
+		return exec.CommandContext(runCtx, "/bin/sh", "-c", "--", req.Command), nil
+	}
+	//nolint:gosec // G204: sandboxExecPath is fixed to /usr/bin/sandbox-exec and command runs inside Seatbelt.
+	return exec.CommandContext(runCtx, r.sandboxExecPath, vp.sandboxExecArgs(req.Command)...), nil
+}
+
+func closeExtraFiles(files *[]*os.File) {
+	if files == nil || len(*files) == 0 {
+		return
+	}
+	for i, f := range *files {
+		if f != nil {
+			_ = f.Close()
+			(*files)[i] = nil
+		}
+	}
+	*files = nil
+}
+
+func lookPathInPATH(bin, pathEnv string) (string, error) {
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, bin)
+		info, err := os.Stat(cand)
+		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return cand, nil
+		}
+	}
+	return exec.LookPath(bin)
 }
 
 // validateShellCwd resolves cwd against workspaceRoot and verifies it stays
@@ -335,32 +398,7 @@ func applyHostUserOverrides(
 // isAlwaysScrubbedHostKey matches harness-private credentials and dynamic-loader
 // or shell-startup injection vectors that are stripped in both Host Mode and Full Access.
 func isAlwaysScrubbedHostKey(key string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(key))
-	if upper == "" {
-		return false
-	}
-	if strings.HasPrefix(upper, "QWG_") || strings.HasPrefix(upper, "DYLD_") || strings.HasPrefix(upper, "LD_") {
-		return true
-	}
-	switch upper {
-	case "QWEN_API_KEY",
-		"EXA_API_KEY",
-		"TAVILY_API_KEY",
-		"BRAVE_SEARCH_API_KEY",
-		"SEARXNG_URL",
-		"BASH_ENV",
-		"ENV",
-		"ZDOTDIR",
-		"IFS",
-		"SHELLOPTS",
-		"PYTHONSTARTUP",
-		"NODE_OPTIONS",
-		"PERL5OPT",
-		"RUBYOPT":
-		return true
-	default:
-		return false
-	}
+	return config.IsAlwaysScrubbedHostEnvKey(key)
 }
 
 // isHostCredentialEnvKey matches user CLI token/secret variables that stay scrubbed

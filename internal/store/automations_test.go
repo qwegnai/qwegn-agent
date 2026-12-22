@@ -20,8 +20,8 @@ func TestAutomationsStoreLifecycleAndGuards(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	ver, err := st.QuickCheck(t.Context())
-	if err != nil || ver != 6 || store.CurrentSchemaVersion != 6 {
-		t.Fatalf("QuickCheck = (%d, %v), want (6, nil)", ver, err)
+	if err != nil || ver != store.CurrentSchemaVersion {
+		t.Fatalf("QuickCheck = (%d, %v), want (%d, nil)", ver, err, store.CurrentSchemaVersion)
 	}
 
 	nextMS := now.Add(time.Hour).UnixMilli()

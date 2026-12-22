@@ -276,6 +276,10 @@ func canonicalPathOrExisting(raw, name string) (string, error) {
 }
 
 func (p validatedProfileParams) sandboxExecArgs(command string) []string {
+	return p.sandboxExecDirectArgs([]string{"/bin/sh", "-c", "--", command})
+}
+
+func (p validatedProfileParams) sandboxExecDirectArgs(execArgv []string) []string {
 	args := []string{
 		"-p", p.profileText,
 		"-D", "WORKSPACE=" + p.workspace,
@@ -298,6 +302,6 @@ func (p validatedProfileParams) sandboxExecArgs(command string) []string {
 	for i, extra := range p.extraWrites {
 		args = append(args, "-D", fmt.Sprintf("EXTRA_WRITE_%d=%s", i, extra))
 	}
-	args = append(args, "/bin/sh", "-c", "--", command)
+	args = append(args, execArgv...)
 	return args
 }

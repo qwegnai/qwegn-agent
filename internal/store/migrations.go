@@ -357,6 +357,7 @@ func (s *Store) applyPendingMigrationsTx(ctx context.Context, tx *sql.Tx, versio
 		}},
 		{4, applySchemaV5Tx},
 		{5, applySchemaV6Tx},
+		{6, applySchemaV7Tx},
 	}
 	for _, st := range steps {
 		if version == st.from {
@@ -498,6 +499,85 @@ CREATE TABLE automation_steps (
   PRIMARY KEY (run_id, step_key)
 );
 `
+
+const schemaV7DDL = `
+CREATE TABLE vault_secrets (
+  id                 TEXT PRIMARY KEY,
+  name               TEXT NOT NULL UNIQUE CHECK (length(name) BETWEEN 1 AND 64 AND name GLOB '[A-Z]*' AND name NOT GLOB '*[^A-Z0-9_]*'),
+  description        TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 512),
+  exposure_mode      TEXT NOT NULL DEFAULT 'http' CHECK (exposure_mode IN ('http','pipe_fd','env')),
+  scope              TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global','workspace')),
+  workspace_path     TEXT NOT NULL DEFAULT '',
+  allowed_hosts_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(allowed_hosts_json) AND json_type(allowed_hosts_json) = 'array'),
+  allowed_bins_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(allowed_bins_json) AND json_type(allowed_bins_json) = 'array'),
+  header_name        TEXT NOT NULL DEFAULT 'Authorization',
+  header_format      TEXT NOT NULL DEFAULT 'Bearer {secret}',
+  ciphertext         BLOB NOT NULL,
+  nonce              BLOB NOT NULL CHECK (length(nonce) = 12),
+  key_version        INTEGER NOT NULL DEFAULT 1 CHECK (key_version >= 1),
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL,
+  last_used_at       INTEGER,
+  CHECK (scope = 'global' OR workspace_path != '')
+);
+
+CREATE INDEX idx_vault_secrets_scope ON vault_secrets(scope, workspace_path);
+
+CREATE TABLE secret_requests (
+  id            TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  tool_run_id   TEXT NOT NULL REFERENCES tool_runs(id) ON DELETE CASCADE,
+  secret_name   TEXT NOT NULL,
+  exposure_mode TEXT NOT NULL CHECK (exposure_mode IN ('http','pipe_fd','env')),
+  target_hint   TEXT NOT NULL DEFAULT '',
+  reason        TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL CHECK (status IN ('pending','granted_once','granted_session','denied','expired')),
+  created_at    INTEGER NOT NULL,
+  expires_at    INTEGER NOT NULL,
+  resolved_at   INTEGER
+);
+
+CREATE INDEX idx_secret_requests_session ON secret_requests(session_id, status);
+
+CREATE TABLE vault_audit_log (
+  id          TEXT PRIMARY KEY,
+  secret_id   TEXT REFERENCES vault_secrets(id) ON DELETE SET NULL,
+  secret_name TEXT NOT NULL,
+  actor_kind  TEXT NOT NULL CHECK (actor_kind IN ('user','session','automation','mcp')),
+  actor_id    TEXT NOT NULL DEFAULT '',
+  action      TEXT NOT NULL CHECK (action IN ('create','rotate','update_meta','delete','inject_http','inject_pipe','inject_env','denied','grant_harvested')),
+  target      TEXT NOT NULL DEFAULT '',
+  reason      TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL
+);
+
+CREATE INDEX idx_vault_audit_secret_ts ON vault_audit_log(secret_id, created_at DESC);
+CREATE INDEX idx_vault_audit_ts ON vault_audit_log(created_at DESC);
+
+ALTER TABLE automations
+  ADD COLUMN secret_bindings_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(secret_bindings_json) AND json_type(secret_bindings_json) = 'array');
+`
+
+func applySchemaV7Tx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV7DDL); err != nil {
+		return fmt.Errorf("store: apply v7 schema: %w", err)
+	}
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("store: v7 foreign key check: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.Next() {
+		return errors.New("store: v7 migration produced foreign key violations")
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store: v7 foreign key check: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 7"); err != nil {
+		return fmt.Errorf("store: set user_version: %w", err)
+	}
+	return nil
+}
 
 func applySchemaV6Tx(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, schemaV6DDL); err != nil {

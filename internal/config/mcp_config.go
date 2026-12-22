@@ -63,6 +63,7 @@ type ExternalMCPServerConfig struct {
 	Command   string            `json:"command,omitempty"`
 	Args      []string          `json:"args,omitempty"`
 	Env       map[string]string `json:"env,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
 	Enabled   *bool             `json:"enabled,omitempty"`
 	Allowlist []string          `json:"allowlist,omitempty"`
 }
@@ -318,6 +319,14 @@ func validateExternalMCPConfig(cfg *ExternalMCPServerConfig) error {
 			cfg.Transport = "stdio"
 		}
 	}
+	for k := range cfg.Env {
+		if IsForbiddenSecretEnvKey(k) {
+			return fmt.Errorf("config: MCP server %q env key %q is reserved or forbidden", cfg.Name, k)
+		}
+	}
+	if err := validateExternalMCPHeaders(cfg); err != nil {
+		return err
+	}
 	switch cfg.Transport {
 	case "http":
 		return validateMCPHTTPURL(cfg.URL)
@@ -329,6 +338,78 @@ func validateExternalMCPConfig(cfg *ExternalMCPServerConfig) error {
 	default:
 		return fmt.Errorf("config: MCP server %q has unsupported transport %q", cfg.Name, cfg.Transport)
 	}
+}
+
+func validateExternalMCPHeaders(cfg *ExternalMCPServerConfig) error {
+	if len(cfg.Headers) == 0 {
+		return nil
+	}
+	hasSecretRef := false
+	for k, v := range cfg.Headers {
+		if err := validateOneMCPHeader(cfg, k, v); err != nil {
+			return err
+		}
+		if strings.Contains(v, "secret://") {
+			hasSecretRef = true
+		}
+	}
+	if hasSecretRef && cfg.Transport == "http" {
+		return validateMCPHTTPSecretTransport(cfg.URL)
+	}
+	return nil
+}
+
+func validateOneMCPHeader(cfg *ExternalMCPServerConfig, k, v string) error {
+	if !isValidHTTPHeaderToken(k) {
+		return fmt.Errorf("config: MCP server %q has invalid header name %q", cfg.Name, k)
+	}
+	if isForbiddenMCPHeader(k) {
+		return fmt.Errorf("config: MCP server %q cannot override header %q", cfg.Name, k)
+	}
+	if strings.ContainsAny(v, "\r\n\x00") {
+		return fmt.Errorf("config: MCP server %q header %q contains forbidden control characters", cfg.Name, k)
+	}
+	return nil
+}
+
+func isForbiddenMCPHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "host", "connection", "content-length", "transfer-encoding", "te", "upgrade":
+		return true
+	default:
+		return strings.HasPrefix(strings.ToLower(name), "proxy-")
+	}
+}
+
+func validateMCPHTTPSecretTransport(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return nil //nolint:nilerr // URL syntax validated separately by validateMCPHTTPURL
+	}
+	host := u.Hostname()
+	ip := net.ParseIP(host)
+	if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		return fmt.Errorf("%w: MCP header secret:// ref requires https or loopback http", ErrNonLoopbackURL)
+	}
+	return nil
+}
+
+func isValidHTTPHeaderToken(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func validateMCPHTTPURL(rawURL string) error {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,19 +16,21 @@ import (
 )
 
 type executableSpecPayload struct {
-	WorkspacePath          string `json:"workspace_path"`
-	TriggerType            string `json:"trigger_type"`
-	TriggerConfigJSON      string `json:"trigger_config_json"`
-	Prompt                 string `json:"prompt"`
-	SessionMode            string `json:"session_mode"`
-	PolicyMode             string `json:"policy_mode"`
-	PreflightScript        string `json:"preflight_script"`
-	NoAgent                bool   `json:"no_agent"`
-	CheckpointGit          bool   `json:"checkpoint_git"`
-	AllowUnscreenedWebhook bool   `json:"allow_unscreened_webhook"`
+	WorkspacePath          string                  `json:"workspace_path"`
+	TriggerType            string                  `json:"trigger_type"`
+	TriggerConfigJSON      string                  `json:"trigger_config_json"`
+	Prompt                 string                  `json:"prompt"`
+	SessionMode            string                  `json:"session_mode"`
+	PolicyMode             string                  `json:"policy_mode"`
+	PreflightScript        string                  `json:"preflight_script"`
+	NoAgent                bool                    `json:"no_agent"`
+	CheckpointGit          bool                    `json:"checkpoint_git"`
+	AllowUnscreenedWebhook bool                    `json:"allow_unscreened_webhook"`
+	SecretBindings         []SecretBindingSnapshot `json:"secret_bindings,omitempty"`
 }
 
-// ComputeAutomationSpecHash computes a deterministic SHA-256 over executable automation fields.
+// ComputeAutomationSpecHash computes a deterministic SHA-256 over executable automation fields,
+// including canonical sorted/deduped secret binding snapshots.
 func ComputeAutomationSpecHash(a Automation) string {
 	canonicalCfg := strings.TrimSpace(a.TriggerConfigJSON)
 	if canonicalCfg == "" {
@@ -39,6 +42,7 @@ func ComputeAutomationSpecHash(a Automation) string {
 			canonicalCfg = string(norm)
 		}
 	}
+	snaps := canonicalSecretSnapshots(a.SecretBindingsSnapshot, a.SecretBindingsJSON)
 	payload := executableSpecPayload{
 		WorkspacePath:          a.WorkspacePath,
 		TriggerType:            string(a.TriggerType),
@@ -50,10 +54,77 @@ func ComputeAutomationSpecHash(a Automation) string {
 		NoAgent:                a.NoAgent,
 		CheckpointGit:          a.CheckpointGit,
 		AllowUnscreenedWebhook: a.AllowUnscreenedWebhook,
+		SecretBindings:         snaps,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+func canonicalSecretSnapshots(snaps []SecretBindingSnapshot, rawJSON string) []SecretBindingSnapshot {
+	if len(snaps) == 0 {
+		names := parseStringSliceJSON(rawJSON)
+		if len(names) == 0 {
+			return nil
+		}
+		snaps = make([]SecretBindingSnapshot, 0, len(names))
+		for _, n := range names {
+			snaps = append(snaps, SecretBindingSnapshot{Name: n})
+		}
+	}
+	byName := make(map[string]SecretBindingSnapshot, len(snaps))
+	for _, s := range snaps {
+		name := strings.TrimSpace(s.Name)
+		if name == "" {
+			continue
+		}
+		hosts := slices.Clone(s.AllowedHosts)
+		slices.Sort(hosts)
+		hosts = slices.Compact(hosts)
+		bins := slices.Clone(s.AllowedBins)
+		slices.Sort(bins)
+		bins = slices.Compact(bins)
+		byName[name] = SecretBindingSnapshot{
+			Name:         name,
+			SecretID:     s.SecretID,
+			ExposureMode: s.ExposureMode,
+			AllowedHosts: hosts,
+			AllowedBins:  bins,
+		}
+	}
+	names := make([]string, 0, len(byName))
+	for n := range byName {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	out := make([]SecretBindingSnapshot, 0, len(names))
+	for _, n := range names {
+		out = append(out, byName[n])
+	}
+	return out
+}
+
+func canonicalizeBindingsJSON(raw string) string {
+	names := parseStringSliceJSON(raw)
+	if len(names) == 0 {
+		return "[]"
+	}
+	seen := make(map[string]struct{}, len(names))
+	uniq := make([]string, 0, len(names))
+	for _, n := range names {
+		trimmed := strings.TrimSpace(n)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		uniq = append(uniq, trimmed)
+	}
+	slices.Sort(uniq)
+	b, _ := json.Marshal(uniq)
+	return string(b)
 }
 
 func normalizeAutomationDefaults(a *Automation, now time.Time) {
@@ -65,6 +136,7 @@ func normalizeAutomationDefaults(a *Automation, now time.Time) {
 	if a.TriggerConfigJSON == "" {
 		a.TriggerConfigJSON = "{}"
 	}
+	a.SecretBindingsJSON = canonicalizeBindingsJSON(a.SecretBindingsJSON)
 	if a.SessionMode == "" {
 		a.SessionMode = "ephemeral"
 	}
@@ -99,19 +171,21 @@ func normalizeAutomationDefaults(a *Automation, now time.Time) {
 func (s *Store) CreateAutomation(ctx context.Context, a Automation, sched *SchedulerJob) (Automation, error) {
 	normalizeAutomationDefaults(&a, s.nowFn().UTC())
 	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		a.SecretBindingsSnapshot = loadSecretSnapshotsTx(ctx, tx, a.SecretBindingsJSON)
+		a.SpecSHA256 = ComputeAutomationSpecHash(a)
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO automations (
   id, name, description, enabled, project_id, workspace_path, trigger_type, trigger_config_json,
   prompt, session_mode, reuse_session_id, policy_mode, execution_scope, model_id, reasoning_effort,
-  preflight_script, no_agent, checkpoint_git, allow_unscreened_webhook, idle_timeout_sec,
-  retention_runs, max_runs_per_hour, notify_policy, allow_on_battery, webhook_slug,
+  preflight_script, no_agent, checkpoint_git, allow_unscreened_webhook, secret_bindings_json,
+  idle_timeout_sec, retention_runs, max_runs_per_hour, notify_policy, allow_on_battery, webhook_slug,
   webhook_secret_gen, spec_sha256, consecutive_failures, auto_paused_reason, revision,
   created_at, updated_at
-) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'sandbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`,
+) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'sandbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`,
 			a.ID, a.Name, a.Description, a.ProjectID, a.WorkspacePath, string(a.TriggerType), a.TriggerConfigJSON,
 			a.Prompt, a.SessionMode, a.ReuseSessionID, string(a.PolicyMode), a.ModelID, a.ReasoningEffort,
 			a.PreflightScript, boolToInt(a.NoAgent), boolToInt(a.CheckpointGit), boolToInt(a.AllowUnscreenedWebhook),
-			a.IdleTimeoutSec, a.RetentionRuns, a.MaxRunsPerHour, a.NotifyPolicy, boolToInt(a.AllowOnBattery),
+			a.SecretBindingsJSON, a.IdleTimeoutSec, a.RetentionRuns, a.MaxRunsPerHour, a.NotifyPolicy, boolToInt(a.AllowOnBattery),
 			a.WebhookSlug, a.WebhookSecretGen, a.SpecSHA256, a.Revision,
 			a.CreatedAt.UnixMilli(), a.UpdatedAt.UnixMilli(),
 		); err != nil {
@@ -213,6 +287,8 @@ func (s *Store) UpdateAutomation(ctx context.Context, id string, patch Automatio
 		prevHash := curr.SpecSHA256
 		applyAutomationPatch(&curr, patch)
 		curr.ExecutionScope = "sandbox"
+		curr.SecretBindingsJSON = canonicalizeBindingsJSON(curr.SecretBindingsJSON)
+		curr.SecretBindingsSnapshot = loadSecretSnapshotsTx(ctx, tx, curr.SecretBindingsJSON)
 		curr.SpecSHA256 = ComputeAutomationSpecHash(curr)
 		curr.UpdatedAt = s.nowFn().UTC()
 		if curr.SpecSHA256 != prevHash {
@@ -316,6 +392,9 @@ func applyAutomationExecFlagsPatch(a *Automation, p AutomationPatch) {
 	if p.AllowUnscreenedWebhook != nil {
 		a.AllowUnscreenedWebhook = *p.AllowUnscreenedWebhook
 	}
+	if p.SecretBindingsJSON != nil {
+		a.SecretBindingsJSON = canonicalizeBindingsJSON(*p.SecretBindingsJSON)
+	}
 }
 
 func applyAutomationRuntimePatch(a *Automation, p AutomationPatch) {
@@ -355,6 +434,7 @@ SET name = ?, description = ?, enabled = ?, project_id = ?, workspace_path = ?,
     trigger_type = ?, trigger_config_json = ?, prompt = ?, session_mode = ?, reuse_session_id = ?,
     policy_mode = ?, execution_scope = 'sandbox', model_id = ?, reasoning_effort = ?,
     preflight_script = ?, no_agent = ?, checkpoint_git = ?, allow_unscreened_webhook = ?,
+    secret_bindings_json = ?,
     idle_timeout_sec = ?, retention_runs = ?, max_runs_per_hour = ?, notify_policy = ?,
     allow_on_battery = ?, webhook_slug = ?, spec_sha256 = ?, auto_paused_reason = ?,
     revision = ?, updated_at = ?
@@ -363,7 +443,7 @@ WHERE id = ? AND deleted_at IS NULL`,
 		string(a.TriggerType), a.TriggerConfigJSON, a.Prompt, a.SessionMode, a.ReuseSessionID,
 		string(a.PolicyMode), a.ModelID, a.ReasoningEffort, a.PreflightScript,
 		boolToInt(a.NoAgent), boolToInt(a.CheckpointGit), boolToInt(a.AllowUnscreenedWebhook),
-		a.IdleTimeoutSec, a.RetentionRuns, a.MaxRunsPerHour, a.NotifyPolicy,
+		a.SecretBindingsJSON, a.IdleTimeoutSec, a.RetentionRuns, a.MaxRunsPerHour, a.NotifyPolicy,
 		boolToInt(a.AllowOnBattery), a.WebhookSlug, a.SpecSHA256, a.AutoPausedReason,
 		a.Revision, a.UpdatedAt.UnixMilli(), a.ID,
 	); err != nil {
@@ -532,8 +612,8 @@ func (s *Store) IsAutomationReuseSession(ctx context.Context, sessionID string) 
 const automationSelectSQL = `
 SELECT id, name, description, enabled, project_id, workspace_path, trigger_type, trigger_config_json,
        prompt, session_mode, reuse_session_id, policy_mode, execution_scope, model_id, reasoning_effort,
-       preflight_script, no_agent, checkpoint_git, allow_unscreened_webhook, idle_timeout_sec,
-       retention_runs, max_runs_per_hour, notify_policy, allow_on_battery, webhook_slug,
+       preflight_script, no_agent, checkpoint_git, allow_unscreened_webhook, secret_bindings_json,
+       idle_timeout_sec, retention_runs, max_runs_per_hour, notify_policy, allow_on_battery, webhook_slug,
        webhook_secret_gen, spec_sha256, consecutive_failures, auto_paused_reason, revision,
        created_at, updated_at, deleted_at
 FROM automations`
@@ -551,7 +631,7 @@ func scanAutomation(r rowScanner) (Automation, error) {
 		&a.ID, &a.Name, &a.Description, &enabled, &projectID, &a.WorkspacePath,
 		&triggerType, &a.TriggerConfigJSON, &a.Prompt, &a.SessionMode, &reuseID,
 		&policyMode, &a.ExecutionScope, &modelID, &effort, &a.PreflightScript,
-		&noAgent, &ckpt, &allowUnscreened, &a.IdleTimeoutSec, &a.RetentionRuns,
+		&noAgent, &ckpt, &allowUnscreened, &a.SecretBindingsJSON, &a.IdleTimeoutSec, &a.RetentionRuns,
 		&a.MaxRunsPerHour, &a.NotifyPolicy, &allowBattery, &slug, &a.WebhookSecretGen,
 		&a.SpecSHA256, &a.ConsecutiveFailures, &paused, &a.Revision,
 		&createdMS, &updatedMS, &deletedMS,
