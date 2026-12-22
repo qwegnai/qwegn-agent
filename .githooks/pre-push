@@ -22,6 +22,19 @@ fi
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
+# Git prepends `git --exec-path` (e.g. /Applications/Xcode.app/.../git-core) to PATH
+# when running hooks. Strip it so Seatbelt integration tests resolve /usr/bin/git just
+# like normal shells and GitHub CI.
+if git_exec_path="$(git --exec-path 2>/dev/null)" && [[ -n "$git_exec_path" ]]; then
+  cleaned_path=""
+  IFS=':' read -r -a path_parts <<< "$PATH"
+  for part in "${path_parts[@]}"; do
+    [[ "$part" == "$git_exec_path" || -z "$part" ]] && continue
+    cleaned_path="${cleaned_path:+${cleaned_path}:}${part}"
+  done
+  export PATH="$cleaned_path"
+fi
+
 HAD_BIN=0
 if [[ -d bin ]]; then
   HAD_BIN=1
