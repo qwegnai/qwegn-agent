@@ -4,30 +4,67 @@ on:
   push:
     branches: ["main", "master"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
-    runs-on: macos-26
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
-          go-version: "1.27.5"
+          go-version-file: go.mod
 
-      - name: Lint, DAG, and WebUI checks
-        run: make lint
-
-      - name: Vulnerability scan
+      - name: Install pinned lint and vulnerability scanners
         run: |
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
-          "$(go env GOPATH)/bin/govulncheck" ./...
 
-      - name: Unit tests (race)
+      - name: Package DAG and WebUI asset checks
+        run: make dag lint-webui
+
+      - name: Lint Go (darwin/arm64, default and integration build tags)
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+        run: make lint-go GOLANGCI="$(go env GOPATH)/bin/golangci-lint"
+
+      - name: Vulnerability scan (darwin/arm64)
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+        run: make vuln GOVULNCHECK="$(go env GOPATH)/bin/govulncheck"
+
+      - name: Unit tests (linux/amd64, race)
         run: make test
 
-      - name: Build static darwin/arm64 binary and check otool -L
+      - name: Cross-compile static darwin/arm64 binary and verify Mach-O dylibs
         run: make build
 
-      - name: Seatbelt smoke check
+  macos-verify:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Unit tests (macOS, race)
+        run: make test
+
+      - name: Build static darwin/arm64 binary and verify Mach-O dylibs
+        run: make build
+
+      - name: Seatbelt smoke check (incl. FD 3)
         run: make seatbelt-smoke

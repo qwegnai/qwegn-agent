@@ -26,11 +26,12 @@ This specification defines the Go module layout, dependency rules, acyclic packa
 qwegn-agent/
 ├── go.mod                              # Go 1.27, minimal direct deps
 ├── go.sum                              # Verified dependency checksums
-├── Makefile                            # build, test, lint, dag, seatbelt-smoke, notarize-check, ci
+├── .githooks/pre-push                  # Opt-in git hook running make ci before push (make install-hooks)
+├── Makefile                            # build, test, lint, lint-go, vuln, dag, check-cross, seatbelt-smoke, ci
 ├── .golangci.yml                       # golangci-lint v2 config (security, resources, style, depguard)
 ├── .gitignore                          # bin/, out/, coverage.out, *.db*, .DS_Store
 ├── .github/workflows/
-│   ├── ci.yml                          # macos-26 arm64: vet, lint, dag, test -race, vuln, seatbelt-smoke
+│   ├── ci.yml                          # ubuntu-latest (lint/vuln/test/cross-build) + macos-15-intel (race/otool/seatbelt)
 │   └── release.yml                     # tag v*: build, codesign, notarize, publish binary + SHA256SUMS.txt
 ├── cmd/qwg-agent/
 │   ├── main.go                         # Entrypoint only: os.Exit(run(ctx, os.Args[1:], ...))
@@ -1262,15 +1263,18 @@ func NewRedactedLogger(w io.Writer, level slog.Level, secrets []string) *slog.Lo
 
 | Target | Exact Command / Action | Gate Purpose |
 | :--- | :--- | :--- |
-| `build` | `CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -mod=readonly -ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)" -o bin/qwg-agent ./cmd/qwg-agent` + `otool -L` check | Reproducible static Apple Silicon binary; verifies zero third-party dylibs. |
+| `build` | `CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -mod=readonly -ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)" -o bin/qwg-agent ./cmd/qwg-agent` + `go run ./scripts/check_macho.go bin/qwg-agent` (+ `otool -L` when available) | Reproducible static Apple Silicon binary; verifies CPU=arm64 and zero third-party dylibs on both Linux and macOS. |
 | `test` | `go test -race -count=1 ./...` | Unit suite with race detector, Go 1.27 `stdversion` vet, `synctest`, `goleak`. |
 | `test-integration` | `go test -race -tags=integration -count=1 ./...` | Real `sandbox-exec` + SQLite WAL + UDS lifecycle integration tests. |
-| `lint` | `golangci-lint run ./... && ./scripts/check_dag.sh` | Linter v2 gate + acyclic DAG + dependency allowlist check. |
+| `lint-go` | `golangci-lint run ./... && golangci-lint run --build-tags=integration ./...` | Pinned `golangci-lint` v2 (`v2.16.0`) gate across default and integration build tags. |
+| `lint` | `dag`, `lint-webui`, `lint-go` | Acyclic `darwin/arm64` DAG + dependency allowlist + WebUI asset lint + `golangci-lint` v2 (default + integration). |
 | `fmt` | `golangci-lint fmt ./...` | Applies `gofumpt` (extra rules) + `goimports`. |
-| `vuln` | `govulncheck ./...` | Vulnerability scan across direct and transitive modules. |
-| `seatbelt-smoke` | `./scripts/seatbelt_smoke.sh` | Phase 0 / CI smoke: `go test`, `git status`, `python3` pass; `~/.ssh`, `~/.qwg`, `localhost:8080`, outbound TCP fail. |
+| `vuln` | `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...` | Pinned vulnerability scan across direct and transitive modules (never silently skipped). |
+| `check-cross` | `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -exec=true -run='^$' ./...` | Verifies every package and test compiles cleanly for `linux/amd64` (`ubuntu-latest` CI parity). |
+| `seatbelt-smoke` | `./scripts/seatbelt_smoke.sh` | Runs `-run '^TestSeatbelt'` (`TestSeatbeltSmoke` + `TestSeatbeltExtraFilesFD3`) under real `/usr/bin/sandbox-exec`. |
 | `notarize-check` | `./scripts/notarize_check.sh bin/qwg-agent` | `codesign --force --options runtime --timestamp`, `--verify --deep --strict`, `xcrun notarytool submit --wait` (when creds set). |
-| `ci` | `lint`, `vuln`, `test`, `build`, `seatbelt-smoke` | Full local and GitHub Actions gate. |
+| `install-hooks` | `git config core.hooksPath .githooks && chmod +x .githooks/pre-push` | Installs tracked `.githooks/pre-push` hook running `make ci` before pushing. |
+| `ci` | `lint`, `vuln`, `check-cross`, `test`, `build`, `seatbelt-smoke` | Full local and CI verification gate. |
 | `clean` | `rm -rf bin/ out/ coverage.out` | Removes generated build artifacts. |
 
 ### 7.2 `.golangci.yml` Policy (`version: "2"`, `golangci-lint` v2.13+)
@@ -1283,8 +1287,10 @@ func NewRedactedLogger(w io.Writer, level slog.Level, secrets []string) *slog.Lo
 
 ### 7.3 CI & Release Workflows (`.github/workflows/`)
 
-* **`ci.yml` (`runs-on: macos-26`):** Pins Go `1.27.5` (`actions/setup-go`). Runs `make lint`, `make vuln`, `make test`, `make build`, `otool -L` non-system dylib gate, and `make seatbelt-smoke`. Prints full logs on failure (no swallowed `tail`).
-* **`release.yml` (on `push.tags: ["v*"]`, `runs-on: macos-26`):** Runs `make ci`, signs `bin/qwg-agent` with `APPLE_DEVELOPER_ID_APP` (`--options runtime --timestamp`), runs `notarytool` check when Apple credentials exist, uploads `qwg-agent-v<X.Y.Z>-darwin-arm64` and `SHA256SUMS.txt` to GitHub Releases. `qwegine/agent.lock` pins this exact release tag and SHA-256.
+* **`ci.yml` (`ubuntu-latest` + `macos-15-intel`):** Uses `actions/checkout@v7` and `actions/setup-go@v7` (`go-version-file: go.mod`), `permissions: contents: read`, `concurrency` cancellation for PRs, and `workflow_dispatch`.
+  * `verify` (`ubuntu-latest`, `timeout-minutes: 15`): runs `make dag lint-webui`, installs pinned `golangci-lint@v2.16.0` and `govulncheck@v1.11.0`, runs `make lint-go` and `make vuln` with `GOOS=darwin GOARCH=arm64`, runs `make test` (`-race`), and cross-compiles `make build` (`check_macho.go`).
+  * `macos-verify` (`macos-15-intel`, `timeout-minutes: 20`): avoids GitHub's capacity-starved macOS arm64 pool while running native macOS `make test` (`-race`), `make build` (`check_macho.go` + `otool -L`), and `make seatbelt-smoke` (`TestSeatbeltSmoke` + `TestSeatbeltExtraFilesFD3`).
+* **`release.yml` (on `push.tags: ["v*"]`, `runs-on: macos-15-intel`, `timeout-minutes: 30`):** Uses `actions/checkout@v7` and `actions/setup-go@v7`, runs `make ci`, signs `bin/qwg-agent` with `APPLE_DEVELOPER_ID_APP` (`--options runtime --timestamp`), runs `notarytool` check when Apple credentials exist, uploads `qwg-agent-v<X.Y.Z>-darwin-arm64` and `SHA256SUMS.txt` to GitHub Releases. `qwegine/agent.lock` pins this exact release tag and SHA-256.
 
 ---
 

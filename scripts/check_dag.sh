@@ -7,6 +7,7 @@ cd "$ROOT"
 
 python3 - <<'PY'
 import json
+import os
 import subprocess
 import sys
 
@@ -76,8 +77,9 @@ for req in mod.get("Require") or []:
     if path not in ALLOWED_DIRECT_MODS:
         errors.append(f"go.mod: unauthorized direct dependency '{path}' (allowed: {sorted(ALLOWED_DIRECT_MODS)})")
 
-# 2. Inspect all workspace packages via go list -json.
-raw = subprocess.check_output(["go", "list", "-json", "./..."], text=True)
+# 2. Inspect all workspace packages via go list -json targeting darwin/arm64.
+darwin_env = {**os.environ, "GOOS": "darwin", "GOARCH": "arm64"}
+raw = subprocess.check_output(["go", "list", "-json", "./..."], text=True, env=darwin_env)
 dec = json.JSONDecoder()
 idx = 0
 pkgs = []

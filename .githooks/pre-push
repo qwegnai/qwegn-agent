@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# pre-push — Run full local CI parity checks before pushing commits to GitHub.
+set -euo pipefail
+
+if [[ "${QWG_SKIP_PRE_PUSH:-0}" == "1" ]]; then
+  echo "pre-push: skipped (QWG_SKIP_PRE_PUSH=1)" >&2
+  exit 0
+fi
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+has_push_ref=0
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  if [[ -n "${local_sha:-}" && "$local_sha" != "$ZERO_SHA" ]]; then
+    has_push_ref=1
+  fi
+done
+
+if [[ "$has_push_ref" -eq 0 ]]; then
+  exit 0
+fi
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+HAD_BIN=0
+if [[ -d bin ]]; then
+  HAD_BIN=1
+fi
+cleanup() {
+  if [[ "$HAD_BIN" -eq 0 && -d bin ]]; then
+    rm -rf bin
+  fi
+}
+trap cleanup EXIT
+
+echo "==> pre-push: running make ci (set QWG_SKIP_PRE_PUSH=1 to bypass)"
+make ci
+echo "==> pre-push: PASS"

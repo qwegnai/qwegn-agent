@@ -101,7 +101,7 @@ func checkRuntime() doctorCheck {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		return doctorCheck{ID: "runtime", Status: "fail", Summary: fmt.Sprintf("unsupported platform %s/%s (darwin/arm64 required)", runtime.GOOS, runtime.GOARCH)}
 	}
-	macOSVer, err := unix.Sysctl("kern.osproductversion")
+	macOSVer, err := readMacOSProductVersion()
 	if err != nil {
 		return doctorCheck{ID: "runtime", Status: "fail", Summary: fmt.Sprintf("failed to read macOS version: %v", err)}
 	}

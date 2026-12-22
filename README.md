@@ -11,12 +11,15 @@
 ## Build & Verify
 
 ```bash
-make build             # Build static CGO_ENABLED=0 darwin/arm64 bin/qwg-agent + check otool -L
+make build             # Build static CGO_ENABLED=0 darwin/arm64 bin/qwg-agent + verify Mach-O dylibs
 make test              # Run unit tests with -race
 make test-integration  # Run integration tests (sandbox-exec, SQLite WAL, UDS)
-make lint              # Run golangci-lint v2, package DAG gate, and WebUI asset lint
-make seatbelt-smoke    # Run macOS sandbox-exec Seatbelt smoke verification
-make ci                # Run full lint + test + build + seatbelt-smoke gate
+make lint              # Run package DAG, WebUI asset lint, and golangci-lint v2 (default + integration)
+make vuln              # Run pinned govulncheck vulnerability scan
+make check-cross       # Verify all packages and tests compile for linux/amd64
+make seatbelt-smoke    # Run macOS sandbox-exec Seatbelt smoke verification (incl. FD 3)
+make install-hooks     # Enable tracked .githooks/pre-push hook (runs make ci before push)
+make ci                # Run full lint + vuln + check-cross + test + build + seatbelt-smoke gate
 ```
 
 ## CLI Commands

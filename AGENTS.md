@@ -16,12 +16,12 @@
 - In `//go:build integration` tests, resolve probed binaries via `exec.LookPath`. When a binary's directory sits outside `sandboxPATH`, prepend that directory to `PATH` inside the test command and grant read-only access strictly to its toolchain root (e.g., `go env GOROOT`) via `ShellRequest.SandboxExtraReadPaths`.
 
 ## Go Integration Linting & Parallel Subtest Cleanup
-- `make lint` runs `golangci-lint` without the `integration` build tag; after editing `//go:build integration` files, also run:
-  `go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run --build-tags=integration ./...`
+- `make lint` runs `lint-go` across both default and `--build-tags=integration` builds (plus `dag` and `lint-webui`).
 - When subtests call `t.Parallel()`, register shared resource teardown (such as `jail.Close()`) with `t.Cleanup(...)` instead of `defer` so cleanup executes after all parallel subtests complete.
 
 ## Pre-Push Verification
-- Run `make ci` (package DAG, WebUI asset lint, `golangci-lint`, `-race` unit tests, static `CGO_ENABLED=0` `darwin/arm64` build + `otool -L`, and Seatbelt smoke) before pushing.
+- Run `make ci` (package DAG, WebUI asset lint, `golangci-lint` default + integration, pinned `govulncheck`, `linux/amd64` cross-compile check, `-race` unit tests, static `CGO_ENABLED=0` `darwin/arm64` build + `check_macho.go`/`otool -L`, and Seatbelt smoke incl. `TestSeatbeltExtraFilesFD3`) before pushing.
+- Run `make install-hooks` once per clone to enable the tracked `.githooks/pre-push` hook that runs `make ci` automatically before pushing (bypass only via `QWG_SKIP_PRE_PUSH=1`).
 
 ## Architecture & Dependency Boundaries
 - Keep agent settings independent in `~/.qwg/agent/settings.json` (`0o600`, ergonomic vs disk-locked split). Never couple agent knobs into `qwegine`'s `QWKnobRegistry`.

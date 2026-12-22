@@ -113,7 +113,7 @@ flowchart TB
 ### 2.1 `internal/vault` File Layout (All New — Crisp 7 Files)
 1. `internal/vault/types.go` — `ExposureMode` (`http`, `pipe_fd`, `env`), `SecretMetadata`, `SecretBinding`, `VaultStatus`, `AuditEntry`, error sentinels, name/host/header validators.
 2. `internal/vault/key_provider.go` — `KeyProvider` interface, `vault.keyref` (`unix.O_NOFOLLOW`, `S_ISREG`, UID, `0o077` mask, canonical `data_dir` check), no-prompt-loop state machine, file fallback reusing `config.LoadOrCreateMasterKey` + Darwin Time Machine exclude xattr (`com.apple.metadata:com_apple_backup_excludeItem`).
-3. `internal/vault/keychain_darwin.go` — `/usr/bin/security -i` stdin-only adapter storing 64-char lowercase ASCII hex, `5s`/`10s` `context.WithTimeout`, read-back verify, verify-absent delete rollback, `-25308`/`-25293` → `VaultStateLocked`.
+3. `internal/vault/keychain.go` — `/usr/bin/security -i` stdin-only adapter storing 64-char lowercase ASCII hex, `5s`/`10s` `context.WithTimeout`, read-back verify, verify-absent delete rollback, `-25308`/`-25293` → `VaultStateLocked`.
 4. `internal/vault/crypto.go` — length-prefixed HKDF-SHA256 DEK derivation, 64-byte bucket zero-padding (strict pad validation on decrypt), AES-256-GCM with AAD `(id, name, key_version, exposure_mode)`, `clear(buf)` helpers.
 5. `internal/vault/aho_corasick.go` — ~120-line pure-Go O(N) multi-pattern byte automaton.
 6. `internal/vault/redact.go` — `SessionRedactor` (per-session isolated, pre-injection, longest-first, streaming overlap buffer over longest variant, explicit `Flush()`, line-level ANSI/CSI/OSC/DCS/C1/Cf/Tag stripper with `maxEscapeLen = 256`) + `SanitizeApprovalDisplay`.
@@ -126,7 +126,7 @@ flowchart TB
 ### 3.1 Master KEK: Random Account + `vault.keyref` + Hardened Keychain (`B2`, `M4`)
 - **Keychain identity:** `service: "ai.qwegn.agent.vault"`, random `account: "vault-" + store.NewID()` (UUIDv7). Both validated against `^[a-zA-Z0-9._-]+$`.
 - **Encoding:** 32 random bytes stored in Keychain strictly as **64-character lowercase ASCII hex** (`hex.EncodeToString(kek)`). Never pass raw binary bytes to `/usr/bin/security`.
-- **Stdin-only execution (`keychain_darwin.go`):**
+- **Stdin-only execution (`keychain.go`):**
   - Every `/usr/bin/security -i` call uses `context.WithTimeout` (`5s` probe/read, `10s` write/delete), passing one strictly formatted command over `stdin` (zero secrets in `argv`/`ps aux`).
   - Write verification: immediately run `find-generic-password -s <svc> -a <acct> -w`, hex-decode strictly 32 bytes, compare via `subtle.ConstantTimeCompare`.
   - Rollback verification: if persisting `vault.keyref` fails, run `delete-generic-password` AND assert a subsequent `find-generic-password -w` fails with `errSecItemNotFound` (`-25300`) — never trust exit code `0` alone.
