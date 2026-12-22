@@ -15,7 +15,7 @@ import { createStatusBar } from "./js/components/status-bar.js";
 import { createToolDialogs } from "./js/components/tool-card.js";
 import { createTranscript } from "./js/components/transcript.js";
 import { createWorkspaceBar } from "./js/components/workspace-bar.js";
-import { h } from "./js/dom.js";
+import { h, readRequestedSessionId, syncSessionUrlParam } from "./js/dom.js";
 import { announce, initPlatformEnhancements } from "./js/platform.js";
 import { createAgentStore } from "./js/store.js";
 
@@ -46,6 +46,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
   let terminalAuthOrRemote = false;
   let unsubDashboard = null;
   let unsubStore = null;
+  let requestedSessionId = readRequestedSessionId();
 
   // Build root layout slots.
   const livePolite = h("p", { id: "agent-live-polite", className: "sr-only", "aria-live": "polite", "aria-atomic": "true" });
@@ -131,26 +132,21 @@ export function mountAgentApp(rootEl, bridge = {}) {
   }
 
   async function hydrateAndSubscribe(sessionId) {
-    if (destroyed || !sessionId) return;
+    if (destroyed || !sessionId) return false;
     closeStreamOnly();
     try {
       const detail = await api.getSession(sessionId);
-      if (destroyed) return;
+      if (destroyed) return false;
       store.hydrateSessionDetail(detail);
+      syncSessionUrlParam(sessionId);
       subscribeToSession(sessionId);
+      return true;
     } catch (err) {
-      if (destroyed) return;
-      if (err?.status === 404) {
-        store.removeSession(sessionId);
-        return;
-      }
-      if (err?.status === 403) {
-        terminalAuthOrRemote = true;
-        store.setConnection("403-remote", "Agent is restricted to localhost.");
-        bridge?.switchToPlainChat?.("403-remote");
-        return;
-      }
+      if (destroyed) return false;
+      if (err?.status === 404) { store.removeSession(sessionId); return false; }
+      if (err?.status === 403) { terminalAuthOrRemote = true; store.setConnection("403-remote", "Agent is restricted to localhost."); bridge?.switchToPlainChat?.("403-remote"); return false; }
       store.setConnection("disconnected", err?.message || "Agent Disconnected");
+      return false;
     }
   }
 
@@ -167,8 +163,18 @@ export function mountAgentApp(rootEl, bridge = {}) {
       store.setSessions(res?.sessions || [], res?.next_cursor || null, Boolean(opts.append));
 
       const state = store.getState();
-      if (autoSelect && !state.activeSessionId && state.sessions.length > 0) {
-        await hydrateAndSubscribe(state.sessions[0].id);
+      if (autoSelect && !state.activeSessionId) {
+        if (requestedSessionId) {
+          const reqId = requestedSessionId;
+          requestedSessionId = "";
+          const ok = await hydrateAndSubscribe(reqId);
+          if (!ok && !destroyed && store.getState().sessions.length > 0) {
+            bridge?.showToast?.("Requested conversation not found; opened latest.", false);
+            await hydrateAndSubscribe(store.getState().sessions[0].id);
+          }
+        } else if (state.sessions.length > 0) {
+          await hydrateAndSubscribe(state.sessions[0].id);
+        }
       }
     } catch (err) {
       if (!destroyed) {
@@ -182,6 +188,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
       const detail = await api.createSession({ ...initial });
       if (destroyed || !detail?.session) return null;
       store.hydrateSessionDetail(detail);
+      syncSessionUrlParam(detail.session.id);
       subscribeToSession(detail.session.id);
       announce(rootEl, "New Agent session created");
       return detail.session;

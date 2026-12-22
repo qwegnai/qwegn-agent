@@ -2,7 +2,7 @@
  * Workspace Picker, Session Title Editor & 1-Click "Authorize for Engine Vault" Banner (Spec 03 §4.3).
  */
 
-import { h, replaceContent } from "../dom.js";
+import { buildSessionTabUrl, h, iconSvg, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
 import { createAttachedFolders } from "./attached-folders.js";
 
@@ -167,6 +167,21 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     authBtn
   );
 
+  const openTabBtn = h(
+    "a",
+    {
+      id: "agent-open-session-tab-btn",
+      className: "btn btn-sm agent-open-tab-btn",
+      target: "_blank",
+      rel: "noopener noreferrer",
+      hidden: true,
+      "aria-label": "Open conversation in new browser tab",
+      title: "Open conversation in new browser tab",
+    },
+    iconSvg("external-link"),
+    h("span", { text: "New Tab" })
+  );
+
   const barEl = h(
     "div",
     { className: "agent-workspace-bar" },
@@ -176,7 +191,8 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
       expandSidebarBtn,
       headingEl,
       h("label", { for: "agent-session-title-input", className: "sr-only", text: "Session title" }),
-      titleInput
+      titleInput,
+      openTabBtn
     ),
     wsForm,
     attachedRootsRow,
@@ -424,6 +440,8 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     }
 
     titleInput.disabled = !session;
+    openTabBtn.hidden = !session;
+    if (session?.id) openTabBtn.setAttribute("href", buildSessionTabUrl(session.id));
     browseBtn.disabled = isBusy;
     mkdirBtn.disabled = isBusy;
     applyBtn.setAttribute("aria-disabled", isBusy ? "true" : "false");

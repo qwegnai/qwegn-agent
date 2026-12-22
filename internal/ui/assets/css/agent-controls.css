@@ -262,3 +262,145 @@
   }
   #agent-root .chat-composer-right { justify-content: flex-end; }
 }
+
+/* Unified Flush Split-Pane Frame (eliminates wide 16px sidebar-to-chat trench) */
+#agent-root { gap: 6px; }
+#agent-root .agent-status-bar { padding: 6px 10px; }
+
+#agent-root .agent-body-grid {
+  grid-template-columns: 248px minmax(0, 1fr);
+  gap: 0;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  border-radius: var(--radius-md, 10px);
+  overflow: hidden;
+  background: var(--bg-card, #14171d);
+}
+#agent-root .agent-body-grid.is-sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
+
+#agent-root .agent-sidebar {
+  border: 0;
+  border-radius: 0;
+  border-inline-end: 1px solid var(--border, rgba(255, 255, 255, 0.09));
+  background: var(--bg-elevated, #0e1014);
+  padding: 8px 10px;
+  gap: 8px;
+}
+
+#agent-root .agent-main {
+  border: 0;
+  border-radius: 0;
+  background: var(--bg-card, #14171d);
+}
+
+/* Tighter Inner Conversation Chrome */
+#agent-root .agent-workspace-bar { padding: 8px 12px; gap: 6px; }
+#agent-root .agent-context-strip { padding: 6px 12px; }
+#agent-root .agent-transcript { padding: 12px 14px; gap: 10px; }
+#agent-root .agent-composer { padding: 8px 12px; gap: 6px; }
+
+/* Compact Single-Line Sidebar Conversation Rows + Hover Pop-Out / Delete */
+#agent-root .agent-project-row { padding: 4px; }
+#agent-root .agent-project-chats { padding: 0 0 0 8px; gap: 2px; }
+
+#agent-root .agent-session-item {
+  position: relative;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  min-block-size: 28px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid transparent;
+  background: transparent;
+}
+#agent-root .agent-session-item:hover { background: rgba(255, 255, 255, 0.045); }
+#agent-root .agent-session-item.is-active {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(103, 200, 255, 0.32);
+}
+
+#agent-root .agent-session-select-btn {
+  align-items: center;
+  gap: 6px;
+  min-block-size: 24px;
+  padding: 0;
+  overflow: hidden;
+}
+
+#agent-root .agent-session-title {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#agent-root .agent-session-age {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--agent-ink-muted, #8b94a5);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#agent-root .agent-session-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+#agent-root .agent-session-item:hover .agent-session-actions,
+#agent-root .agent-session-item:focus-within .agent-session-actions { display: inline-flex; }
+#agent-root .agent-session-item:hover .agent-session-age,
+#agent-root .agent-session-item:focus-within .agent-session-age { display: none; }
+
+@media (pointer: coarse) {
+  #agent-root .agent-session-actions { display: inline-flex; }
+  #agent-root .agent-session-age { display: none; }
+}
+
+#agent-root .agent-session-action,
+#agent-root .agent-session-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 22px;
+  block-size: 22px;
+  min-block-size: 22px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--agent-ink-muted, #8b94a5);
+  text-decoration: none;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+#agent-root .agent-session-del { font-size: 13px; line-height: 1; }
+#agent-root .agent-session-action:hover,
+#agent-root .agent-session-action:focus-visible {
+  color: var(--ink, #f5f7fa);
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+/* Conversation Header "New Tab" Link */
+#agent-root .agent-open-tab-btn {
+  margin-inline-start: auto;
+  text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+  block-size: var(--agent-control-h);
+}
+
+@container agent-shell (max-width: 820px) {
+  #agent-root .agent-body-grid { grid-template-columns: minmax(0, 1fr); min-block-size: auto; }
+  #agent-root .agent-sidebar {
+    border-inline-end: 0;
+    border-block-end: 1px solid var(--border, rgba(255, 255, 255, 0.09));
+    max-block-size: 220px;
+  }
+}

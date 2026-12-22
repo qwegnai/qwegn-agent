@@ -4,7 +4,7 @@
  * batches POST /v1/agent/sessions/import <= 24 MiB, and preserves localStorage intact.
  */
 
-import { formatRelativeTime, h, iconSvg, replaceContent } from "../dom.js";
+import { buildSessionTabUrl, formatCompactAge, formatRelativeTime, h, iconSvg, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
 import { createAutomationsDock } from "./automations-dock.js";
 import { createChatImporter } from "./chat-importer.js";
@@ -182,6 +182,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     const isActive = session.id === state.activeSessionId;
     const badge = STATUS_BADGE_MAP[session.status] || STATUS_BADGE_MAP.idle;
     const titleText = session.title || "Untitled session";
+    const metaTitle = `${badge.label} · ${formatRelativeTime(session.updated_at)}`;
 
     const selectBtn = h(
       "button",
@@ -197,12 +198,22 @@ export function createSidebar(container, store, api, bridge, callbacks) {
         "aria-hidden": "true",
         text: badge.glyph,
       }),
-      h(
-        "span",
-        { className: "agent-session-copy" },
-        h("span", { className: "agent-session-title", title: titleText, text: titleText }),
-        h("span", { className: "agent-session-meta mono", text: `${badge.label} · ${formatRelativeTime(session.updated_at)}` })
-      )
+      h("span", { className: "agent-session-title", title: titleText, text: titleText }),
+      h("span", { className: "agent-session-age mono", title: metaTitle, text: formatCompactAge(session.updated_at) })
+    );
+
+    const openTabLink = h(
+      "a",
+      {
+        className: "agent-session-action agent-session-popout",
+        href: buildSessionTabUrl(session.id),
+        target: "_blank",
+        rel: "noopener noreferrer",
+        "aria-label": `Open ${titleText} in new tab`,
+        title: "Open in new tab",
+        on: { click: (ev) => ev.stopPropagation() },
+      },
+      iconSvg("external-link")
     );
 
     const delBtn = h("button", {
@@ -219,7 +230,8 @@ export function createSidebar(container, store, api, bridge, callbacks) {
       },
     });
 
-    return h("li", { className: isActive ? "agent-session-item is-active" : "agent-session-item", dataset: { sessionId: session.id } }, selectBtn, delBtn);
+    const actionsEl = h("span", { className: "agent-session-actions" }, openTabLink, delBtn);
+    return h("li", { className: isActive ? "agent-session-item is-active" : "agent-session-item", dataset: { sessionId: session.id } }, selectBtn, actionsEl);
   }
 
   function renderSessionList(state) {

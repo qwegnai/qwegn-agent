@@ -37,7 +37,11 @@ export function h(tag, attrs = null, ...children) {
         }
       } else if (val === true) {
         el.setAttribute(key, "");
-      } else {
+      } else if (name === "external-link") {
+    add("path", { d: "M15 3h6v6" });
+    add("path", { d: "M10 14 21 3" });
+    add("path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" });
+  } else {
         el.setAttribute(key, String(val));
       }
     }
@@ -58,7 +62,11 @@ function appendChildren(parent, items) {
       appendChildren(parent, item);
     } else if (item instanceof Node) {
       parent.appendChild(item);
-    } else {
+    } else if (name === "external-link") {
+    add("path", { d: "M15 3h6v6" });
+    add("path", { d: "M10 14 21 3" });
+    add("path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" });
+  } else {
       parent.appendChild(document.createTextNode(String(item)));
     }
   }
@@ -167,6 +175,61 @@ export function formatRelativeTime(iso) {
 }
 
 /**
+ * Formats a compact age label ("now", "5m", "3h", "2d", "12/4") for dense sidebar rows.
+ * @param {string | null | undefined} iso
+ * @returns {string}
+ */
+export function formatCompactAge(iso) {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  if (diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)}d`;
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+/**
+ * Builds a same-origin URL targeting a specific session via ?session=<id>.
+ * Preserves pathname and hash (e.g. /ui/?session=<id>#agent inside Qwegn.app).
+ * @param {string} sessionId
+ * @returns {string}
+ */
+export function buildSessionTabUrl(sessionId) {
+  const sid = String(sessionId || "").trim();
+  try {
+    const url = new URL(window.location.href);
+    if (sid) url.searchParams.set("session", sid);
+    else url.searchParams.delete("session");
+    return url.toString();
+  } catch (_) {
+    return sid ? `?session=${encodeURIComponent(sid)}` : "?";
+  }
+}
+
+/** Reads the requested ?session=<id> deep-link parameter from window.location. */
+export function readRequestedSessionId() {
+  try {
+    return new URLSearchParams(window.location.search).get("session")?.trim() || "";
+  } catch (_) {
+    return "";
+  }
+}
+
+/** Mirrors the active session ID into ?session=<id> without adding history entries. */
+export function syncSessionUrlParam(sessionId) {
+  try {
+    const next = buildSessionTabUrl(sessionId);
+    if (next && next !== window.location.href) {
+      window.history.replaceState(null, "", next);
+    }
+  } catch (_) { /* Ignore history restrictions in sandboxed origins. */ }
+}
+
+/**
  * Formats remaining countdown seconds as MM:SS.
  * @param {number} totalSeconds
  * @returns {string}
@@ -219,7 +282,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 /**
  * Builds a small CSP-safe monochrome 14x14 SVG icon.
- * @param {"copy" | "check" | "undo" | "globe" | "paperclip" | "slash" | "at" | "autopilot" | "plan" | "folder" | "folder-open" | "arrow-up" | "trash"} name
+ * @param {"copy" | "check" | "undo" | "globe" | "paperclip" | "slash" | "at" | "autopilot" | "plan" | "folder" | "folder-open" | "chat" | "arrow-up" | "trash" | "external-link"} name
  * @returns {SVGSVGElement}
  */
 export function iconSvg(name) {
@@ -269,6 +332,10 @@ export function iconSvg(name) {
     add("path", { d: "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" });
     add("path", { d: "M10 11v6" });
     add("path", { d: "M14 11v6" });
+  } else if (name === "external-link") {
+    add("path", { d: "M15 3h6v6" });
+    add("path", { d: "M10 14 21 3" });
+    add("path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" });
   } else {
     add("rect", { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" });
     add("path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" });
