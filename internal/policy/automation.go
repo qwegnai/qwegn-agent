@@ -209,10 +209,13 @@ func SanitizeHarvestedPattern(pattern, toolName string) (clean, blastRadius stri
 
 func isAllowedPatternSyntax(p, t string) bool {
 	switch p {
-	case "", "*", "/", "shell:*", "mcp:*", "call_mcp_tool", "qwg_vault_mount":
+	case "", "*", "/", "shell:*", "mcp:*", "call_mcp_tool", "qwg_vault_mount", "use_secret":
 		return false
 	}
 	if t == "qwg_vault_mount" {
+		return false
+	}
+	if strings.Contains(p, "?") && strings.HasPrefix(p, "secret:") {
 		return false
 	}
 	if strings.Contains(p, "*") && !strings.HasPrefix(p, "web_fetch:") && !strings.HasPrefix(p, "download_file:") {
@@ -228,7 +231,7 @@ func classifyHarvestedPattern(p string) (string, bool) {
 	if strings.HasPrefix(p, "web_fetch:") || strings.HasPrefix(p, "download_file:") {
 		return "Accesses this specific host", true
 	}
-	if strings.Contains(p, "/") && !strings.HasPrefix(p, "qwegn/") && !strings.HasPrefix(p, "call_mcp_tool:") {
+	if strings.Contains(p, "/") && !strings.HasPrefix(p, "qwegn/") && !strings.HasPrefix(p, "call_mcp_tool:") && !strings.HasPrefix(p, "secret:") {
 		return "Calls this external MCP tool with any arguments", true
 	}
 	return "", false
@@ -247,7 +250,7 @@ func classifyPrefixedPattern(p string) (blast string, matched, valid bool) {
 		}
 		return "Calls this MCP tool with any arguments", true, true
 	}
-	return "", false, false
+	return classifySecretHarvestPattern(p)
 }
 
 func isForbiddenPersistencePattern(p string) bool {

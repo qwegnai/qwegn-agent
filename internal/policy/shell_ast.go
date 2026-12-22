@@ -74,6 +74,52 @@ func ParseShellCommandWithHome(command, realHomeDir string) (ParsedShell, error)
 	return res, nil
 }
 
+// CheckSecretShellExfil blocks reflection builtins, indirect execution, and direct secret
+// or /dev/fd/N exfiltration when a shell command binds Vault secrets.
+func CheckSecretShellExfil(parsed ParsedShell, rawCmd string, boundNames []string) string {
+	for _, call := range parsed.Calls {
+		bin := strings.ToLower(call.Bin)
+		switch bin {
+		case "env", "printenv", "set", "export", "declare", "typeset", "compgen",
+			"eval", "exec", "source", ".", "alias",
+			"echo", "printf", "cat", "head", "tail", "od", "xxd", "hexdump",
+			"base64", "strings", "ln", "tee":
+			return fmt.Sprintf("command %q is forbidden when vault secrets are bound", call.Bin)
+		case "git":
+			if hasDangerousGitSecretFlag(call.Args) {
+				return "git config overrides are forbidden when vault secrets are bound"
+			}
+		}
+	}
+	low := strings.ToLower(rawCmd)
+	if strings.Contains(low, "${!") || strings.Contains(low, "set -x") || strings.Contains(low, "set -o xtrace") {
+		return "indirect variable expansion or xtrace is forbidden when vault secrets are bound"
+	}
+	for _, name := range boundNames {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			continue
+		}
+		if strings.Contains(rawCmd, "$"+trimmed) || strings.Contains(rawCmd, "${"+trimmed) {
+			return fmt.Sprintf("direct shell expansion of secret %q is forbidden", trimmed)
+		}
+	}
+	return ""
+}
+
+func hasDangerousGitSecretFlag(args []string) bool {
+	for i := range args {
+		a := args[i]
+		if a == "-c" || strings.HasPrefix(a, "-c") || a == "--config-env" || strings.HasPrefix(a, "--config-env=") {
+			return true
+		}
+		if i > 0 && !strings.HasPrefix(a, "-") && strings.EqualFold(a, "config") {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchShellGlob matches pattern against canonical command text where '*' matches any rune sequence
 // (including '/') and '?' matches any single rune.
 func MatchShellGlob(pattern, text string) bool {

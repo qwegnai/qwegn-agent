@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -25,6 +26,10 @@ const (
 type HTTPTransport struct {
 	endpointURL string
 	apiKey      string
+	headers     map[string]string
+	serverName  string
+	resolver    SecretResolver
+	redactor    OutputRedactor
 	httpClient  *http.Client
 	nextID      atomic.Int64
 }
@@ -39,6 +44,24 @@ func WithHTTPClient(hc *http.Client) Option {
 			return errors.New("mcp: http client must not be nil")
 		}
 		t.httpClient = hc
+		return nil
+	}
+}
+
+// WithHeaders configures extra HTTP headers (may contain secret://NAME placeholders).
+func WithHeaders(headers map[string]string) Option {
+	return func(t *HTTPTransport) error {
+		t.headers = maps.Clone(headers)
+		return nil
+	}
+}
+
+// WithHTTPSecurity configures server identity, secret resolution, and redaction on HTTPTransport.
+func WithHTTPSecurity(serverName string, resolver SecretResolver, redactor OutputRedactor) Option {
+	return func(t *HTTPTransport) error {
+		t.serverName = serverName
+		t.resolver = resolver
+		t.redactor = redactor
 		return nil
 	}
 }
@@ -95,15 +118,19 @@ func (t *HTTPTransport) Call(ctx context.Context, sessionID, requestID, method s
 
 	resp, err := t.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("mcp: post %s: %w", method, err)
+		return nil, fmt.Errorf("mcp: post %s: %s", method, redactStringIfSet(t.redactor, err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxMCPResponseBytes))
 	if err != nil {
-		return nil, fmt.Errorf("mcp: read %s response: %w", method, err)
+		return nil, fmt.Errorf("mcp: read %s response: %s", method, redactStringIfSet(t.redactor, err.Error()))
 	}
-	return decodeRPCResponse(method, isNotification, resp.StatusCode, respBody)
+	res, err := decodeRPCResponse(method, isNotification, resp.StatusCode, respBody)
+	if err != nil {
+		return nil, errors.New(redactStringIfSet(t.redactor, err.Error()))
+	}
+	return res, nil
 }
 
 func (t *HTTPTransport) buildRPCRequest(
@@ -145,7 +172,30 @@ func (t *HTTPTransport) buildRPCRequest(
 	if sessionID != "" {
 		httpReq.Header.Set("X-Session-ID", sessionID)
 	}
+	for k, v := range t.headers {
+		if isBlockedMCPRequestHeader(k) {
+			continue
+		}
+		resolved, err := resolveSecretTokensInValue(ctx, v, t.serverName, t.resolver, t.redactor)
+		if err != nil {
+			return nil, fmt.Errorf("mcp: resolve header %q: %w", k, err)
+		}
+		if strings.ContainsAny(resolved, "\r\n\x00") {
+			return nil, fmt.Errorf("mcp: resolved header %q contains control characters", k)
+		}
+		httpReq.Header.Set(k, resolved)
+	}
 	return httpReq, nil
+}
+
+func isBlockedMCPRequestHeader(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	switch low {
+	case "host", "connection", "content-length", "transfer-encoding", "te", "upgrade":
+		return true
+	default:
+		return strings.HasPrefix(low, "proxy-")
+	}
 }
 
 func decodeRPCResponse(method string, isNotification bool, statusCode int, respBody []byte) (json.RawMessage, error) {

@@ -107,6 +107,9 @@ func (e *Evaluator) resolveEffectiveMode(settings config.Settings, mode config.A
 	if mode == config.ModeAuto && !settings.Locked.AllowAutoMode {
 		return config.ModeAsk
 	}
+	if mode == config.ModeFullAccess && !settings.Locked.AllowFullAccess {
+		return config.ModeAsk
+	}
 	return mode
 }
 
@@ -138,6 +141,16 @@ func (e *Evaluator) classifyBatchItem(ctx context.Context, state *batchEvalState
 		state.results[idx] = evaluateDownloadFile(mode, state.settings, req)
 	case "qwg_vault_mount":
 		state.results[idx] = e.evaluateVaultMount(mode, state.settings, req)
+	case "request_secret":
+		state.results[idx] = evaluateRequestSecret(req)
+	case "vault_http":
+		state.results[idx] = evaluateVaultHTTP(mode, state.settings, req)
+	case "run_shell_with_secrets":
+		res, err := e.evaluateRunShellWithSecrets(ctx, mode, state.settings, req)
+		if err != nil {
+			return err
+		}
+		state.results[idx] = res
 	case "run_shell":
 		return e.classifyBatchShell(state, idx, mode, req)
 	default:

@@ -28,7 +28,7 @@ func WithDecisionClient(client DecisionClient) Option {
 
 func isAlwaysMutatingBuiltin(toolName string) bool {
 	switch toolName {
-	case "edit_file", "download_file", "qwg_vault_mount":
+	case "edit_file", "download_file", "qwg_vault_mount", "run_shell_with_secrets":
 		return true
 	default:
 		return false
@@ -136,6 +136,12 @@ func (e *Evaluator) evaluateReadOnlyMode(
 	}
 	if req.ToolName == "manage_automation" {
 		return evaluateManageAutomation(config.ModeReadOnly, settings, req), nil
+	}
+	if req.ToolName == "vault_http" {
+		return evaluateVaultHTTP(config.ModeReadOnly, settings, req), nil
+	}
+	if req.ToolName == "request_secret" {
+		return evaluateRequestSecret(req), nil
 	}
 	if req.ToolName == "manage_process" {
 		if isManageProcessReadOnly(req.ArgsJSON) {

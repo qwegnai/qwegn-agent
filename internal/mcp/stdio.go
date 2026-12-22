@@ -15,7 +15,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/qwegnai/qwegn-agent/internal/config"
 )
+
+// ErrSecretResolverUnavailable reports a secret:// reference encountered with no resolver configured.
+var ErrSecretResolverUnavailable = errors.New("mcp: secret resolver unavailable for secret:// reference")
 
 const (
 	maxStdioLineBytes   = 4 * 1024 * 1024
@@ -86,9 +91,12 @@ func (s *stderrTail) String() string {
 
 // StdioTransport implements newline-delimited JSON-RPC 2.0 over a child MCP subprocess.
 type StdioTransport struct {
-	command string
-	args    []string
-	env     map[string]string
+	command    string
+	args       []string
+	env        map[string]string
+	serverName string
+	resolver   SecretResolver
+	redactor   OutputRedactor
 
 	nextID atomic.Int64
 	busy   atomic.Bool
@@ -105,19 +113,37 @@ type StdioTransport struct {
 	waitDone  chan struct{}
 }
 
+// StdioOption customizes a StdioTransport.
+type StdioOption func(*StdioTransport)
+
+// WithStdioSecurity configures server identity, secret resolution, and redaction on a StdioTransport.
+func WithStdioSecurity(serverName string, resolver SecretResolver, redactor OutputRedactor) StdioOption {
+	return func(t *StdioTransport) {
+		t.serverName = serverName
+		t.resolver = resolver
+		t.redactor = redactor
+	}
+}
+
 // NewStdioTransport configures a lazily started stdio MCP subprocess transport.
-func NewStdioTransport(command string, args []string, env map[string]string) (*StdioTransport, error) {
+func NewStdioTransport(command string, args []string, env map[string]string, opts ...StdioOption) (*StdioTransport, error) {
 	trimmed := strings.TrimSpace(command)
 	if trimmed == "" {
 		return nil, errors.New("mcp: stdio command must not be empty")
 	}
-	return &StdioTransport{
+	t := &StdioTransport{
 		command: trimmed,
 		args:    append([]string(nil), args...),
-		env:     env,
+		env:     maps.Clone(env),
 		sem:     make(chan struct{}, 1),
 		stderr:  newStderrTail(maxStdioStderrBytes),
-	}, nil
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(t)
+		}
+	}
+	return t, nil
 }
 
 // SessionGeneration returns the current subprocess generation counter.
@@ -189,11 +215,12 @@ func (t *StdioTransport) withStderr(err error) error {
 	if err == nil {
 		return nil
 	}
-	tail := t.stderr.String()
+	cleanErr := errors.New(redactStringIfSet(t.redactor, err.Error()))
+	tail := redactStringIfSet(t.redactor, t.stderr.String())
 	if tail == "" {
-		return err
+		return cleanErr
 	}
-	return fmt.Errorf("%w (stderr: %s)", err, tail)
+	return fmt.Errorf("%s (stderr: %s)", cleanErr.Error(), tail)
 }
 
 func (t *StdioTransport) acquireSlot(ctx context.Context) error {
@@ -259,11 +286,13 @@ func (t *StdioTransport) awaitResponse(ctx context.Context, reader *bufio.Reader
 		return nil, t.withStderr(ctx.Err())
 	case out := <-ch:
 		if out.err != nil {
-			if _, isRPC := errors.AsType[*rpcError](out.err); !isRPC {
+			if rpcErr, isRPC := errors.AsType[*rpcError](out.err); !isRPC {
 				// Reap first: EOF on stdout does not imply the stderr copy
 				// goroutine has finished; cmd.Wait() (via reset) does.
 				t.reset()
 				return nil, t.withStderr(out.err)
+			} else if t.redactor != nil {
+				return nil, &rpcError{code: rpcErr.code, method: rpcErr.method, message: t.redactor.RedactString(rpcErr.message)}
 			}
 			return nil, out.err
 		}
@@ -333,7 +362,16 @@ func (t *StdioTransport) ensureStartedLocked() error {
 		t.stderr = newStderrTail(maxStdioStderrBytes)
 	}
 
-	env, enrichedPath := buildStdioEnv(t.env)
+	resolvedEnv := make(map[string]string, len(t.env))
+	for k, v := range t.env {
+		val, resolveErr := resolveSecretTokensInValue(context.Background(), v, t.serverName, t.resolver, t.redactor)
+		if resolveErr != nil {
+			return fmt.Errorf("mcp stdio: resolve env %q: %w", k, resolveErr)
+		}
+		resolvedEnv[k] = val
+	}
+	env, enrichedPath := buildStdioEnv(resolvedEnv)
+	clear(resolvedEnv)
 	resolvedCmd := resolveStdioCommand(t.command, enrichedPath)
 
 	procCtx, cancel := context.WithCancel(context.Background())
@@ -439,6 +477,9 @@ func buildStdioEnv(customEnv map[string]string) ([]string, string) {
 		k, _, ok := strings.Cut(entry, "=")
 		if !ok {
 			out = append(out, entry)
+			continue
+		}
+		if config.IsAlwaysScrubbedHostEnvKey(k) {
 			continue
 		}
 		if v, hasOverride := overrides[k]; hasOverride {

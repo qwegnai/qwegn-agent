@@ -26,14 +26,16 @@ type Tool interface {
 
 // RegistryDeps holds concrete/mock dependencies for constructing a frozen 8-tool Registry.
 type RegistryDeps struct {
-	Runner        sandbox.Runner
-	Blobs         BlobStore
-	Plans         PlanStore
-	MCP           MCPCaller
-	MCPSearch     MCPSearcher
-	Screener      ScreenClient
-	Skills        *config.SkillCatalog
-	WebHTTPClient *http.Client
+	Runner          sandbox.Runner
+	Blobs           BlobStore
+	Plans           PlanStore
+	MCP             MCPCaller
+	MCPSearch       MCPSearcher
+	Screener        ScreenClient
+	Skills          *config.SkillCatalog
+	WebHTTPClient   *http.Client
+	Vault           SecretVault
+	VaultHTTPClient *http.Client
 }
 
 // Registry owns the 8 deterministic v1.0 tools plus on-demand MCP catalog invocation.
@@ -160,6 +162,9 @@ func NewRegistry(deps RegistryDeps) (*Registry, error) {
 	r.byName[ManageAutomationToolName] = newManageAutomationTool()
 	for _, wt := range buildWebTools(newWebRuntime(deps.WebHTTPClient)) {
 		r.byName[wt.Name()] = wt
+	}
+	for _, vt := range buildVaultTools(deps.Vault, deps.Runner, deps.VaultHTTPClient) {
+		r.byName[vt.Name()] = vt
 	}
 	return r, nil
 }

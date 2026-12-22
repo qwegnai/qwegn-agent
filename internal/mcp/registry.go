@@ -52,10 +52,39 @@ type CatalogTool struct {
 // Registry manages the built-in Qwegn MCP client plus optional external MCP servers,
 // tracking live per-server availability for the sidebar indicator and routing tool calls.
 type Registry struct {
-	mu      sync.RWMutex
-	qwegn   *managedServer
-	servers []*managedServer
-	byName  map[string]*managedServer
+	mu       sync.RWMutex
+	qwegn    *managedServer
+	servers  []*managedServer
+	byName   map[string]*managedServer
+	resolver SecretResolver
+	redactor OutputRedactor
+}
+
+// SetSecretSecurity wires a Vault SecretResolver and OutputRedactor onto external MCP servers.
+// Call Reload or invoke before building externals so newly created transports inherit them.
+func (r *Registry) SetSecretSecurity(resolver SecretResolver, redactor OutputRedactor) {
+	r.mu.Lock()
+	r.resolver = resolver
+	r.redactor = redactor
+	for _, s := range r.servers {
+		if s.builtin || s.client == nil {
+			continue
+		}
+		s.client.redactor = redactor
+		switch tr := s.client.transport.(type) {
+		case *StdioTransport:
+			tr.mu.Lock()
+			tr.serverName = s.name
+			tr.resolver = resolver
+			tr.redactor = redactor
+			tr.mu.Unlock()
+		case *HTTPTransport:
+			tr.serverName = s.name
+			tr.resolver = resolver
+			tr.redactor = redactor
+		}
+	}
+	r.mu.Unlock()
 }
 
 // NewRegistry builds a Registry wrapping the required built-in qwegn *Client and external configs.
@@ -79,7 +108,7 @@ func NewRegistry(qwegnClient *Client, externals []config.ExternalMCPServerConfig
 		},
 	}
 
-	servers, byName := buildServerList(qwegnEntry, externals)
+	servers, byName := buildServerList(qwegnEntry, externals, nil, nil)
 	return &Registry{
 		qwegn:   qwegnEntry,
 		servers: servers,
@@ -87,7 +116,7 @@ func NewRegistry(qwegnClient *Client, externals []config.ExternalMCPServerConfig
 	}, nil
 }
 
-func buildServerList(qwegnEntry *managedServer, externals []config.ExternalMCPServerConfig) ([]*managedServer, map[string]*managedServer) {
+func buildServerList(qwegnEntry *managedServer, externals []config.ExternalMCPServerConfig, resolver SecretResolver, redactor OutputRedactor) ([]*managedServer, map[string]*managedServer) {
 	servers := []*managedServer{qwegnEntry}
 	byName := map[string]*managedServer{"qwegn": qwegnEntry}
 
@@ -95,7 +124,7 @@ func buildServerList(qwegnEntry *managedServer, externals []config.ExternalMCPSe
 		if !ext.IsEnabled() {
 			continue
 		}
-		srv, err := buildExternalManagedServer(ext)
+		srv, err := buildExternalManagedServer(ext, resolver, redactor)
 		if err != nil {
 			servers = append(servers, &managedServer{
 				name:      ext.Name,
@@ -133,14 +162,14 @@ func (r *Registry) lookupServer(name string) (*managedServer, bool) {
 	return srv, ok
 }
 
-func buildExternalManagedServer(ext config.ExternalMCPServerConfig) (*managedServer, error) {
+func buildExternalManagedServer(ext config.ExternalMCPServerConfig, resolver SecretResolver, redactor OutputRedactor) (*managedServer, error) {
 	var tr Transport
 	var err error
 	switch ext.Transport {
 	case "http":
-		tr, err = newExternalHTTPTransport(ext.URL)
+		tr, err = newExternalHTTPTransport(ext.URL, ext.Name, ext.Headers, resolver, redactor)
 	case "stdio":
-		tr, err = NewStdioTransport(ext.Command, ext.Args, ext.Env)
+		tr, err = NewStdioTransport(ext.Command, ext.Args, ext.Env, WithStdioSecurity(ext.Name, resolver, redactor))
 	default:
 		return nil, fmt.Errorf("unsupported transport %q", ext.Transport)
 	}
@@ -150,6 +179,7 @@ func buildExternalManagedServer(ext config.ExternalMCPServerConfig) (*managedSer
 	c := &Client{
 		transport: tr,
 		allowlist: slices.Clone(ext.Allowlist),
+		redactor:  redactor,
 	}
 	return &managedServer{
 		name:      ext.Name,
@@ -168,13 +198,13 @@ func buildExternalManagedServer(ext config.ExternalMCPServerConfig) (*managedSer
 	}, nil
 }
 
-func newExternalHTTPTransport(endpointURL string) (*HTTPTransport, error) {
+func newExternalHTTPTransport(endpointURL, serverName string, headers map[string]string, resolver SecretResolver, redactor OutputRedactor) (*HTTPTransport, error) {
 	u, err := url.Parse(strings.TrimSpace(endpointURL))
 	if err != nil {
 		return nil, err
 	}
 	if strings.ToLower(u.Scheme) == "http" {
-		return NewHTTPTransport(endpointURL, "")
+		return NewHTTPTransport(endpointURL, "", WithHeaders(headers), WithHTTPSecurity(serverName, resolver, redactor))
 	}
 	if strings.ToLower(u.Scheme) != "https" || u.Host == "" {
 		return nil, errors.New("external HTTP MCP requires https:// or loopback http://")
@@ -185,10 +215,13 @@ func newExternalHTTPTransport(endpointURL string) (*HTTPTransport, error) {
 	} else {
 		transport = &http.Transport{}
 	}
-	return &HTTPTransport{
+	t := &HTTPTransport{
 		endpointURL: u.String(),
 		httpClient:  &http.Client{Timeout: defaultMCPTimeout, Transport: transport},
-	}, nil
+	}
+	_ = WithHeaders(headers)(t)
+	_ = WithHTTPSecurity(serverName, resolver, redactor)(t)
+	return t, nil
 }
 
 // CuratedDefinitions delegates to the built-in qwegn MCP client so the KV-cached tool prefix stays frozen.
@@ -292,7 +325,10 @@ func (r *Registry) Reconnect(ctx context.Context, name string) (config.MCPServer
 // Reload replaces external MCP servers from fresh configuration, closes removed transports,
 // resets the built-in qwegn client, and re-probes every server concurrently.
 func (r *Registry) Reload(ctx context.Context, externals []config.ExternalMCPServerConfig) []config.MCPServerStatus {
-	servers, byName := buildServerList(r.qwegn, externals)
+	r.mu.RLock()
+	resolver, redactor := r.resolver, r.redactor
+	r.mu.RUnlock()
+	servers, byName := buildServerList(r.qwegn, externals, resolver, redactor)
 
 	r.mu.Lock()
 	var toClose []*managedServer

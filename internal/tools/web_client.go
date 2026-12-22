@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -175,23 +176,26 @@ func isBlockedAddr(addr netip.Addr) bool {
 }
 
 func isBlockedIPv4(addr netip.Addr) bool {
-	b := addr.As4()
-	if b[0] == 0 {
-		return true // 0.0.0.0/8 ("this network")
-	}
-	if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
-		return true // 100.64.0.0/10 (CGNAT)
-	}
-	if b[0] == 169 && b[1] == 254 {
-		return true // 169.254.0.0/16 (link-local / cloud metadata)
-	}
-	if b[0] == 192 && b[1] == 0 && b[2] == 0 {
-		return true // 192.0.0.0/24 (IETF protocol assignments)
-	}
-	if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
-		return true // 198.18.0.0/15 (benchmarking)
+	for _, p := range blockedIPv4Prefixes() {
+		if p.Contains(addr) {
+			return true
+		}
 	}
 	return false
+}
+
+func blockedIPv4Prefixes() []netip.Prefix {
+	return []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
 }
 
 func isBlockedIPv6(addr netip.Addr) bool {
@@ -204,7 +208,29 @@ func isBlockedIPv6(addr netip.Addr) bool {
 	if netip.MustParsePrefix("100::/64").Contains(addr) {
 		return true
 	}
+	if netip.MustParsePrefix("2001:db8::/32").Contains(addr) {
+		return true
+	}
 	return netip.MustParsePrefix("fc00::/7").Contains(addr) || netip.MustParsePrefix("fe80::/10").Contains(addr)
+}
+
+func newVaultHTTPTransport(targetHost string) *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   ssrfDialControl,
+	}
+	return &http.Transport{
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     false,
+		DisableCompression:    true,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ServerName: targetHost,
+		},
+	}
 }
 
 func validatePublicURL(rawURL string, allowlist, denylist []string) (*url.URL, error) {

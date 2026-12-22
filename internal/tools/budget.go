@@ -13,6 +13,7 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
+	"github.com/qwegnai/qwegn-agent/internal/vault"
 )
 
 const (
@@ -189,6 +190,10 @@ type ExecEnv struct {
 	AskUser                 func(ctx context.Context, req AskUserRequest) (AskUserResponse, error)
 	DelegateTask            func(ctx context.Context, req DelegateTaskRequest) (DelegateTaskResult, error)
 	ManageAutomation        func(ctx context.Context, rawArgs json.RawMessage) (json.RawMessage, error)
+	RequestSecret           func(ctx context.Context, req SecretRequestPayload) (SecretRequestResult, error)
+	Redactor                *vault.SessionRedactor
+	ActorKind               string
+	ActorID                 string
 }
 
 // EditMeta records file mutation metadata emitted by edit_file for persistence and Undo.

@@ -35,6 +35,7 @@ type resettableTransport interface {
 type Client struct {
 	transport Transport
 	allowlist []string
+	redactor  OutputRedactor
 
 	initMu      sync.Mutex
 	mu          sync.Mutex
@@ -186,7 +187,7 @@ func (c *Client) callUnfiltered(ctx context.Context, sessionID, requestID, name 
 	}
 	raw, err := c.transport.Call(ctx, sessionID, requestID, "tools/call", params)
 	if err != nil {
-		return CallResult{}, fmt.Errorf("mcp: tools/call(%s): %w", name, err)
+		return CallResult{}, fmt.Errorf("mcp: tools/call(%s): %s", name, redactStringIfSet(c.redactor, err.Error()))
 	}
 
 	var wire struct {
@@ -197,7 +198,7 @@ func (c *Client) callUnfiltered(ctx context.Context, sessionID, requestID, name 
 		IsError bool `json:"isError"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
-		return CallResult{}, fmt.Errorf("mcp: decode tools/call(%s): %w", name, err)
+		return CallResult{}, fmt.Errorf("mcp: decode tools/call(%s): %s", name, redactStringIfSet(c.redactor, err.Error()))
 	}
 
 	var parts []string
@@ -206,8 +207,9 @@ func (c *Client) callUnfiltered(ctx context.Context, sessionID, requestID, name 
 			parts = append(parts, item.Text)
 		}
 	}
+	content := redactBytesIfSet(c.redactor, []byte(strings.Join(parts, "\n")))
 	return CallResult{
-		Content: []byte(strings.Join(parts, "\n")),
+		Content: content,
 		IsError: wire.IsError,
 	}, nil
 }

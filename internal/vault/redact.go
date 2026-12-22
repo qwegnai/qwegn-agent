@@ -187,16 +187,18 @@ func redactOneLine(m *acMatcher, line []byte) []byte {
 	if len(line) == 0 {
 		return line
 	}
-	// Fast path: direct Aho-Corasick match replacement on raw bytes.
+	candidate := line
+	// First pass: direct Aho-Corasick match replacement on raw bytes.
 	if m.hasMatch(line) {
-		return m.replaceAll(line, []byte(redactedToken))
+		candidate = m.replaceAll(line, []byte(redactedToken))
 	}
-	// Secondary check: strip ANSI/CSI/OSC/DCS/C1/invisible/zero-width/Tag chars and re-scan.
-	stripped := stripInvisibleAndANSI(line)
-	if len(stripped) != len(line) && m.hasMatch(stripped) {
+	// Always run secondary ANSI/ZW check on the resulting line so a raw match
+	// on the same line can never mask a second ANSI/zero-width-split secret.
+	stripped := stripInvisibleAndANSI(candidate)
+	if len(stripped) != len(candidate) && m.hasMatch(stripped) {
 		return []byte(redactedLineToken)
 	}
-	return line
+	return candidate
 }
 
 func buildRedactionVariants(secret []byte) [][]byte {

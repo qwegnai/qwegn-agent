@@ -62,25 +62,28 @@ type GuardClient interface {
 
 // EvalRequest carries all inputs needed to authorize one tool invocation.
 type EvalRequest struct {
-	SessionID          string
-	Mode               config.ApprovalMode
-	ExecutionScope     config.ExecutionScope // Host Mode posture for this session ("sandbox" default).
-	UserGoal           string                // Active turn goal used for intent-vs-action alignment screening.
-	AdditionalRoots    []string              // User-attached extra roots readable/writable without leaving Seatbelt.
-	WorkspaceRoot      string
-	RealHomeDir        string
-	ToolName           string
-	Mutating           bool
-	ArgsJSON           string
-	Command            string // Populated for run_shell.
-	EditedPath         string // Clean relative workspace path for edit_file / download_file.
-	TargetURL          string // Target URL for web_fetch / download_file.
-	SessionWebEnabled  bool   // True when active session has web tools enabled.
-	Autopilot          bool   // True when Autopilot/Goal execution posture is active.
-	Unattended         bool   // True for background automation runs (Seatbelt-only, fail-closed on ask).
-	PlanMode           bool   // True when read-only Plan Mode is active.
-	VaultWorkspacePath string // Target workspace path for qwg_vault_mount.
-	SessionAllowRules  []string
+	SessionID           string
+	Mode                config.ApprovalMode
+	ExecutionScope      config.ExecutionScope // Host Mode posture for this session ("sandbox" default).
+	UserGoal            string                // Active turn goal used for intent-vs-action alignment screening.
+	AdditionalRoots     []string              // User-attached extra roots readable/writable without leaving Seatbelt.
+	WorkspaceRoot       string
+	RealHomeDir         string
+	ToolName            string
+	Mutating            bool
+	ArgsJSON            string
+	Command             string // Populated for run_shell.
+	EditedPath          string // Clean relative workspace path for edit_file / download_file.
+	TargetURL           string // Target URL for web_fetch / download_file.
+	SessionWebEnabled   bool   // True when active session has web tools enabled.
+	Autopilot           bool   // True when Autopilot/Goal execution posture is active.
+	Unattended          bool   // True for background automation runs (Seatbelt-only, fail-closed on ask).
+	PlanMode            bool   // True when read-only Plan Mode is active.
+	VaultWorkspacePath  string // Target workspace path for qwg_vault_mount.
+	SessionAllowRules   []string
+	SecretsMeta         map[string]SecretMeta // Non-secret Vault metadata keyed by NAME.
+	BoundSecrets        []string              // Automation-bound secret names (unattended only).
+	SessionSecretGrants []string              // In-RAM session-approved secret names (interactive only).
 }
 
 // EvalResult reports the authorization decision, risk/guard telemetry, and approval eligibility.
@@ -184,18 +187,28 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 		return finalizeUnattendedDecision(req, res), err
 	}
 
+	res, err := e.dispatchByTool(ctx, mode, settings, req)
+	return finalizeUnattendedDecision(req, res), err
+}
+
+func (e *Evaluator) dispatchByTool(ctx context.Context, mode config.ApprovalMode, settings config.Settings, req EvalRequest) (EvalResult, error) {
 	switch req.ToolName {
 	case "edit_file":
-		return finalizeUnattendedDecision(req, e.evaluateEditFile(mode, settings, req)), nil
+		return e.evaluateEditFile(mode, settings, req), nil
 	case "download_file":
-		return finalizeUnattendedDecision(req, evaluateDownloadFile(mode, settings, req)), nil
+		return evaluateDownloadFile(mode, settings, req), nil
 	case "qwg_vault_mount":
-		return finalizeUnattendedDecision(req, e.evaluateVaultMount(mode, settings, req)), nil
+		return e.evaluateVaultMount(mode, settings, req), nil
+	case "request_secret":
+		return evaluateRequestSecret(req), nil
+	case "vault_http":
+		return evaluateVaultHTTP(mode, settings, req), nil
+	case "run_shell_with_secrets":
+		return e.evaluateRunShellWithSecrets(ctx, mode, settings, req)
 	case "run_shell":
-		res, err := e.evaluateRunShell(ctx, mode, settings, req)
-		return finalizeUnattendedDecision(req, res), err
+		return e.evaluateRunShell(ctx, mode, settings, req)
 	default:
-		return finalizeUnattendedDecision(req, e.evaluateOtherTool(ctx, mode, settings, req)), nil
+		return e.evaluateOtherTool(ctx, mode, settings, req), nil
 	}
 }
 
@@ -1499,7 +1512,7 @@ func guardResponseToEvalResult(resp engine.GuardResponse) EvalResult {
 func isReadOnlyTool(name string) bool {
 	switch name {
 	case "read_file", "search_files", "load_skill", "update_plan", "ask_user", "search_mcp_tools", "delegate_task", "manage_process",
-		"qwg_vault_query", "qwg_vault_status", "qwg_episodic_recover":
+		"vault_list_secrets", "qwg_vault_query", "qwg_vault_status", "qwg_episodic_recover":
 		return true
 	default:
 		return false
