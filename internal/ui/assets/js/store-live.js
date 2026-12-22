@@ -61,15 +61,6 @@ export function rebuildRecentWorkspaces(state) {
   return prev.length !== state.recentWorkspaces.length || prev.some((v, i) => v !== state.recentWorkspaces[i]);
 }
 
-export function clearPlanAndQuestions(state) {
-  state.plan = null;
-  state.queue = [];
-  state.questionsById = new Map();
-  state.subagents = [];
-  state.agentEdges = [];
-  state.processes = [];
-}
-
 export function hydratePlanAndQuestions(state, detail) {
   state.plan = detail?.plan ? { ...detail.plan, items: Array.isArray(detail.plan.items) ? detail.plan.items.slice() : [] } : null;
   state.queue = Array.isArray(detail?.queue) ? detail.queue.map((q) => ({ ...q })) : [];

@@ -11,7 +11,7 @@ import { h } from "../dom.js";
  * @param {string} diffText
  * @returns {{added: number, removed: number}}
  */
-export function countDiffLines(diffText) {
+function countDiffLines(diffText) {
   let added = 0;
   let removed = 0;
   for (const rawLine of String(diffText || "").split("\n")) {

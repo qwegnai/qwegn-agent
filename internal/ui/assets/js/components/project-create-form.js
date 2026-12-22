@@ -50,7 +50,7 @@ export function createProjectCreateForm({ store, api, bridge, onCreateSession })
     type: "button",
     className: "btn btn-sm",
     text: "Browse…",
-    title: "Choose folder with standard OS dialog (includes New Folder)",
+    title: "Choose folder with OS picker (includes New Folder)",
     on: {
       click: async () => {
         if (pickingFolder || creating) return;
@@ -75,43 +75,6 @@ export function createProjectCreateForm({ store, api, bridge, onCreateSession })
           pickingFolder = false;
           browseBtn.disabled = false;
           browseBtn.textContent = "Browse…";
-        }
-      },
-    },
-  });
-
-  const mkdirBtn = h("button", {
-    id: "agent-new-project-mkdir-btn",
-    type: "button",
-    className: "btn btn-sm",
-    text: "+ New Folder",
-    title: "Create typed folder on disk if missing",
-    on: {
-      click: async () => {
-        if (pickingFolder || creating) return;
-        setError("");
-        const raw = pathInput.value.trim();
-        if (!raw) {
-          const base = String(store.getState().settings?.locked?.allowed_workspace_roots?.[0] || "~/Developer").replace(/\/+$/, "");
-          const scaffold = `${base}/new-project`;
-          pathInput.value = scaffold;
-          pathInput.focus();
-          pathInput.setSelectionRange(scaffold.lastIndexOf("/") + 1, scaffold.length);
-          return;
-        }
-        creating = true;
-        mkdirBtn.disabled = true;
-        try {
-          const res = await api.createWorkspace(raw);
-          const canon = res?.canonical_path || raw;
-          pathInput.value = canon;
-          fillBasenameIfEmpty(canon);
-          bridge?.showToast?.(res?.created ? `Created folder ${canon}` : `Folder ready: ${canon}`, false);
-        } catch (err) {
-          setError(err?.message || "Failed to create folder.");
-        } finally {
-          creating = false;
-          mkdirBtn.disabled = false;
         }
       },
     },
@@ -166,8 +129,7 @@ export function createProjectCreateForm({ store, api, bridge, onCreateSession })
     "div",
     { id: "agent-new-project-form", className: "agent-new-project-form", hidden: true },
     nameInput,
-    pathInput,
-    h("div", { className: "agent-new-project-picker-row" }, browseBtn, mkdirBtn),
+    h("div", { className: "agent-new-project-path-row" }, pathInput, browseBtn),
     errorEl,
     h(
       "div",

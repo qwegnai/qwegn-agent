@@ -32,7 +32,7 @@ function parseQuestionOption(raw) {
  * @param {unknown} rawOptions
  * @returns {Array<{ raw: string, label: string, recommended: boolean, letter: string, idx: number }>}
  */
-export function orderedQuestionOptions(rawOptions) {
+function orderedQuestionOptions(rawOptions) {
   if (!Array.isArray(rawOptions)) return [];
   const parsed = rawOptions.map((raw, idx) => ({ ...parseQuestionOption(raw), idx }));
   parsed.sort((a, b) => Number(b.recommended) - Number(a.recommended) || a.idx - b.idx);

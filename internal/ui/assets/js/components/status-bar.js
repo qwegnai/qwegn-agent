@@ -73,6 +73,7 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
     id: "agent-load-sidecar-btn",
     type: "button",
     className: "btn btn-sm",
+    hidden: typeof bridge?.openSwitchModelModal !== "function",
     text: "Load Decision…",
     on: {
       click: () => {
@@ -146,6 +147,7 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
     id: "agent-switch-plain-btn",
     type: "button",
     className: "btn btn-sm",
+    hidden: typeof bridge?.switchToPlainChat !== "function",
     text: "Plain Chat",
     on: {
       click: () => {

@@ -15,7 +15,7 @@ import { resolveHostModeCapability, resolveSessionHostMode } from "./host-mode.j
  * @param {Record<string, any> | null} settings
  * @returns {boolean}
  */
-export function resolveSessionWebEnabled(session, settings) {
+function resolveSessionWebEnabled(session, settings) {
   if (settings?.locked?.allow_web_tools === false) return false;
   if (typeof session?.params?.web_enabled === "boolean") {
     return session.params.web_enabled;
@@ -28,7 +28,7 @@ export function resolveSessionWebEnabled(session, settings) {
  * @param {Record<string, any> | null} session
  * @returns {boolean}
  */
-export function resolveSessionPlanMode(session) {
+function resolveSessionPlanMode(session) {
   return Boolean(session?.params?.plan_mode);
 }
 
@@ -99,7 +99,7 @@ export async function activateGoalMode({ store, api, bridge, rootEl, quiet = fal
  * @param {Record<string, any> | null} session
  * @returns {boolean}
  */
-export function resolveSessionAutopilotEnabled(session) {
+function resolveSessionAutopilotEnabled(session) {
   return Boolean(session?.params?.autopilot);
 }
 

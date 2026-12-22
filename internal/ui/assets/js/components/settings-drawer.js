@@ -87,6 +87,7 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
   });
 
   const mainGroups = buildMainSettingsGroups({
+    canLoadDecisionModel: typeof bridge?.openSwitchModelModal === "function",
     onOpenSubview: (name, triggerBtn, opts = {}) => {
       if (triggerBtn) focusReturnMap.set(dialogEl, triggerBtn);
       subviews.open(name, snapshot, opts);

@@ -13,7 +13,7 @@ import { addSessionFolder } from "./host-mode.js";
  * @param {string} raw
  * @returns {{ mode: "plan" | "goal" | "adddir" | "", prompt: string }}
  */
-export function parseComposerSlashPrefix(raw) {
+function parseComposerSlashPrefix(raw) {
   const trimmed = String(raw || "").trim();
   const planMatch = trimmed.match(/^\/plan(?:\s+([\s\S]*))?$/i);
   if (planMatch) return { mode: "plan", prompt: (planMatch[1] || "").trim() };

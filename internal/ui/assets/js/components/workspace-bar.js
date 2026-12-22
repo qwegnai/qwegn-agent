@@ -76,24 +76,17 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
   const applyBtn = h("button", {
     id: "agent-workspace-apply-btn",
     type: "submit",
-    className: "btn btn-sm",
-    text: "Set",
+    className: "btn btn-primary btn-sm",
+    hidden: true,
+    text: "Apply",
   });
 
   const browseBtn = h("button", {
     id: "agent-workspace-browse-btn",
     type: "button",
     className: "btn btn-sm",
-    text: "Browse…",
-    title: "Choose folder with standard OS dialog (includes New Folder)",
-  });
-
-  const mkdirBtn = h("button", {
-    id: "agent-workspace-mkdir-btn",
-    type: "button",
-    className: "btn btn-sm",
-    text: "+ Folder",
-    title: "Create typed folder on disk and set as workspace",
+    text: "Change…",
+    title: "Change primary workspace folder (OS picker includes New Folder)",
   });
 
   const mountVaultBtn = h("button", {
@@ -123,7 +116,7 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     h("label", { for: "agent-workspace-input", className: "agent-field-label", text: "Workspace" }),
     wsInput,
     wsDatalist,
-    h("div", { className: "agent-workspace-picker-btns" }, browseBtn, mkdirBtn, attachedFolders.button, applyBtn, mountVaultBtn)
+    h("div", { className: "agent-workspace-picker-btns" }, applyBtn, browseBtn, attachedFolders.button, mountVaultBtn)
   );
 
   const attachedRootsRow = attachedFolders.rowEl;
@@ -252,8 +245,26 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
   titleInput.addEventListener("blur", commitTitleRename);
   titleInput.addEventListener("keydown", onTitleKeydown);
 
-  const onWsInput = () => setWsError("");
+  function syncApplyVisibility(session = store.getState().activeSession) {
+    const dirty = Boolean(session) && wsInput.value.trim() !== lastSyncedWorkspace;
+    applyBtn.hidden = !dirty;
+  }
+
+  const onWsInput = () => {
+    setWsError("");
+    syncApplyVisibility();
+  };
   wsInput.addEventListener("input", onWsInput);
+
+  const onWsKeydown = (ev) => {
+    if (ev.key === "Escape") {
+      wsInput.value = lastSyncedWorkspace;
+      setWsError("");
+      syncApplyVisibility();
+      wsInput.blur();
+    }
+  };
+  wsInput.addEventListener("keydown", onWsKeydown);
 
   async function applyWorkspacePath(rawPath, { createIfMissing = false } = {}) {
     if (applyBtn.getAttribute("aria-disabled") === "true" || applyingWorkspace) {
@@ -266,7 +277,6 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     applyingWorkspace = true;
     applyBtn.setAttribute("aria-disabled", "true");
     browseBtn.disabled = true;
-    mkdirBtn.disabled = true;
     try {
       let targetPath = "";
       let vaultAuthorized = false;
@@ -293,6 +303,7 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
       }
       wsInput.value = targetPath;
       lastSyncedWorkspace = targetPath;
+      syncApplyVisibility(session);
       announce(
         callbacks.rootEl,
         targetPath ? `Workspace set to ${targetPath}` : "Workspace cleared"
@@ -334,28 +345,11 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     } catch (err) {
       setWsError(err?.message || "Failed to open OS folder picker.");
     } finally {
-      browseBtn.textContent = "Browse…";
+      browseBtn.textContent = "Change…";
       update(store.getState());
     }
   };
   browseBtn.addEventListener("click", onWsBrowse);
-
-  const onWsMkdir = async () => {
-    if (applyingWorkspace || mkdirBtn.disabled) return;
-    const raw = wsInput.value.trim();
-    if (!raw) {
-      const roots = store.getState().settings?.locked?.allowed_workspace_roots || [];
-      const base = String(roots[0] || "~/Developer").replace(/\/+$/, "");
-      const scaffold = `${base}/new-workspace`;
-      wsInput.value = scaffold;
-      wsInput.focus();
-      const idx = scaffold.lastIndexOf("/") + 1;
-      wsInput.setSelectionRange(idx, scaffold.length);
-      return;
-    }
-    await applyWorkspacePath(raw, { createIfMissing: true });
-  };
-  mkdirBtn.addEventListener("click", onWsMkdir);
 
   const onAuthorizeVault = async () => {
     if (authorizing) return;
@@ -439,11 +433,11 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
       titleInput.value = "";
     }
 
+    syncApplyVisibility(session);
     titleInput.disabled = !session;
     openTabBtn.hidden = !session;
     if (session?.id) openTabBtn.setAttribute("href", buildSessionTabUrl(session.id));
     browseBtn.disabled = isBusy;
-    mkdirBtn.disabled = isBusy;
     applyBtn.setAttribute("aria-disabled", isBusy ? "true" : "false");
     const showBusyNote = Boolean(isBusy && session);
     busyHintEl.hidden = !showBusyNote;
@@ -456,8 +450,12 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
 
     const hasWorkspace = Boolean(session?.workspace_root);
     const vaultAuthorized = Boolean(session?.vault_authorized);
-    mountVaultBtn.hidden = !(hasWorkspace && vaultAuthorized);
-    vaultAuthBanner.hidden = !(hasWorkspace && !vaultAuthorized);
+    const canMountVault = typeof bridge?.openMemoryPackModal === "function";
+    const canAuthVault =
+      typeof bridge?.fetchFreshEngineSettings === "function" &&
+      typeof bridge?.saveEngineSettings === "function";
+    mountVaultBtn.hidden = !(canMountVault && hasWorkspace && vaultAuthorized);
+    vaultAuthBanner.hidden = !(canAuthVault && hasWorkspace && !vaultAuthorized);
     attachedFolders.update(state);
 
     const suggestions = Array.from(
@@ -480,10 +478,10 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     titleInput.removeEventListener("blur", commitTitleRename);
     titleInput.removeEventListener("keydown", onTitleKeydown);
     wsInput.removeEventListener("input", onWsInput);
+    wsInput.removeEventListener("keydown", onWsKeydown);
     wsForm.removeEventListener("submit", onWsSubmit);
     browseBtn.removeEventListener("click", onWsBrowse);
     attachedFolders.destroy();
-    mkdirBtn.removeEventListener("click", onWsMkdir);
     authBtn.removeEventListener("click", onAuthorizeVault);
     container.replaceChildren();
   }

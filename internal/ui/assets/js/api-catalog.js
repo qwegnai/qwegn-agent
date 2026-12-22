@@ -9,8 +9,6 @@ export function createCatalogApiMethods(requestJson) {
     pickWorkspace: (initialPath = "", prompt = "") =>
       requestJson("POST", "/v1/agent/workspaces/pick", { initial_path: initialPath, prompt }),
     createWorkspace: (path) => requestJson("POST", "/v1/agent/workspaces/create", { path }),
-    patchProject: (projectId, patch = {}) =>
-      requestJson("PATCH", `/v1/agent/projects/${encodeURIComponent(projectId)}`, patch),
     deleteProject: (projectId, confirm = false) =>
       requestJson("DELETE", `/v1/agent/projects/${encodeURIComponent(projectId)}${confirm ? "?confirm=true" : ""}`),
     listPresets: () => requestJson("GET", "/v1/agent/presets"),
@@ -44,8 +42,6 @@ export function createCatalogApiMethods(requestJson) {
       requestJson("POST", `/v1/agent/subagents/${encodeURIComponent(runId)}/merge`, { force: Boolean(force) }),
     discardSubagent: (runId) =>
       requestJson("POST", `/v1/agent/subagents/${encodeURIComponent(runId)}/discard`, {}),
-    listProcesses: (sessionId) =>
-      requestJson("GET", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/processes`),
     readProcessOutput: (sessionId, procId, offset = 0, maxBytes = 16384) =>
       requestJson(
         "GET",
@@ -53,8 +49,6 @@ export function createCatalogApiMethods(requestJson) {
       ),
     killProcess: (sessionId, procId) =>
       requestJson("POST", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/processes/${encodeURIComponent(procId)}/kill`, {}),
-    listQueue: (sessionId) =>
-      requestJson("GET", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/queue`),
     enqueueMessage: (sessionId, payload = {}) =>
       requestJson("POST", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/queue`, payload),
     updateQueuedMessage: (sessionId, itemId, payload = {}) =>

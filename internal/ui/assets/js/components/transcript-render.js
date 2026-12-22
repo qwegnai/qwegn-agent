@@ -109,7 +109,7 @@ export function renderMarkdownInto(el, text, bridge, streaming) {
   el.textContent = text || "";
 }
 
-export function findToolRunForPart(msg, part, toolRunsById) {
+function findToolRunForPart(msg, part, toolRunsById) {
   const runId = part.payload?.tool_run_id;
   if (runId && toolRunsById.has(runId)) return toolRunsById.get(runId);
   const callId = part.payload?.tool_call_id || part.payload?.call_id || part.payload?.id;
@@ -170,7 +170,7 @@ export function renderEmptyConversationStage(rootEl, emptyStageEl, composerInput
   ]);
 }
 
-export function renderMessagePart(msg, part, state, deps, mountedRunIds, mountedApprovalIds) {
+function renderMessagePart(msg, part, state, deps, mountedRunIds, mountedApprovalIds) {
   const kind = part.kind || "text";
   if (kind === "text") {
     if (msg.role === "user") {
@@ -338,7 +338,7 @@ export function formatTurnStatusText(session, liveTurn, messages, questionsById)
  * @param {Array<() => void>} cleanups
  * @param {Set<string>} announcedIds
  */
-export function mountQuestionCard(nodes, q, renderCard, ctx, cleanups, announcedIds) {
+function mountQuestionCard(nodes, q, renderCard, ctx, cleanups, announcedIds) {
   const built = renderCard(q, ctx);
   cleanups.push(built.destroy);
   nodes.push(built.el);

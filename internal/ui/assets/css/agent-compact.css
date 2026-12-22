@@ -178,10 +178,12 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   gap: 6px;
 }
 
-.agent-new-project-picker-row {
+.agent-new-project-path-row {
   display: flex;
+  align-items: center;
   gap: 6px;
-  & .btn { flex: 1; justify-content: center; }
+  & .input { flex: 1 1 auto; min-inline-size: 0; }
+  & .btn { flex-shrink: 0; }
 }
 
 .agent-workspace-picker-btns {
@@ -189,15 +191,6 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-
-.agent-projects-tree {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  overflow-y: auto;
-  flex: 1;
-  min-height: 120px;
 }
 
 .agent-project-group {
@@ -271,7 +264,6 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
 }
 
 .agent-session-glyph { inline-size: 14px; flex: 0 0 14px; text-align: center; font-size: 11px; line-height: 1.5; &.is-running { color: var(--accent, #67c8ff); } &.is-awaiting_approval, &.is-paused { color: var(--agent-warn-ink); } &.is-error { color: var(--error, #f87171); } &.is-idle { color: var(--active, #34d399); } }
-.agent-session-copy { min-inline-size: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
 
 .agent-project-add-chat {
   appearance: none;

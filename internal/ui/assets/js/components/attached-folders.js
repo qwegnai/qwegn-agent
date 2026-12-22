@@ -1,7 +1,7 @@
 /**
  * Session-attached extra folders (Host Mode Tier A multi-root).
  *
- * Owns the "Attach folder…" button, the OS folder picker round-trip, and the chip
+ * Owns the "+ Add Folder…" button, the OS folder picker round-trip, and the chip
  * list with detach buttons. Split out of workspace-bar.js to keep that module under
  * the 500-line asset cap.
  */
@@ -18,8 +18,8 @@ export function createAttachedFolders({ store, api, bridge, rootEl, onError }) {
     id: "agent-attach-folder-btn",
     type: "button",
     className: "btn btn-sm",
-    text: "Attach folder…",
-    title: "Add an extra folder to this session (stays inside the Seatbelt sandbox)",
+    text: "+ Add Folder…",
+    title: "Attach an additional folder alongside this workspace (stays inside the Seatbelt sandbox)",
   });
 
   const listEl = h("div", {
@@ -59,7 +59,7 @@ export function createAttachedFolders({ store, api, bridge, rootEl, onError }) {
       onErrorSafe(err?.message || "Failed to open OS folder picker.");
     } finally {
       button.disabled = false;
-      button.textContent = "Attach folder…";
+      button.textContent = "+ Add Folder…";
       update(store.getState());
     }
   };

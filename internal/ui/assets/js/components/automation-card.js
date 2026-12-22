@@ -18,7 +18,7 @@ function parseAutomationPayload(run) {
   }
 }
 
-export function renderAutomationCard(run, state, opts = {}) {
+function renderAutomationCard(run, state, opts = {}) {
   const embedded = parseAutomationPayload(run);
   if (!embedded || !embedded.id) return renderToolCard(run, opts);
 

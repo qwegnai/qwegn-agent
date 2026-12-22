@@ -82,7 +82,7 @@ function createTipPair(btnId, tipId, ariaLabel, tipText) {
   return { btn, tip };
 }
 
-export function formatLockedValue(key, value) {
+function formatLockedValue(key, value) {
   if (value === null || value === undefined) return "—";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number" || typeof value === "string") return String(value);
@@ -97,7 +97,7 @@ export function formatLockedValue(key, value) {
   return JSON.stringify(value);
 }
 
-export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, onDirtyChange, onSandboxBlocked, onRequestFullAccessConfirm }) {
+export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSubview, onLoadDecisionModel, onDirtyChange, onSandboxBlocked, onRequestFullAccessConfirm }) {
   const layoutCards = [
     ["agent-layout-kw", "knowledge_work", "Knowledge Work", "Simplified interface for research, writing, and everyday tasks."],
     ["agent-layout-se", "software_engineering", "Software Engineering", "Full interface for coding, developer tools, and managing agents."],
@@ -321,7 +321,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
     sandboxLocked = !allowed;
     sandboxLockReason = capState?.override_reason || "Decision Model is not loaded. Load a Decision Model before enabling Host Mode.";
     sandboxSwitch.setAttribute("aria-disabled", allowed ? "false" : "true");
-    loadDecisionBtn.hidden = allowed || capState?.override_reason_code !== "DECISION_MODEL_NOT_LOADED";
+    loadDecisionBtn.hidden = !canLoadDecisionModel || allowed || capState?.override_reason_code !== "DECISION_MODEL_NOT_LOADED";
     if (!allowed) {
       sandboxBannerEl.className = "agent-sandbox-lock-banner";
       sandboxReasonText.textContent = `Sandbox locked ON: ${sandboxLockReason}`;
