@@ -1,10 +1,11 @@
 /**
  * Chronological inline Blind Secret Entry Card (Spec 08 §7.2).
- * Submits new secret values directly to POST /v1/agent/secrets (zero reveal toggle),
- * wipes DOM input immediately, then resolves POST /v1/agent/sessions/:id/secret-requests/:reqId.
+ * New secrets created in a session are STRICTLY scoped to that session (scope: "session").
+ * Supports all 6 exposure modes (http, http_basic, http_hmac, totp, pipe_fd, env).
  */
 
 import { h, replaceContent } from "../dom.js";
+import { isHTTPMode, modeDefaults } from "./vault-presets.js";
 
 function formatCountdown(expiresAt) {
   const expMs = Date.parse(expiresAt || "");
@@ -33,6 +34,8 @@ export function renderSecretEntryCard(req, { sessionId, api, bridge }) {
   }
 
   let mode = "new"; // "new" | "existing"
+  const reqMode = req.exposure_mode || "http";
+  const isBasic = reqMode === "http_basic";
   const timerEl = h("span", { className: "agent-vault-ver mono", role: "status", "aria-live": "off", text: formatCountdown(req.expires_at) });
   const iv = window.setInterval(() => {
     const txt = formatCountdown(req.expires_at);
@@ -43,22 +46,24 @@ export function renderSecretEntryCard(req, { sessionId, api, bridge }) {
   const errEl = h("p", { className: "agent-field-error", role: "alert", hidden: true });
   const valInput = h("input", {
     type: "password", className: "input mono select-sm",
-    placeholder: `Enter value for ${req.secret_name} (never revealed)`,
+    placeholder: reqMode === "totp" ? "otpauth://totp/... or Base32 seed (never revealed)" : `Enter value for ${req.secret_name} (never revealed)`,
     autocomplete: "new-password", autocorrect: "off", autocapitalize: "none", spellcheck: false,
   });
+  const userInput = h("input", { type: "text", className: "input mono select-sm", placeholder: "Username", autocomplete: "off" });
+  const passInput = h("input", { type: "password", className: "input mono select-sm", placeholder: "Password / token (never revealed)", autocomplete: "new-password" });
   const pickSel = h("select", { className: "select select-sm", "aria-label": "Choose existing Vault secret" },
     h("option", { value: "", text: "Loading Vault secrets…" })
   );
   const newPane = h("div", { className: "agent-vault-field" },
-    h("label", { className: "agent-field-label", text: "New Secret Value (blind, zero reveal)" }),
-    valInput
+    h("label", { className: "agent-field-label", text: "New Secret Value (session-only, blind, zero reveal)" }),
+    isBasic ? h("div", { className: "agent-vault-grid" }, userInput, passInput) : valInput
   );
   const existingPane = h("div", { className: "agent-vault-field", hidden: true },
-    h("label", { className: "agent-field-label", text: "Select Existing Secret" }),
+    h("label", { className: "agent-field-label", text: "Select Existing Secret (shared or this session)" }),
     pickSel
   );
 
-  const newTabBtn = h("button", { type: "button", className: "btn btn-sm is-active", "aria-pressed": "true", text: "Enter New" });
+  const newTabBtn = h("button", { type: "button", className: "btn btn-sm is-active", "aria-pressed": "true", text: "Enter New (Session-Only)" });
   const existingTabBtn = h("button", { type: "button", className: "btn btn-sm", "aria-pressed": "false", text: "Use Existing" });
 
   let loadedExisting = false;
@@ -73,12 +78,15 @@ export function renderSecretEntryCard(req, { sessionId, api, bridge }) {
     if (next === "existing" && !loadedExisting) {
       loadedExisting = true;
       try {
-        const res = await api.listSecrets();
-        const items = (res?.secrets || []).filter((s) => s.exposure_mode === req.exposure_mode);
+        const res = await api.listSecrets(sessionId);
+        const items = (res?.secrets || []).filter((s) => s.exposure_mode === reqMode);
         if (items.length === 0) {
-          replaceContent(pickSel, [h("option", { value: "", text: `No ${req.exposure_mode} secrets stored` })]);
+          replaceContent(pickSel, [h("option", { value: "", text: `No ${reqMode} secrets available` })]);
         } else {
-          replaceContent(pickSel, items.map((s) => h("option", { value: s.name, text: `${s.name} (v${s.key_version || 1})`, selected: s.name === req.secret_name })));
+          replaceContent(pickSel, items.map((s) => {
+            const scopeTag = s.scope === "session" ? " · this session" : "";
+            return h("option", { value: s.name, text: `${s.name} (v${s.key_version || 1}${scopeTag})`, selected: s.name === req.secret_name });
+          }));
         }
       } catch (_) {
         replaceContent(pickSel, [h("option", { value: "", text: "Failed to load secrets" })]);
@@ -89,34 +97,38 @@ export function renderSecretEntryCard(req, { sessionId, api, bridge }) {
   existingTabBtn.addEventListener("click", () => switchMode("existing"));
 
   const setErr = (msg) => { errEl.textContent = msg || ""; errEl.hidden = !msg; };
+  const wipeInputs = () => { valInput.value = ""; userInput.value = ""; passInput.value = ""; };
 
   async function submit(action) {
     setErr("");
     if (action === "deny") {
-      valInput.value = "";
-      try {
-        await api.resolveSecretRequest(sessionId, req.id, { action: "deny" });
-      } catch (err) {
-        setErr(err?.message || "Failed to deny request.");
-      }
+      wipeInputs();
+      try { await api.resolveSecretRequest(sessionId, req.id, { action: "deny" }); }
+      catch (err) { setErr(err?.message || "Failed to deny request."); }
       return;
     }
 
     let secretName = req.secret_name;
     let secretID = "";
     if (mode === "new") {
-      const secretVal = valInput.value;
-      if (!secretVal) { setErr("Enter the secret value or switch to Use Existing."); valInput.focus(); return; }
-      valInput.value = ""; // Wipe DOM immediately.
+      const secretVal = isBasic ? (userInput.value.trim() && passInput.value ? `${userInput.value.trim()}:${passInput.value}` : "") : valInput.value;
+      if (!secretVal) { setErr(isBasic ? "Enter both username and password." : "Enter the secret value or switch to Use Existing."); return; }
+      wipeInputs();
       const payload = {
         name: req.secret_name,
         value: secretVal,
-        exposure_mode: req.exposure_mode || "http",
-        scope: "global",
+        exposure_mode: reqMode,
+        scope: "session",
+        session_id: sessionId,
       };
       const hints = String(req.target_hint || "").split(",").map((s) => s.trim()).filter(Boolean);
-      if (payload.exposure_mode === "http") payload.allowed_hosts = hints;
-      else payload.allowed_bins = hints;
+      if (isHTTPMode(reqMode)) {
+        payload.allowed_hosts = hints;
+        payload.header_name = modeDefaults(reqMode).hdrName;
+        payload.header_format = modeDefaults(reqMode).hdrFmt;
+      } else if (modeDefaults(reqMode).kind === "bin") {
+        payload.allowed_bins = hints;
+      }
       try {
         const created = await api.createSecret(payload);
         payload.value = "";
@@ -124,7 +136,7 @@ export function renderSecretEntryCard(req, { sessionId, api, bridge }) {
         secretName = created?.name || secretName;
       } catch (err) {
         payload.value = "";
-        setErr(err?.message || "Failed to store secret.");
+        setErr(err?.message || "Failed to store session secret.");
         return;
       }
     } else {
@@ -134,7 +146,7 @@ export function renderSecretEntryCard(req, { sessionId, api, bridge }) {
 
     try {
       await api.resolveSecretRequest(sessionId, req.id, { action, secret_name: secretName, secret_id: secretID });
-      bridge?.showToast?.(`Secret ${secretName} ${action === "grant_session" ? "granted for session" : "granted once"}.`, false);
+      bridge?.showToast?.(`Secret ${secretName} ${action === "grant_session" ? "granted for this session" : "granted once"}.`, false);
     } catch (err) {
       setErr(err?.message || "Failed to resolve secret request.");
     }
@@ -145,16 +157,15 @@ export function renderSecretEntryCard(req, { sessionId, api, bridge }) {
       h("div", { className: "agent-vault-row-title" },
         h("span", { className: "agent-vault-badge", dataset: { tone: "warn" }, text: "🔒 Secret Required" }),
         h("code", { className: "mono agent-vault-name", text: req.secret_name }),
-        h("span", { className: "agent-vault-badge", dataset: { tone: "muted" }, text: req.exposure_mode })
+        h("span", { className: "agent-vault-badge", dataset: { tone: "muted" }, text: reqMode }),
+        h("span", { className: "agent-vault-badge", dataset: { tone: "muted" }, text: "Session-Only" })
       ),
       timerEl
     ),
     req.target_hint ? h("p", { className: "agent-vault-hint mono", text: `Target: ${req.target_hint}` }) : null,
     req.reason ? h("p", { className: "agent-vault-desc", text: req.reason }) : null,
     h("div", { className: "agent-row-actions" }, newTabBtn, existingTabBtn),
-    newPane,
-    existingPane,
-    errEl,
+    newPane, existingPane, errEl,
     h("div", { className: "agent-row-actions" },
       h("button", { type: "button", className: "btn btn-sm", text: "Deny", on: { click: () => submit("deny") } }),
       h("button", { type: "button", className: "btn btn-sm", text: "Grant Once", on: { click: () => submit("grant_once") } }),

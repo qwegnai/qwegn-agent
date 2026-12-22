@@ -140,6 +140,9 @@ func (e *Evaluator) evaluateReadOnlyMode(
 	if req.ToolName == "vault_http" {
 		return evaluateVaultHTTP(config.ModeReadOnly, settings, req), nil
 	}
+	if req.ToolName == "vault_totp" {
+		return evaluateVaultTOTP(settings, req), nil
+	}
 	if req.ToolName == "request_secret" {
 		return evaluateRequestSecret(req), nil
 	}

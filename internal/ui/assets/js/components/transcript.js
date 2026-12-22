@@ -107,7 +107,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     },
   });
 
-  const secretPasteHint = createSecretPasteHint({ composerInput, onOpenVault: callbacks.onOpenVault });
+  const secretPasteHint = createSecretPasteHint({ composerInput, store, api, bridge, onOpenVault: callbacks.onOpenVault });
   const composerForm = h(
     "form", { id: "agent-composer-form", className: "agent-composer", "aria-label": "Agent message composer" },
     queueTray.el, contextChipsEl, attachmentsStripEl, visionWarnEl, secretPasteHint.el,

@@ -47,7 +47,7 @@ func loadSecretSnapshotsTx(ctx context.Context, tx *sql.Tx, bindingsJSON string)
 		var id, mode, hostsJSON, binsJSON string
 		err := tx.QueryRowContext(ctx, `
 SELECT id, exposure_mode, allowed_hosts_json, allowed_bins_json
-FROM vault_secrets WHERE name = ?`, name).Scan(&id, &mode, &hostsJSON, &binsJSON)
+FROM vault_secrets WHERE name = ? AND scope != 'session'`, name).Scan(&id, &mode, &hostsJSON, &binsJSON)
 		if err == nil {
 			snap.SecretID = id
 			snap.ExposureMode = mode
@@ -74,13 +74,17 @@ func (s *Store) CreateVaultSecret(ctx context.Context, sec VaultSecret) (VaultSe
 	if sec.UpdatedAt.IsZero() {
 		sec.UpdatedAt = sec.CreatedAt
 	}
+	var sessID sql.NullString
+	if strings.TrimSpace(sec.SessionID) != "" {
+		sessID = sql.NullString{String: strings.TrimSpace(sec.SessionID), Valid: true}
+	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO vault_secrets (
-  id, name, description, exposure_mode, scope, workspace_path,
+  id, name, description, exposure_mode, scope, workspace_path, session_id,
   allowed_hosts_json, allowed_bins_json, header_name, header_format,
   ciphertext, nonce, key_version, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sec.ID, sec.Name, sec.Description, sec.ExposureMode, sec.Scope, sec.WorkspacePath,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sec.ID, sec.Name, sec.Description, sec.ExposureMode, sec.Scope, sec.WorkspacePath, sessID,
 		marshalStringSliceJSON(sec.AllowedHosts), marshalStringSliceJSON(sec.AllowedBins),
 		sec.HeaderName, sec.HeaderFormat, sec.Ciphertext, sec.Nonce, sec.KeyVersion,
 		sec.CreatedAt.UnixMilli(), sec.UpdatedAt.UnixMilli(),
@@ -105,7 +109,7 @@ func (s *Store) CountVaultSecrets(ctx context.Context) (int, error) {
 
 //nolint:gosec // G101: SQL SELECT column list, not hardcoded credentials.
 const vaultSecretSelectSQL = `
-SELECT id, name, description, exposure_mode, scope, workspace_path,
+SELECT id, name, description, exposure_mode, scope, workspace_path, session_id,
        allowed_hosts_json, allowed_bins_json, header_name, header_format,
        ciphertext, nonce, key_version, created_at, updated_at, last_used_at
 FROM vault_secrets`
@@ -113,16 +117,20 @@ FROM vault_secrets`
 func scanVaultSecret(r rowScanner) (VaultSecret, error) {
 	var (
 		sec                  VaultSecret
+		sessID               sql.NullString
 		hostsJSON, binsJSON  string
 		createdMS, updatedMS int64
 		lastUsedMS           sql.NullInt64
 	)
 	if err := r.Scan(
-		&sec.ID, &sec.Name, &sec.Description, &sec.ExposureMode, &sec.Scope, &sec.WorkspacePath,
+		&sec.ID, &sec.Name, &sec.Description, &sec.ExposureMode, &sec.Scope, &sec.WorkspacePath, &sessID,
 		&hostsJSON, &binsJSON, &sec.HeaderName, &sec.HeaderFormat,
 		&sec.Ciphertext, &sec.Nonce, &sec.KeyVersion, &createdMS, &updatedMS, &lastUsedMS,
 	); err != nil {
 		return VaultSecret{}, err
+	}
+	if sessID.Valid {
+		sec.SessionID = sessID.String
 	}
 	sec.AllowedHosts = parseStringSliceJSON(hostsJSON)
 	sec.AllowedBins = parseStringSliceJSON(binsJSON)
@@ -147,9 +155,9 @@ func (s *Store) GetVaultSecret(ctx context.Context, id string) (VaultSecret, err
 	return sec, nil
 }
 
-// GetVaultSecretByName loads one secret (including encrypted ciphertext/nonce) by canonical name.
+// GetVaultSecretByName loads one shared (non-session) secret by canonical name.
 func (s *Store) GetVaultSecretByName(ctx context.Context, name string) (VaultSecret, error) {
-	sec, err := scanVaultSecret(s.db.QueryRowContext(ctx, vaultSecretSelectSQL+` WHERE name = ?`, name))
+	sec, err := scanVaultSecret(s.db.QueryRowContext(ctx, vaultSecretSelectSQL+` WHERE name = ? AND scope != 'session'`, name))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return VaultSecret{}, ErrNotFound
@@ -159,9 +167,38 @@ func (s *Store) GetVaultSecretByName(ctx context.Context, name string) (VaultSec
 	return sec, nil
 }
 
-// ListVaultSecrets returns metadata-only rows (ciphertext/nonce cleared) sorted by name.
+// GetVaultSecretForSession resolves a session-scoped secret for sessionID first,
+// then falls back to shared (global/workspace) secrets.
+func (s *Store) GetVaultSecretForSession(ctx context.Context, sessionID, name string) (VaultSecret, error) {
+	if sid := strings.TrimSpace(sessionID); sid != "" {
+		sec, err := scanVaultSecret(s.db.QueryRowContext(ctx, vaultSecretSelectSQL+` WHERE scope = 'session' AND session_id = ? AND name = ?`, sid, name))
+		if err == nil {
+			return sec, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return VaultSecret{}, fmt.Errorf("store: get session vault secret %q: %w", name, err)
+		}
+	}
+	return s.GetVaultSecretByName(ctx, name)
+}
+
+// ListVaultSecrets returns metadata-only shared (non-session) rows sorted by name.
 func (s *Store) ListVaultSecrets(ctx context.Context) ([]VaultSecret, error) {
-	rows, err := s.db.QueryContext(ctx, vaultSecretSelectSQL+` ORDER BY name ASC`)
+	return s.ListVaultSecretsForSession(ctx, "")
+}
+
+// ListVaultSecretsForSession returns metadata-only shared rows plus, when sessionID is non-empty,
+// secrets scoped strictly to that session.
+func (s *Store) ListVaultSecretsForSession(ctx context.Context, sessionID string) ([]VaultSecret, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if sid := strings.TrimSpace(sessionID); sid != "" {
+		rows, err = s.db.QueryContext(ctx, vaultSecretSelectSQL+` WHERE scope != 'session' OR (scope = 'session' AND session_id = ?) ORDER BY CASE WHEN scope = 'session' THEN 0 ELSE 1 END, name ASC`, sid)
+	} else {
+		rows, err = s.db.QueryContext(ctx, vaultSecretSelectSQL+` WHERE scope != 'session' ORDER BY name ASC`)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("store: list vault secrets: %w", err)
 	}
@@ -202,7 +239,7 @@ WHERE id = ?`,
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
 		}
-		if disableAutos {
+		if disableAutos && sec.Scope != "session" {
 			var errAuto error
 			affected, errAuto = disableAutomationsForSecretTx(ctx, tx, sec.Name, pauseReason, sec.UpdatedAt.UnixMilli())
 			if errAuto != nil {
@@ -235,9 +272,11 @@ func (s *Store) DeleteVaultSecret(ctx context.Context, id, pauseReason string) (
 		if _, err := tx.ExecContext(ctx, `DELETE FROM vault_secrets WHERE id = ?`, id); err != nil {
 			return fmt.Errorf("store: delete vault secret %s: %w", id, err)
 		}
-		affected, err = disableAutomationsForSecretTx(ctx, tx, sec.Name, pauseReason, nowMS)
-		if err != nil {
-			return err
+		if sec.Scope != "session" {
+			affected, err = disableAutomationsForSecretTx(ctx, tx, sec.Name, pauseReason, nowMS)
+			if err != nil {
+				return err
+			}
 		}
 		sec.Ciphertext = nil
 		sec.Nonce = nil

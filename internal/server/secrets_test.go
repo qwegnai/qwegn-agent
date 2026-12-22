@@ -24,6 +24,7 @@ type vaultTestLoop struct {
 func (vaultTestLoop) ResolveSecretRequest(_ context.Context, _, _ string, _ loop.SecretRequestResolution) (store.SecretRequest, error) {
 	return store.SecretRequest{}, store.ErrNotFound
 }
+func (vaultTestLoop) GrantSessionSecret(_, _ string) {}
 
 func newSecretsTestServer(t *testing.T) (*Server, *store.Store, *vault.Manager, string, *bytes.Buffer) {
 	t.Helper()
@@ -178,5 +179,70 @@ func TestSecretsWriteOnlyAPIAndNoStore(t *testing.T) {
 	// Logs must never contain the secret value.
 	if strings.Contains(logBuf.String(), secretVal) {
 		t.Fatal("secret value appeared in server logs")
+	}
+}
+
+func TestSecretsSessionScopeAndNewModesAPI(t *testing.T) {
+	t.Parallel()
+	srv, st, _, token, _ := newSecretsTestServer(t)
+	ctx := context.Background()
+
+	s1, err := st.CreateSession(ctx, store.Session{Title: "Owner"})
+	if err != nil {
+		t.Fatalf("CreateSession s1: %v", err)
+	}
+	s2, err := st.CreateSession(ctx, store.Session{Title: "Other"})
+	if err != nil {
+		t.Fatalf("CreateSession s2: %v", err)
+	}
+
+	// Missing session_id -> 400.
+	if rec := doVaultReq(t, srv, token, http.MethodPost, "/v1/agent/secrets", map[string]any{
+		"name": "SESS_TOK", "value": "secret-val-1234", "exposure_mode": "http", "scope": "session", "allowed_hosts": []string{"api.example.com"},
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing session_id expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Unknown session_id -> 404.
+	if rec := doVaultReq(t, srv, token, http.MethodPost, "/v1/agent/secrets", map[string]any{
+		"name": "SESS_TOK", "value": "secret-val-1234", "exposure_mode": "http", "scope": "session", "session_id": "nonexistent", "allowed_hosts": []string{"api.example.com"},
+	}); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown session_id expected 404, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Valid session-scoped secret -> 201, isolated strictly to s1.
+	if rec := doVaultReq(t, srv, token, http.MethodPost, "/v1/agent/secrets", map[string]any{
+		"name": "SESS_TOK", "value": "secret-val-1234", "exposure_mode": "http", "scope": "session", "session_id": s1.ID, "allowed_hosts": []string{"api.example.com"},
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("valid session secret expected 201, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	if rec := doVaultReq(t, srv, token, http.MethodGet, "/v1/agent/secrets", nil); strings.Contains(rec.Body.String(), "SESS_TOK") {
+		t.Fatalf("shared list leaked session secret: %s", rec.Body.String())
+	}
+	if rec := doVaultReq(t, srv, token, http.MethodGet, "/v1/agent/secrets?session_id="+s2.ID, nil); strings.Contains(rec.Body.String(), "SESS_TOK") {
+		t.Fatalf("other session list leaked session secret: %s", rec.Body.String())
+	}
+	if rec := doVaultReq(t, srv, token, http.MethodGet, "/v1/agent/secrets?session_id="+s1.ID, nil); !strings.Contains(rec.Body.String(), "SESS_TOK") {
+		t.Fatalf("owner session list missing session secret: %s", rec.Body.String())
+	}
+
+	// http_basic validation (missing ':' -> 400).
+	if rec := doVaultReq(t, srv, token, http.MethodPost, "/v1/agent/secrets", map[string]any{
+		"name": "BAD_BASIC", "value": "no-colon", "exposure_mode": "http_basic", "allowed_hosts": []string{"api.example.com"},
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("http_basic missing colon expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// totp validation (invalid -> 400, valid Base32 -> 201).
+	if rec := doVaultReq(t, srv, token, http.MethodPost, "/v1/agent/secrets", map[string]any{
+		"name": "BAD_TOTP", "value": "not-base32!@#", "exposure_mode": "totp",
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid totp expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doVaultReq(t, srv, token, http.MethodPost, "/v1/agent/secrets", map[string]any{
+		"name": "GOOD_TOTP", "value": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "exposure_mode": "totp",
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("valid totp expected 201, got %d %s", rec.Code, rec.Body.String())
 	}
 }

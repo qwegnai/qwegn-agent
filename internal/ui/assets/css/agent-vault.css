@@ -321,16 +321,36 @@
 
 .agent-secret-paste-hint {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.45rem 0.65rem;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.5rem 0.7rem;
   margin-bottom: 0.4rem;
   border: 1px solid var(--warn, #d9a036);
   border-radius: 8px;
   background: var(--surface, var(--bg));
   font-size: 0.78rem;
+}
+
+.agent-secret-paste-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.agent-secret-paste-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--border);
+}
+
+.agent-secret-paste-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 0.45rem;
 }
 
 .agent-auto-secret-list {

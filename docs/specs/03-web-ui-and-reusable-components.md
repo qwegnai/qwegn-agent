@@ -688,3 +688,7 @@ Agent UI MUST NOT use `new EventSource(...)` because WHATWG `EventSource.onerror
 - **Blind Secret Entry Card** (`components/secret-entry-card.js`, `components/secret-entry-mount.js`): inline chronological card for `tool.secret_request` / `pending_secret_requests` with `120s` countdown, Enter New / Use Existing tabs, and Grant Once / Grant for Session / Deny actions.
 - **Composer Paste Hint** (`components/secret-entry-mount.js`): non-blocking credential-prefix warning offering one-click jump to Settings → Secrets Vault.
 - **Automations Secret Bindings** (`components/automations-form.js`, `components/automations-inspector.js`): native checkbox multi-select disabling `allow_unscreened_webhook` when bound, plus `Secret · candidate` grant promotion display.
+- **v2 UX Updates (Schema v8):**
+  - `components/workspace-bar.js`: `Mount Vault…` renamed **`Memory Pack…`**, always visible whenever a workspace folder is set (auto-authorizing Engine Vault first inside `Qwegn.app` or guiding CLI indexing standalone).
+  - `components/automations-drawer.js`: **`+ New Automation`** (guided plain-English setup + Pre-Save Review) is now primary; manual JSON form demoted to **`Manual…`**.
+  - `components/vault-presets.js`, `settings-vault.js`, `secret-entry-card.js`, `secret-entry-mount.js`: support all 6 exposure modes (`http`, `http_basic`, `http_hmac`, `totp`, `pipe_fd`, `env`); secrets created inside a session (inline `Secret Required` card or proactive **`+ Add Session Secret`** paste form) are strictly `scope: "session"` and cascade-deleted with the session.

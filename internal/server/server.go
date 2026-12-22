@@ -52,6 +52,7 @@ type LoopController interface {
 	ResolveApproval(ctx context.Context, approvalID string, decision store.ApprovalStatus) (store.ApprovalView, error)
 	AnswerQuestion(ctx context.Context, questionID, answer, selectedOption string) (store.UserQuestion, error)
 	ResolveSecretRequest(ctx context.Context, sessionID, reqID string, res loop.SecretRequestResolution) (store.SecretRequest, error)
+	GrantSessionSecret(sessionID, name string)
 	StopSubagent(ctx context.Context, runID string) (store.AgentRun, error)
 	MergeSubagent(ctx context.Context, runID string, force bool) (store.AgentRun, loop.SubagentMergeDTO, error)
 	DiscardSubagent(ctx context.Context, runID string) (store.AgentRun, error)

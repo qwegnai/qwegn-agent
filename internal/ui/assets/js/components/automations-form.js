@@ -216,10 +216,11 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
     h(
       "div",
       { className: "agent-auto-form-grid" },
+      h("p", { className: "agent-vault-hint", text: "Tip: Use + New Automation (Guided Setup) to describe your schedule and preflight condition in plain English with a Pre-Save Review." }),
       h("label", null, h("span", { className: "agent-field-label", text: "Name" }), nameInput),
       h("div", { className: "agent-auto-field-stack" }, h("span", { className: "agent-field-label", text: "Workspace" }), h("div", { className: "agent-auto-input-row" }, wsInput, pickBtn)),
       h("div", { className: "agent-auto-field-stack" }, trigLabel, trigSeg.groupEl),
-      h("label", null, h("span", { className: "agent-field-label", text: "Trigger Config (JSON)" }), cfgInput),
+      h("label", null, h("span", { className: "agent-field-label", text: "Trigger Config (Advanced JSON)" }), cfgInput),
       h("label", null, h("span", { className: "agent-field-label", text: "Preflight Script (optional)" }), preflightInput),
       h("label", null, h("span", { className: "agent-field-label", text: "Prompt" }), promptInput),
       h("fieldset", { className: "agent-vault-fieldset" }, h("legend", { text: "Secret Bindings (optional)" }), secretsListEl),

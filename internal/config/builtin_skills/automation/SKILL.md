@@ -1,131 +1,48 @@
 ---
 name: automation
 description: >-
-  Guide the user step-by-step to design, validate, and create scheduled, file-watch,
-  or webhook background automations in the current workspace using ask_user and
+  Guide the user step-by-step in plain English to design, validate, review, and create
+  scheduled, file-watch, or webhook background automations using ask_user and
   manage_automation.
 ---
 
 # Qwegn Agent Automations — Guided Setup Skill
 
-Use this skill whenever the user asks to create, inspect, or edit a recurring schedule,
-one-shot reminder, file-change watcher, or local webhook automation (or invokes `/automation`).
+Use this skill whenever the user asks to create, inspect, or edit a background automation (or clicks **+ New Automation** / invokes `/automation`). Regular users should never have to write cron syntax, JSON configs, or shell exit codes by hand.
 
-## Rules
+## Core Rules
 
-1. **Always guide with `ask_user`**: Ask one focused question per turn using `ask_user`
-   for any missing details (trigger kind, schedule/path, prompt, or notification policy).
-   Skip questions the user already answered in their request.
-2. **Validate before saving**: Call `manage_automation` with `action: "validate"` before
-   `create` or `update_draft`. If validation returns an error (bad `expr` field, invalid
-   cron/timezone, or directory-cap exceeded), fix the spec and re-validate before replying.
-3. **Always created DISABLED**: `manage_automation` cannot enable automations and cannot
-   run `dry_run` directly. After creating a draft, present a plain-English summary of what
-   will trigger, show the matched-file preview (for `fs_watch`) or next fire times (for
-   `cron`), and tell the user to click **Run Dry-Run** on the automation card to harvest
-   permissions, then click **Enable**.
-4. **Stay inside the active workspace**: `manage_automation` only accesses automations for
-   the current session's workspace. Never try to enable or edit automations via `run_shell`.
-5. **Shell command grants**:
-   - Ordinary workspace-confined shell commands and pipelines (e.g., `go test ./... | head -n 40`)
-     run inside Seatbelt under `sandbox-auto` without extra grants.
-   - High-risk/external simple commands (e.g., `gh pr list`) or external MCP tools
-     (`call_mcp_tool:<server>/<tool>`) are harvested during the user's **Dry-Run**.
-   - Avoid embedding high-risk commands like `git push` inside compound `&&` chains if they
-     need a harvested grant; invoke them as standalone commands or avoid destructive actions
-     in unattended prompts.
+1. **Derive the trigger from plain English using `ask_user`:** Ask one focused plain-English question per turn (skip anything the user already answered). Never ask users to pick raw JSON keys or write `expr` strings.
+2. **Translate plain-English preflight / skip conditions automatically:**
+   - **Event-level condition** (paths, extensions, webhook JSON fields): compile into typed `include`/`exclude` globs or a safe `filter_expr` so non-matching events are dropped with zero shell or LLM cost.
+   - **Local workspace-state condition** (e.g. *"only run if `.go` files changed"*, *"skip if tests already pass"*): generate a read-only Seatbelt `preflight_script` that prints concise context and exits `0` when work is needed, or exits `2` to skip waking the model.
+   - **Remote API / secret-backed condition** (e.g. *"only run if there are open PRs"*): `preflight_script` receives **zero** Vault secrets. Tell the user clearly and add a cheap read-only `vault_http` check as Step 1 of the prompt with an explicit early-exit rule (*"If 0 items match, stop immediately"*).
+3. **Validate BEFORE asking for Pre-Save Review:** Call `manage_automation(action: "validate", spec: ...)` first so you can show real `next_fire_times` or `watched_dir_count` / `matched_files_sample` in the review. Fix any validation errors silently and re-validate.
+4. **Always require a Pre-Save Review confirmation (`ask_user`):** Before calling `manage_automation(action: "create")`, present a concise plain-English summary covering:
+   - **Derived Trigger** (e.g., *"File watcher (`fs_watch`) on `internal/**/*.go`, ignoring tests"*, or *"Weekday schedule (`cron`): 9:00 AM Asia/Dubai"*)
+   - **Next fire times / matched files** (from `validate`)
+   - **Preflight / skip rule** (plain-English explanation of whether it uses an event filter, Seatbelt preflight script, or Step-1 prompt check)
+   - **Task & notification policy** (and any bound Vault secret names)
+   Offer options: `(Recommended) Save disabled draft`, `Change trigger or schedule`, `Change preflight condition`.
+5. **Always saved DISABLED:** `manage_automation` cannot enable automations or run `dry_run`. After saving, tell the user to click **Run Dry-Run** on the automation card to verify the preflight check and harvest permissions, review/promote any **Candidate** grants, and click **Enable**.
+6. **Stay inside the active workspace:** Never try to enable or edit automations via `run_shell`.
 
-## Guided 5-Step Workflow
+## Guided 5-Step Flow
 
-1. **Trigger & Cadence** (`ask_user`):
-   - `cron` (5-field POSIX cron + IANA timezone, e.g. `0 9 * * 1-5`, `Asia/Dubai`)
-   - `interval` (Go duration >= `1m`, e.g. `30m`, `2h`)
-   - `oneshot` (future RFC 3339 timestamp)
-   - `fs_watch` (watch `root` inside workspace + typed `glob`, `ignore`, `events`, `debounce_ms`, optional `condition`)
-   - `webhook` (local authenticated HMAC endpoint `/v1/agent/webhooks/<slug>`)
-2. **Scope & Optional Preflight** (`ask_user`):
-   - For `fs_watch`, narrow `root` to the smallest relevant subdirectory (e.g. `internal/` rather than repo root) to stay well below the 128-dir per-automation / 256-dir global `kqueue` cap.
-   - Offer an optional Seatbelt `preflight_script` (exit `0` = run LLM with stdout, exit `2` = skip waking Qwegn when there is nothing to do; set `no_agent: true` for script-only jobs).
-3. **Self-Contained Task Prompt & Notifications**:
-   - Write a clear, self-contained prompt specifying inputs, actions, and desired concise summary.
-   - Confirm `notify_policy` (`on_error` | `always` | `never`) and optional `checkpoint_git` (non-destructive snapshot before mutating runs).
-4. **Validate & Create Draft**:
-   - Call `manage_automation(action: "validate", spec: ...)`.
-   - Once valid, call `manage_automation(action: "create", spec: ...)`.
-5. **Dry-Run & Enable Handoff**:
-   - Tell the user the automation is created **DISABLED**.
-   - Direct them to click **Run Dry-Run** on the inline Automation Card to test the task and harvest any required permissions, review the grants, and click **Enable**.
+1. **Goal & Cadence (`ask_user`):** Ask what should happen and when — on a schedule, whenever files change, on an incoming webhook, or once at a specific time. Derive `trigger_type` (`interval`, `cron`, `oneshot`, `fs_watch`, `webhook`) automatically.
+2. **Scope & Plain-English Skip Rule (`ask_user`):** For file watches, narrow `root_dir` to the smallest subdirectory (staying well under `128` dirs/automation, `256` global). Ask *"When should it skip running?"* in plain English and map it automatically per Core Rule 2.
+3. **Task & Notifications:** Draft a clear, self-contained prompt, confirm `notify_policy` (`on_error` | `always` | `never`), and offer `checkpoint_git` for mutating runs.
+4. **Validate + Pre-Save Review (`ask_user`):** Run `manage_automation(action: "validate")`, then display the plain-English Pre-Save Review and wait for explicit confirmation.
+5. **Save Draft & Dry-Run Handoff:** Call `manage_automation(action: "create")`, confirm it is saved **disabled**, and point the user to **Run Dry-Run** &rarr; review/promote grants &rarr; **Enable**.
 
-## File-Watch & Webhook Trigger Reference
+## Trigger Schema Reference (for Agent Validation)
 
-Prefer typed fields (`root`, `glob`, `ignore`, `events`, `debounce_ms`) for 90% of rules.
-Use optional `condition` (`expr`, <= 512 chars, <= 64 AST nodes, no `..` range operator) only
-when boolean logic across event fields is needed.
+- `interval`: `{"every": "30m"}` (Go duration `>= 1m`)
+- `cron`: `{"expr": "0 9 * * 1-5", "timezone": "UTC", "grace_ms": 900000, "misfire_policy": "run_once"}`
+- `oneshot`: `{"run_at": "2026-12-25T09:00:00Z", "timezone": "UTC"}`
+- `fs_watch`: `{"root_dir": "internal", "include": ["**/*.go"], "exclude": ["**/*_test.go"], "events": ["write","create"], "debounce_ms": 750, "filter_expr": "..."}`
+- `webhook`: `{"slug": "ci-failure", "filter_expr": "..."}`
 
-### Available `EventEnv` Fields (strings capped to 4 KiB)
-- `event.type` (`"fs_watch"` | `"webhook"` | `"cron"`)
-- `event.path` (absolute path)
-- `event.rel_path` (path relative to watch root, slash-separated)
-- `event.name` (file basename)
-- `event.ext` (lowercase extension, e.g. `".go"`)
-- `event.op` (`"create"` | `"write"` | `"remove"` | `"rename"`)
-- `event.size_bytes` (`int64`, `0` on remove)
-- `event.is_dir` (`bool`)
-- `event.branch` (current git branch)
-- `event.headers` (`map[string]string`, lowercase HTTP headers for webhooks)
-- `event.body` (`map[string]any`, parsed JSON body for webhooks)
-
-### Available Safe `expr` Functions
-`hasPrefix(s, p)`, `hasSuffix(s, p)`, `contains(s, sub)`, `lower(s)`, `upper(s)`, `trim(s)`, `strLen(s)`, `matchesGlob(pattern, value)`.
-
-### Copy-Pasteable Examples
-
-1. **Watch non-test Go files in `internal/`:**
-```json
-{
-  "trigger_type": "fs_watch",
-  "trigger_config": {
-    "root": "internal",
-    "glob": "**/*.go",
-    "ignore": ["**/*_test.go"],
-    "events": ["write", "create"],
-    "debounce_ms": 750,
-    "condition": "event.size_bytes > 0 && event.size_bytes < 500000"
-  }
-}
-```
-2. **Watch Markdown specs on `main` branch only:**
-```json
-{
-  "trigger_type": "fs_watch",
-  "trigger_config": {
-    "root": "docs/specs",
-    "glob": "**/*.md",
-    "events": ["write"],
-    "debounce_ms": 1000,
-    "condition": "event.branch == 'main'"
-  }
-}
-```
-3. **Daily weekday morning PR summary (IANA TZ):**
-```json
-{
-  "trigger_type": "cron",
-  "trigger_config": {
-    "schedule": "0 9 * * 1-5",
-    "timezone": "Asia/Dubai",
-    "grace_ms": 900000,
-    "misfire_policy": "run_once"
-  }
-}
-```
-4. **GitHub workflow failure webhook:**
-```json
-{
-  "trigger_type": "webhook",
-  "trigger_config": {
-    "slug": "ci-failure",
-    "condition": "event.headers['x-github-event'] == 'workflow_run' && event.body['action'] == 'completed'"
-  }
-}
-```
+### Safe `filter_expr` Fields & Helpers (`<= 512` chars, `<= 64` nodes, no `..`)
+- Fields: `timestamp`, `trigger_kind`, `automation_id`, `workspace_path`, `path`, `changed_files`, `event`, `webhook_path`, `webhook_body`, `webhook_headers`, `meta`
+- Helpers: `hasPrefix(s, p)`, `hasSuffix(s, p)`, `contains(s, sub)`, `lower(s)`, `upper(s)`, `trim(s)`, `strLen(s)`, `matchesGlob(pattern, value)`.

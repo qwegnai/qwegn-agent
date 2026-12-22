@@ -77,7 +77,10 @@ func (m *Manager) validateSecretBindingsPolicy(ctx context.Context, names []stri
 	for _, name := range norm {
 		meta, err := m.vault.GetMetadataByName(ctx, name)
 		if err != nil {
-			return fmt.Errorf("%w: bound secret %q not found in vault", ErrInvalidAutomation, name)
+			return fmt.Errorf("%w: bound secret %q not found in shared vault", ErrInvalidAutomation, name)
+		}
+		if meta.Scope == "session" {
+			return fmt.Errorf("%w: session-scoped secret %q cannot be bound to automations", ErrInvalidAutomation, name)
 		}
 		if forEnable && meta.ExposureMode == vault.ExposureEnv && !allowUnattendedEnv {
 			return fmt.Errorf("%w: env secret %q requires locked.allow_unattended_env_secrets=true for unattended automations", ErrInvalidAutomation, name)
@@ -88,7 +91,7 @@ func (m *Manager) validateSecretBindingsPolicy(ctx context.Context, names []stri
 
 func isSecretGrantCandidate(toolName, pattern string) bool {
 	switch toolName {
-	case "vault_http", "run_shell_with_secrets", "use_secret":
+	case "vault_http", "vault_totp", "run_shell_with_secrets", "use_secret":
 		return true
 	}
 	return strings.HasPrefix(strings.TrimSpace(pattern), "secret:")

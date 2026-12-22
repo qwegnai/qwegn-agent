@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 7
+const CurrentSchemaVersion = 8
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
@@ -690,9 +690,10 @@ type VaultSecret struct {
 	ID            string     `json:"id"`
 	Name          string     `json:"name"`
 	Description   string     `json:"description"`
-	ExposureMode  string     `json:"exposure_mode"` // "http" | "pipe_fd" | "env"
-	Scope         string     `json:"scope"`         // "global" | "workspace"
+	ExposureMode  string     `json:"exposure_mode"` // "http" | "http_basic" | "http_hmac" | "pipe_fd" | "env" | "totp"
+	Scope         string     `json:"scope"`         // "global" | "workspace" | "session"
 	WorkspacePath string     `json:"workspace_path"`
+	SessionID     string     `json:"session_id,omitempty"`
 	AllowedHosts  []string   `json:"allowed_hosts"`
 	AllowedBins   []string   `json:"allowed_bins"`
 	HeaderName    string     `json:"header_name"`

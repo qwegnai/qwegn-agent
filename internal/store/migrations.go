@@ -358,6 +358,7 @@ func (s *Store) applyPendingMigrationsTx(ctx context.Context, tx *sql.Tx, versio
 		{4, applySchemaV5Tx},
 		{5, applySchemaV6Tx},
 		{6, applySchemaV7Tx},
+		{7, applySchemaV8Tx},
 	}
 	for _, st := range steps {
 		if version == st.from {
@@ -574,6 +575,118 @@ func applySchemaV7Tx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("store: v7 foreign key check: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 7"); err != nil {
+		return fmt.Errorf("store: set user_version: %w", err)
+	}
+	return nil
+}
+
+const schemaV8DDL = `
+CREATE TABLE vault_secrets_v8 (
+  id                 TEXT PRIMARY KEY,
+  name               TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64 AND name GLOB '[A-Z]*' AND name NOT GLOB '*[^A-Z0-9_]*'),
+  description        TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 512),
+  exposure_mode      TEXT NOT NULL DEFAULT 'http' CHECK (exposure_mode IN ('http','http_basic','http_hmac','pipe_fd','env','totp')),
+  scope              TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global','workspace','session')),
+  workspace_path     TEXT NOT NULL DEFAULT '',
+  session_id         TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+  allowed_hosts_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(allowed_hosts_json) AND json_type(allowed_hosts_json) = 'array'),
+  allowed_bins_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(allowed_bins_json) AND json_type(allowed_bins_json) = 'array'),
+  header_name        TEXT NOT NULL DEFAULT 'Authorization',
+  header_format      TEXT NOT NULL DEFAULT 'Bearer {{secret}}',
+  ciphertext         BLOB NOT NULL,
+  nonce              BLOB NOT NULL CHECK (length(nonce) = 12),
+  key_version        INTEGER NOT NULL DEFAULT 1 CHECK (key_version >= 1),
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL,
+  last_used_at       INTEGER,
+  CHECK (
+    (scope = 'global' AND session_id IS NULL)
+    OR (scope = 'workspace' AND workspace_path != '' AND session_id IS NULL)
+    OR (scope = 'session' AND session_id IS NOT NULL AND session_id != '')
+  )
+);
+
+INSERT INTO vault_secrets_v8 (
+  id, name, description, exposure_mode, scope, workspace_path, session_id,
+  allowed_hosts_json, allowed_bins_json, header_name, header_format,
+  ciphertext, nonce, key_version, created_at, updated_at, last_used_at
+)
+SELECT
+  id, name, description, exposure_mode, scope, workspace_path, NULL,
+  allowed_hosts_json, allowed_bins_json, header_name, header_format,
+  ciphertext, nonce, key_version, created_at, updated_at, last_used_at
+FROM vault_secrets;
+
+DROP TABLE vault_secrets;
+ALTER TABLE vault_secrets_v8 RENAME TO vault_secrets;
+
+CREATE UNIQUE INDEX idx_vault_secrets_name_shared ON vault_secrets(name) WHERE scope != 'session';
+CREATE UNIQUE INDEX idx_vault_secrets_name_session ON vault_secrets(session_id, name) WHERE scope = 'session';
+CREATE INDEX idx_vault_secrets_scope ON vault_secrets(scope, workspace_path);
+CREATE INDEX idx_vault_secrets_session ON vault_secrets(session_id) WHERE session_id IS NOT NULL;
+
+CREATE TABLE secret_requests_v8 (
+  id            TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  tool_run_id   TEXT NOT NULL REFERENCES tool_runs(id) ON DELETE CASCADE,
+  secret_name   TEXT NOT NULL,
+  exposure_mode TEXT NOT NULL CHECK (exposure_mode IN ('http','http_basic','http_hmac','pipe_fd','env','totp')),
+  target_hint   TEXT NOT NULL DEFAULT '',
+  reason        TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL CHECK (status IN ('pending','granted_once','granted_session','denied','expired')),
+  created_at    INTEGER NOT NULL,
+  expires_at    INTEGER NOT NULL,
+  resolved_at   INTEGER
+);
+
+INSERT INTO secret_requests_v8 (id, session_id, tool_run_id, secret_name, exposure_mode, target_hint, reason, status, created_at, expires_at, resolved_at)
+SELECT id, session_id, tool_run_id, secret_name, exposure_mode, target_hint, reason, status, created_at, expires_at, resolved_at
+FROM secret_requests;
+
+DROP TABLE secret_requests;
+ALTER TABLE secret_requests_v8 RENAME TO secret_requests;
+
+CREATE INDEX idx_secret_requests_session ON secret_requests(session_id, status);
+
+CREATE TABLE vault_audit_log_v8 (
+  id          TEXT PRIMARY KEY,
+  secret_id   TEXT REFERENCES vault_secrets(id) ON DELETE SET NULL,
+  secret_name TEXT NOT NULL,
+  actor_kind  TEXT NOT NULL CHECK (actor_kind IN ('user','session','automation','mcp')),
+  actor_id    TEXT NOT NULL DEFAULT '',
+  action      TEXT NOT NULL CHECK (action IN ('create','rotate','update_meta','delete','inject_http','inject_pipe','inject_env','mint_totp','denied','grant_harvested')),
+  target      TEXT NOT NULL DEFAULT '',
+  reason      TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL
+);
+
+INSERT INTO vault_audit_log_v8 (id, secret_id, secret_name, actor_kind, actor_id, action, target, reason, created_at)
+SELECT id, secret_id, secret_name, actor_kind, actor_id, action, target, reason, created_at
+FROM vault_audit_log;
+
+DROP TABLE vault_audit_log;
+ALTER TABLE vault_audit_log_v8 RENAME TO vault_audit_log;
+
+CREATE INDEX idx_vault_audit_secret_ts ON vault_audit_log(secret_id, created_at DESC);
+CREATE INDEX idx_vault_audit_ts ON vault_audit_log(created_at DESC);
+`
+
+func applySchemaV8Tx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV8DDL); err != nil {
+		return fmt.Errorf("store: apply v8 schema: %w", err)
+	}
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("store: v8 foreign key check: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.Next() {
+		return errors.New("store: v8 migration produced foreign key violations")
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store: v8 foreign key check: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 8"); err != nil {
 		return fmt.Errorf("store: set user_version: %w", err)
 	}
 	return nil

@@ -21,10 +21,12 @@ import (
 type SecretVault interface {
 	Status() vault.VaultStatus
 	ListMetadata(ctx context.Context) ([]vault.SecretMetadata, error)
+	ListMetadataForSession(ctx context.Context, sessionID string) ([]vault.SecretMetadata, error)
 	GetMetadataByName(ctx context.Context, name string) (vault.SecretMetadata, error)
 	ResolveForHTTP(ctx context.Context, name, targetURL, actorKind, actorID string) ([]byte, vault.SecretMetadata, error)
 	OpenPipeFD(ctx context.Context, name, binary, actorKind, actorID string, writeTimeout time.Duration) (*os.File, []byte, vault.SecretMetadata, error)
 	ResolveForEnv(ctx context.Context, name, binary, actorKind, actorID string, requireBin bool) ([]byte, vault.SecretMetadata, error)
+	MintTOTP(ctx context.Context, name, actorKind, actorID string) (code string, period, remainingSec int, meta vault.SecretMetadata, err error)
 }
 
 // SecretRequestPayload carries parameters from request_secret to the loop broker.
@@ -46,11 +48,12 @@ type SecretRequestResult struct {
 	SecretID   string `json:"secret_id,omitempty"`
 }
 
-// VaultToolDefs returns the 4 post-prefix Vault tool definitions (preserving the frozen 8-tool prefix).
+// VaultToolDefs returns the post-prefix Vault tool definitions (preserving the frozen 8-tool prefix).
 func VaultToolDefs(includeRequestSecret bool) []engine.ToolDef {
 	defs := []engine.ToolDef{
 		vaultListSecretsToolDef(),
 		vaultHTTPToolDef(),
+		vaultTOTPToolDef(),
 		runShellWithSecretsToolDef(),
 	}
 	if includeRequestSecret {
@@ -66,8 +69,8 @@ func buildVaultTools(sv SecretVault, runner sandbox.Runner, vaultHTTPClient *htt
 			mutating:        false,
 			concurrencySafe: true,
 			def:             vaultListSecretsToolDef(),
-			fn: func(ctx context.Context, _ ExecEnv, _ json.RawMessage) (Output, error) {
-				return executeVaultListSecrets(ctx, sv)
+			fn: func(ctx context.Context, env ExecEnv, _ json.RawMessage) (Output, error) {
+				return executeVaultListSecrets(ctx, sv, env)
 			},
 		},
 		&builtinTool{
@@ -82,6 +85,14 @@ func buildVaultTools(sv SecretVault, runner sandbox.Runner, vaultHTTPClient *htt
 			def:      vaultHTTPToolDef(),
 			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
 				return executeVaultHTTP(ctx, sv, vaultHTTPClient, env, args)
+			},
+		},
+		&builtinTool{
+			name:     "vault_totp",
+			mutating: true,
+			def:      vaultTOTPToolDef(),
+			fn: func(ctx context.Context, env ExecEnv, args json.RawMessage) (Output, error) {
+				return executeVaultTOTP(ctx, sv, env, args)
 			},
 		},
 		&builtinTool{
@@ -112,7 +123,7 @@ func requestSecretToolDef() engine.ToolDef {
 		Function: engine.ToolFunction{
 			Name:        "request_secret",
 			Description: "Ask the user to enter or grant a Vault secret out-of-band via a blind entry card. The secret value is never sent to the model.",
-			Parameters:  json.RawMessage(`{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"description":{"type":"string"},"exposure_mode":{"type":"string","enum":["http","pipe_fd","env"]},"allowed_hosts":{"type":"array","items":{"type":"string"}},"allowed_bins":{"type":"array","items":{"type":"string"}},"header_name":{"type":"string"},"header_format":{"type":"string"},"reason":{"type":"string"}},"additionalProperties":false}`),
+			Parameters:  json.RawMessage(`{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"description":{"type":"string"},"exposure_mode":{"type":"string","enum":["http","http_basic","http_hmac","pipe_fd","env","totp"]},"allowed_hosts":{"type":"array","items":{"type":"string"}},"allowed_bins":{"type":"array","items":{"type":"string"}},"header_name":{"type":"string"},"header_format":{"type":"string"},"reason":{"type":"string"}},"additionalProperties":false}`),
 		},
 	}
 }
@@ -128,11 +139,61 @@ func runShellWithSecretsToolDef() engine.ToolDef {
 	}
 }
 
-func executeVaultListSecrets(ctx context.Context, sv SecretVault) (Output, error) {
+func vaultTOTPToolDef() engine.ToolDef {
+	return engine.ToolDef{
+		Type: "function",
+		Function: engine.ToolFunction{
+			Name:        "vault_totp",
+			Description: "Mint a short-lived RFC 6238 2FA code from a totp-mode Vault secret without exposing the underlying seed.",
+			Parameters:  json.RawMessage(`{"type":"object","required":["name"],"properties":{"name":{"type":"string"}},"additionalProperties":false}`),
+		},
+	}
+}
+
+func executeVaultTOTP(ctx context.Context, sv SecretVault, env ExecEnv, rawArgs json.RawMessage) (Output, error) {
+	if sv == nil {
+		return Output{ErrorCode: "VAULT_UNAVAILABLE", VaultDenied: true}, errors.New("vault_totp: vault unavailable")
+	}
+	var args struct {
+		Name string `json:"name"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return Output{ErrorCode: "INVALID_ARGS"}, err
+	}
+	name := strings.TrimSpace(args.Name)
+	if err := vault.ValidateSecretName(name); err != nil {
+		return Output{ErrorCode: "SECRET_KEY_RESERVED"}, err
+	}
+	actorKind, actorID := resolveActor(env)
+	code, period, remaining, _, err := sv.MintTOTP(ctx, name, actorKind, actorID)
+	if err != nil {
+		return Output{ErrorCode: "VAULT_DENIED", VaultDenied: true}, fmt.Errorf("vault_totp: %w", err)
+	}
+	if env.Redactor != nil && len(code) >= 6 {
+		env.Redactor.RegisterSecret([]byte(code))
+	}
+	payload, err := json.Marshal(map[string]any{
+		"secret":             name,
+		"code":               code,
+		"period_seconds":     period,
+		"expires_in_seconds": remaining,
+	})
+	if err != nil {
+		return Output{}, err
+	}
+	return Output{Raw: payload}, nil
+}
+
+func executeVaultListSecrets(ctx context.Context, sv SecretVault, env ExecEnv) (Output, error) {
 	if sv == nil {
 		return Output{ErrorCode: "VAULT_UNAVAILABLE"}, errors.New("vault_list_secrets: vault unavailable")
 	}
-	items, err := sv.ListMetadata(ctx)
+	actorKind, actorID := resolveActor(env)
+	sessID := ""
+	if actorKind == "session" {
+		sessID = actorID
+	}
+	items, err := sv.ListMetadataForSession(ctx, sessID)
 	if err != nil {
 		return Output{ErrorCode: "VAULT_ERROR"}, err
 	}

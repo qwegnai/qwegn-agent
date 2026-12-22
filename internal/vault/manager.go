@@ -19,7 +19,9 @@ type Store interface {
 	CreateVaultSecret(ctx context.Context, sec store.VaultSecret) (store.VaultSecret, error)
 	GetVaultSecret(ctx context.Context, id string) (store.VaultSecret, error)
 	GetVaultSecretByName(ctx context.Context, name string) (store.VaultSecret, error)
+	GetVaultSecretForSession(ctx context.Context, sessionID, name string) (store.VaultSecret, error)
 	ListVaultSecrets(ctx context.Context) ([]store.VaultSecret, error)
+	ListVaultSecretsForSession(ctx context.Context, sessionID string) ([]store.VaultSecret, error)
 	CountVaultSecrets(ctx context.Context) (int, error)
 	UpdateVaultSecret(ctx context.Context, sec store.VaultSecret, disableAutos bool, pauseReason string) (store.VaultSecret, []string, error)
 	DeleteVaultSecret(ctx context.Context, id, pauseReason string) (store.VaultSecret, []string, error)
@@ -90,9 +92,15 @@ func (m *Manager) unlockedKEK() ([]byte, error) {
 	return cp, nil
 }
 
-// ListMetadata returns non-secret metadata for all secrets.
+// ListMetadata returns non-secret metadata for all shared (global/workspace) secrets.
 func (m *Manager) ListMetadata(ctx context.Context) ([]SecretMetadata, error) {
-	rows, err := m.store.ListVaultSecrets(ctx)
+	return m.ListMetadataForSession(ctx, "")
+}
+
+// ListMetadataForSession returns shared secrets plus, when sessionID is non-empty,
+// secrets scoped strictly to that session.
+func (m *Manager) ListMetadataForSession(ctx context.Context, sessionID string) ([]SecretMetadata, error) {
+	rows, err := m.store.ListVaultSecretsForSession(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +109,16 @@ func (m *Manager) ListMetadata(ctx context.Context) ([]SecretMetadata, error) {
 		out = append(out, toMetadata(r))
 	}
 	return out, nil
+}
+
+// GetMetadataByNameForSession resolves session-scoped metadata for sessionID first,
+// then falls back to shared secrets.
+func (m *Manager) GetMetadataByNameForSession(ctx context.Context, sessionID, name string) (SecretMetadata, error) {
+	row, err := m.store.GetVaultSecretForSession(ctx, sessionID, name)
+	if err != nil {
+		return SecretMetadata{}, err
+	}
+	return toMetadata(row), nil
 }
 
 // GetMetadata returns non-secret metadata for one secret by ID.
@@ -297,10 +315,10 @@ func (m *Manager) ListAudit(ctx context.Context, secretID string, limit int) ([]
 	return out, nil
 }
 
-// ResolveForHTTP decrypts an http-mode secret after verifying targetHost against allowed_hosts.
+// ResolveForHTTP decrypts an http/http_basic/http_hmac secret after verifying scope and targetHost.
 // Caller must call clear() on the returned byte slice.
 func (m *Manager) ResolveForHTTP(ctx context.Context, name, targetURL, actorKind, actorID string) ([]byte, SecretMetadata, error) {
-	sec, err := m.store.GetVaultSecretByName(ctx, name)
+	sec, err := m.store.GetVaultSecretForSession(ctx, sessionIDFromActor(actorKind, actorID), name)
 	if err != nil {
 		return nil, SecretMetadata{}, err
 	}
@@ -309,9 +327,9 @@ func (m *Manager) ResolveForHTTP(ctx context.Context, name, targetURL, actorKind
 		m.recordAudit(ctx, sec, actorKind, actorID, "denied", sanitizeAuditURL(targetURL), "SCHEME_DENIED")
 		return nil, SecretMetadata{}, fmt.Errorf("%w: vault_http requires https URL", ErrHostDenied)
 	}
-	if sec.ExposureMode != string(ExposureHTTP) {
+	if !IsHTTPExposure(ExposureMode(sec.ExposureMode)) {
 		m.recordAudit(ctx, sec, actorKind, actorID, "denied", sanitizeAuditURL(targetURL), "MODE_MISMATCH")
-		return nil, SecretMetadata{}, fmt.Errorf("%w: secret %q is mode %q, not http", ErrInvalidSecret, name, sec.ExposureMode)
+		return nil, SecretMetadata{}, fmt.Errorf("%w: secret %q is mode %q, not http/http_basic/http_hmac", ErrInvalidSecret, name, sec.ExposureMode)
 	}
 	host := strings.ToLower(u.Hostname())
 	allowed := false
@@ -343,7 +361,7 @@ func (m *Manager) ResolveForHTTP(ctx context.Context, name, targetURL, actorKind
 // Returns the read end (caller transfers ownership to sandbox.ShellRequest.ExtraFiles) and the raw
 // secret bytes for pre-injection redaction (caller must clear()).
 func (m *Manager) OpenPipeFD(ctx context.Context, name, binary, actorKind, actorID string, writeTimeout time.Duration) (*os.File, []byte, SecretMetadata, error) {
-	sec, err := m.store.GetVaultSecretByName(ctx, name)
+	sec, err := m.store.GetVaultSecretForSession(ctx, sessionIDFromActor(actorKind, actorID), name)
 	if err != nil {
 		return nil, nil, SecretMetadata{}, err
 	}
@@ -402,7 +420,7 @@ func (m *Manager) OpenPipeFD(ctx context.Context, name, binary, actorKind, actor
 
 // ResolveForEnv decrypts an env-mode secret after checking allowed_bins (optional when empty for legacy MCP).
 func (m *Manager) ResolveForEnv(ctx context.Context, name, binary, actorKind, actorID string, requireBin bool) ([]byte, SecretMetadata, error) {
-	sec, err := m.store.GetVaultSecretByName(ctx, name)
+	sec, err := m.store.GetVaultSecretForSession(ctx, sessionIDFromActor(actorKind, actorID), name)
 	if err != nil {
 		return nil, SecretMetadata{}, err
 	}
@@ -458,6 +476,42 @@ func (m *Manager) ResolveSecretRef(ctx context.Context, ref, serverName string) 
 	return string(plain), nil
 }
 
+// MintTOTP decrypts a totp secret within its allowed scope and returns the current RFC 6238 code.
+func (m *Manager) MintTOTP(ctx context.Context, name, actorKind, actorID string) (code string, period, remainingSec int, meta SecretMetadata, err error) {
+	sec, err := m.store.GetVaultSecretForSession(ctx, sessionIDFromActor(actorKind, actorID), name)
+	if err != nil {
+		return "", 0, 0, SecretMetadata{}, err
+	}
+	if sec.ExposureMode != string(ExposureTOTP) {
+		m.recordAudit(ctx, sec, actorKind, actorID, "denied", "totp", "MODE_MISMATCH")
+		return "", 0, 0, SecretMetadata{}, fmt.Errorf("%w: secret %q is mode %q, not totp", ErrInvalidSecret, name, sec.ExposureMode)
+	}
+	kek, err := m.unlockedKEK()
+	if err != nil {
+		return "", 0, 0, SecretMetadata{}, err
+	}
+	defer clear(kek)
+	plain, err := OpenSecret(kek, sec.Ciphertext, sec.Nonce, sec.ID, sec.Name, sec.KeyVersion, ExposureMode(sec.ExposureMode))
+	if err != nil {
+		return "", 0, 0, SecretMetadata{}, err
+	}
+	defer clear(plain)
+	code, period, remainingSec, err = MintTOTPCode(plain, time.Now().UTC())
+	if err != nil {
+		return "", 0, 0, SecretMetadata{}, err
+	}
+	_ = m.store.TouchVaultSecretLastUsed(ctx, sec.ID)
+	m.recordAudit(ctx, sec, actorKind, actorID, "mint_totp", "totp", "OK")
+	return code, period, remainingSec, toMetadata(sec), nil
+}
+
+func sessionIDFromActor(actorKind, actorID string) string {
+	if actorKind == "session" {
+		return strings.TrimSpace(actorID)
+	}
+	return ""
+}
+
 func (m *Manager) recordAudit(ctx context.Context, sec store.VaultSecret, actorKind, actorID, action, target, reason string) {
 	_ = m.store.AppendVaultAudit(ctx, store.VaultAuditEntry{
 		SecretID:   &sec.ID,
@@ -501,38 +555,56 @@ func normalizeCreateInput(in CreateInput) (store.VaultSecret, error) {
 	if err := ValidateExposureMode(mode); err != nil {
 		return store.VaultSecret{}, err
 	}
-	scope, wsPath, err := normalizeScope(in.Scope, in.WorkspacePath)
+	scope, wsPath, sessID, err := normalizeScope(in.Scope, in.WorkspacePath, in.SessionID)
 	if err != nil {
 		return store.VaultSecret{}, err
+	}
+	if mode == ExposureTOTP {
+		if err := ValidateTOTPSeed(in.Value); err != nil {
+			return store.VaultSecret{}, err
+		}
+	}
+	if mode == ExposureHTTPBasic && !strings.Contains(in.Value, ":") {
+		return store.VaultSecret{}, fmt.Errorf("%w: http_basic value must use username:password format", ErrInvalidSecret)
 	}
 	hosts, bins, err := normalizeHostsAndBins(in.AllowedHosts, in.AllowedBins)
 	if err != nil {
 		return store.VaultSecret{}, err
 	}
-	headerName, headerFormat, err := normalizeHeaderConfig(in.HeaderName, in.HeaderFormat)
+	headerName, headerFormat, err := normalizeHeaderConfigForMode(mode, in.HeaderName, in.HeaderFormat)
 	if err != nil {
 		return store.VaultSecret{}, err
 	}
 	return store.VaultSecret{
 		Name: name, Description: strings.TrimSpace(in.Description), ExposureMode: string(mode),
-		Scope: scope, WorkspacePath: wsPath, AllowedHosts: hosts, AllowedBins: bins,
+		Scope: scope, WorkspacePath: wsPath, SessionID: sessID, AllowedHosts: hosts, AllowedBins: bins,
 		HeaderName: headerName, HeaderFormat: headerFormat,
 	}, nil
 }
 
-func normalizeScope(rawScope, rawWS string) (scope, wsPath string, err error) {
+func normalizeScope(rawScope, rawWS, rawSessionID string) (scope, wsPath, sessionID string, err error) {
 	scope = strings.TrimSpace(rawScope)
 	if scope == "" {
 		scope = "global"
 	}
-	if scope != "global" && scope != "workspace" {
-		return "", "", fmt.Errorf("%w: scope must be global or workspace", ErrInvalidSecret)
+	switch scope {
+	case "global":
+		return scope, "", "", nil
+	case "workspace":
+		wsPath = strings.TrimSpace(rawWS)
+		if wsPath == "" {
+			return "", "", "", fmt.Errorf("%w: workspace scope requires workspace_path", ErrInvalidSecret)
+		}
+		return scope, wsPath, "", nil
+	case "session":
+		sessionID = strings.TrimSpace(rawSessionID)
+		if sessionID == "" {
+			return "", "", "", fmt.Errorf("%w: session scope requires session_id", ErrInvalidSecret)
+		}
+		return scope, "", sessionID, nil
+	default:
+		return "", "", "", fmt.Errorf("%w: scope must be global, workspace, or session", ErrInvalidSecret)
 	}
-	wsPath = strings.TrimSpace(rawWS)
-	if scope == "workspace" && wsPath == "" {
-		return "", "", fmt.Errorf("%w: workspace scope requires workspace_path", ErrInvalidSecret)
-	}
-	return scope, wsPath, nil
 }
 
 func normalizeHostsAndBins(rawHosts, rawBins []string) (hosts, bins []string, err error) {
@@ -547,17 +619,34 @@ func normalizeHostsAndBins(rawHosts, rawBins []string) (hosts, bins []string, er
 	return hosts, bins, nil
 }
 
-func normalizeHeaderConfig(rawName, rawFormat string) (headerName, headerFormat string, err error) {
+func normalizeHeaderConfigForMode(mode ExposureMode, rawName, rawFormat string) (headerName, headerFormat string, err error) {
 	headerName = strings.TrimSpace(rawName)
-	if headerName == "" {
-		headerName = "Authorization"
+	headerFormat = rawFormat
+	switch mode {
+	case ExposureHTTPBasic:
+		if headerName == "" {
+			headerName = "Authorization"
+		}
+		if headerFormat == "" {
+			headerFormat = "Basic {{basic}}"
+		}
+	case ExposureHTTPHMAC:
+		if headerName == "" {
+			headerName = "X-Signature-256"
+		}
+		if headerFormat == "" {
+			headerFormat = "sha256={{signature}}"
+		}
+	default:
+		if headerName == "" {
+			headerName = "Authorization"
+		}
+		if headerFormat == "" {
+			headerFormat = "Bearer {{secret}}"
+		}
 	}
 	if err := ValidateHeaderName(headerName); err != nil {
 		return "", "", err
-	}
-	headerFormat = rawFormat
-	if headerFormat == "" {
-		headerFormat = "Bearer {secret}"
 	}
 	if err := ValidateHeaderFormat(headerFormat); err != nil {
 		return "", "", err
@@ -593,12 +682,13 @@ func applyModeAndScopePatch(curr *store.VaultSecret, p MetaPatch) error {
 	if p.WorkspacePath != nil {
 		rawWS = *p.WorkspacePath
 	}
-	scope, wsPath, err := normalizeScope(rawScope, rawWS)
+	scope, wsPath, sessID, err := normalizeScope(rawScope, rawWS, curr.SessionID)
 	if err != nil {
 		return err
 	}
 	curr.Scope = scope
 	curr.WorkspacePath = wsPath
+	curr.SessionID = sessID
 	return nil
 }
 
@@ -673,12 +763,14 @@ func normalizeBins(raw []string) ([]string, error) {
 
 func modeRank(m ExposureMode) int {
 	switch m {
-	case ExposureHTTP:
+	case ExposureHTTP, ExposureHTTPBasic, ExposureHTTPHMAC:
 		return 1
-	case ExposurePipeFD:
+	case ExposureTOTP:
 		return 2
-	case ExposureEnv:
+	case ExposurePipeFD:
 		return 3
+	case ExposureEnv:
+		return 4
 	default:
 		return 9
 	}
@@ -724,6 +816,7 @@ func toMetadata(s store.VaultSecret) SecretMetadata {
 		ExposureMode:  ExposureMode(s.ExposureMode),
 		Scope:         s.Scope,
 		WorkspacePath: s.WorkspacePath,
+		SessionID:     s.SessionID,
 		AllowedHosts:  hosts,
 		AllowedBins:   bins,
 		HeaderName:    s.HeaderName,

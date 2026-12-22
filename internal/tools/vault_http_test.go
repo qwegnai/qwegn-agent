@@ -2,7 +2,10 @@ package tools
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -34,6 +37,19 @@ func (f *fakeSecretVault) ListMetadata(_ context.Context) ([]vault.SecretMetadat
 		out = append(out, m)
 	}
 	return out, nil
+}
+
+func (f *fakeSecretVault) ListMetadataForSession(ctx context.Context, _ string) ([]vault.SecretMetadata, error) {
+	return f.ListMetadata(ctx)
+}
+
+func (f *fakeSecretVault) MintTOTP(_ context.Context, name, actorKind, actorID string) (string, int, int, vault.SecretMetadata, error) {
+	f.lastActor = actorKind + ":" + actorID
+	m, ok := f.metas[name]
+	if !ok {
+		return "", 0, 0, vault.SecretMetadata{}, store.ErrNotFound
+	}
+	return "123456", 30, 15, m, nil
 }
 
 func (f *fakeSecretVault) GetMetadataByName(_ context.Context, name string) (vault.SecretMetadata, error) {
@@ -218,5 +234,72 @@ func TestVaultHTTPRedactionHeadersRedirectAndEncoding(t *testing.T) {
 		if _, err := executeVaultHTTP(context.Background(), sv, srv.Client(), ExecEnv{Redactor: redactor}, args); err == nil {
 			t.Errorf("expected error for URL %q", raw)
 		}
+	}
+}
+
+func TestVaultHTTPBasicHMACAndTOTP(t *testing.T) {
+	t.Parallel()
+	const (
+		basicPlain = "alice:s3cr3tPass!"
+		hmacKey    = "hmac-signing-key-987654"
+		hmacBody   = `{"event":"ping"}`
+	)
+	basicB64 := base64.StdEncoding.EncodeToString([]byte(basicPlain))
+	mac := hmac.New(sha256.New, []byte(hmacKey))
+	mac.Write([]byte(hmacBody))
+	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+
+	var sawAuth, sawSig string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth = r.Header.Get("Authorization")
+		sawSig = r.Header.Get("X-Signature-256")
+		_, _ = w.Write([]byte("echo pass=s3cr3tPass! b64=" + basicB64))
+	}))
+	t.Cleanup(srv.Close)
+
+	u, _ := url.Parse(srv.URL)
+	host := strings.ToLower(u.Hostname())
+	basicMeta := vault.SecretMetadata{Name: "BASIC_AUTH", ExposureMode: vault.ExposureHTTPBasic, AllowedHosts: []string{host}}
+	hmacMeta := vault.SecretMetadata{Name: "HOOK_HMAC", ExposureMode: vault.ExposureHTTPHMAC, AllowedHosts: []string{host}}
+
+	redactor := vault.NewSessionRedactor()
+	t.Cleanup(redactor.Clear)
+	registerVaultSecretVariants(redactor, vault.ExposureHTTPBasic, []byte(basicPlain))
+
+	bReq, err := buildVaultHTTPRequest(context.Background(), http.MethodGet, u.JoinPath("/basic"), host, nil, "", basicMeta, []byte(basicPlain))
+	if err != nil {
+		t.Fatalf("buildVaultHTTPRequest basic: %v", err)
+	}
+	client := makeVaultHTTPClient(srv.Client(), host, 5*time.Second)
+	bResp, err := client.Do(bReq)
+	if err != nil {
+		t.Fatalf("Do basic: %v", err)
+	}
+	redacted, _ := readRedactedHTTPBody(bResp.Body, redactor)
+	_ = bResp.Body.Close()
+	if sawAuth != "Basic "+basicB64 {
+		t.Fatalf("Authorization = %q, want Basic %s", sawAuth, basicB64)
+	}
+	if strings.Contains(string(redacted), "s3cr3tPass!") || strings.Contains(string(redacted), basicB64) {
+		t.Fatalf("leaked basic auth secret: %q", string(redacted))
+	}
+
+	hReq, err := buildVaultHTTPRequest(context.Background(), http.MethodPost, u.JoinPath("/hmac"), host, nil, hmacBody, hmacMeta, []byte(hmacKey))
+	if err != nil {
+		t.Fatalf("buildVaultHTTPRequest hmac: %v", err)
+	}
+	hResp, err := client.Do(hReq)
+	if err != nil {
+		t.Fatalf("Do hmac: %v", err)
+	}
+	_ = hResp.Body.Close()
+	if sawSig != wantSig {
+		t.Fatalf("X-Signature-256 = %q, want %q", sawSig, wantSig)
+	}
+
+	sv := &fakeSecretVault{metas: map[string]vault.SecretMetadata{"APP_TOTP": {Name: "APP_TOTP", ExposureMode: vault.ExposureTOTP}}}
+	out, err := executeVaultTOTP(context.Background(), sv, ExecEnv{SessionID: "s1", Redactor: redactor}, json.RawMessage(`{"name":"APP_TOTP"}`))
+	if err != nil || !strings.Contains(string(out.Raw), `"code":"123456"`) || !strings.Contains(string(out.Raw), `"period_seconds":30`) {
+		t.Fatalf("executeVaultTOTP out=%q err=%v", string(out.Raw), err)
 	}
 }

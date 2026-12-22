@@ -3,8 +3,10 @@
  */
 
 export function createSecretApiMethods(requestJson) {
-  function listSecrets() {
-    return requestJson("GET", "/v1/agent/secrets");
+  function listSecrets(sessionId = "") {
+    const sid = String(sessionId || "").trim();
+    const path = sid ? `/v1/agent/secrets?session_id=${encodeURIComponent(sid)}` : "/v1/agent/secrets";
+    return requestJson("GET", path);
   }
 
   function createSecret(payload) {

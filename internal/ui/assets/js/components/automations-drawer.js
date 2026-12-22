@@ -71,9 +71,9 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
   const guideBtn = h("button", {
     id: "agent-auto-guide-btn",
     type: "button",
-    className: "btn btn-sm",
-    text: "+ Guide",
-    title: "Set up an automation with Agent Q&A",
+    className: "btn btn-primary btn-sm",
+    text: "+ New Automation",
+    title: "Guided plain-English setup with trigger derivation & Pre-Save Review",
     on: {
       click: async () => {
         close();
@@ -85,8 +85,9 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
   const newManualBtn = h("button", {
     id: "agent-auto-new-btn",
     type: "button",
-    className: "btn btn-primary btn-sm",
-    text: "+ New",
+    className: "btn btn-sm",
+    text: "Manual…",
+    title: "Advanced: configure trigger JSON manually",
     on: { click: () => openForm(null, newManualBtn) },
   });
 

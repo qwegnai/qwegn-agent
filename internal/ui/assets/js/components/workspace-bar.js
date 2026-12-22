@@ -94,13 +94,21 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     type: "button",
     className: "btn btn-sm",
     hidden: true,
-    text: "Mount Vault…",
+    text: "Memory Pack…",
+    title: "Inspect, mount, or index a .qwcache / Vault v2 Memory Pack for this workspace",
     on: {
-      click: () => {
-        const ws = store.getState().activeSession?.workspace_root;
-        if (ws && typeof bridge?.openMemoryPackModal === "function") {
-          bridge.openMemoryPackModal(ws);
+      click: async () => {
+        const session = store.getState().activeSession;
+        const ws = session?.workspace_root;
+        if (!ws) return;
+        if (typeof bridge?.openMemoryPackModal !== "function") {
+          bridge?.showToast?.("Open in Qwegn.app (/ui?tab=agent) to inspect, mount, or index Memory Packs, or run: qwg index <folder> -m <model>", false);
+          return;
         }
+        if (!session.vault_authorized && typeof bridge?.fetchFreshEngineSettings === "function" && typeof bridge?.saveEngineSettings === "function") {
+          await onAuthorizeVault();
+        }
+        if (store.getState().activeSession?.vault_authorized) bridge.openMemoryPackModal(ws);
       },
     },
   });
@@ -450,11 +458,10 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
 
     const hasWorkspace = Boolean(session?.workspace_root);
     const vaultAuthorized = Boolean(session?.vault_authorized);
-    const canMountVault = typeof bridge?.openMemoryPackModal === "function";
     const canAuthVault =
       typeof bridge?.fetchFreshEngineSettings === "function" &&
       typeof bridge?.saveEngineSettings === "function";
-    mountVaultBtn.hidden = !(canMountVault && hasWorkspace && vaultAuthorized);
+    mountVaultBtn.hidden = !hasWorkspace;
     vaultAuthBanner.hidden = !(canAuthVault && hasWorkspace && !vaultAuthorized);
     attachedFolders.update(state);
 

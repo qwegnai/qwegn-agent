@@ -21,9 +21,25 @@ const (
 // SecretMeta carries non-secret Vault metadata onto EvalRequest without creating an L2->L1.5 import.
 type SecretMeta struct {
 	Name         string
-	ExposureMode string // "http" | "pipe_fd" | "env"
+	ExposureMode string // "http" | "http_basic" | "http_hmac" | "pipe_fd" | "env" | "totp"
+	Scope        string // "global" | "workspace" | "session"
+	SessionID    string
 	AllowedHosts []string
 	AllowedBins  []string
+}
+
+func isHTTPExposureMode(mode string) bool {
+	return mode == "http" || mode == "http_basic" || mode == "http_hmac"
+}
+
+func checkSecretScopeAllowed(req EvalRequest, secName string, meta SecretMeta) (EvalResult, bool) {
+	if meta.Scope != "session" {
+		return EvalResult{}, false
+	}
+	if req.Unattended || req.RootSessionID == "" || meta.SessionID != req.RootSessionID {
+		return denyPolicy(fmt.Sprintf("secret %q is scoped strictly to another session", secName), "SECRET_SCOPE_DENIED"), true
+	}
+	return EvalResult{}, false
 }
 
 func isSecretInterpreterBinary(bin string) bool {
@@ -166,6 +182,50 @@ func validateVaultHTTPPolicyURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+func evaluateVaultTOTP(settings config.Settings, req EvalRequest) EvalResult {
+	if hit := matchToolRuleSet(settings.Locked.ToolRules.Deny, "vault_totp", nil); hit != "" {
+		return denyPolicy(fmt.Sprintf("vault_totp matched deny rule %q", hit), "POLICY_DENIED")
+	}
+	var args struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal([]byte(req.ArgsJSON), &args); err != nil {
+		return denyPolicy("invalid vault_totp arguments", "POLICY_DENIED")
+	}
+	secName := strings.TrimSpace(args.Name)
+	if !isValidSecretNameToken(secName) {
+		return denyPolicy(fmt.Sprintf("invalid or reserved secret name %q", secName), "SECRET_KEY_RESERVED")
+	}
+	meta, ok := req.SecretsMeta[secName]
+	if !ok {
+		code := "SECRET_NOT_FOUND"
+		if req.Unattended {
+			code = ErrCodeUnattendedSecretDenied
+		}
+		return denyPolicy(fmt.Sprintf("secret %q not found", secName), code)
+	}
+	if denied, bad := checkSecretScopeAllowed(req, secName, meta); bad {
+		return denied
+	}
+	if meta.ExposureMode != "totp" {
+		return denyPolicy(fmt.Sprintf("secret %q has mode %q, not totp", secName, meta.ExposureMode), "POLICY_DENIED")
+	}
+	grantPattern := fmt.Sprintf("secret:%s:totp", secName)
+	if req.Unattended {
+		return checkUnattendedSecretGrant(req, secName, grantPattern, "totp")
+	}
+	if hasInteractiveSecretGrant(req, secName, grantPattern) {
+		return EvalResult{Decision: DecisionAllow, Reason: "vault_totp authorized by session secret grant", GuardVerdict: "skipped"}
+	}
+	return EvalResult{
+		Decision:          DecisionAsk,
+		Reason:            fmt.Sprintf("Mint a one-time 2FA code using secret %s", secName),
+		AllowPattern:      grantPattern,
+		CanApproveSession: true,
+		GuardVerdict:      "skipped",
+	}
+}
+
 func checkVaultHTTPSecretMeta(req EvalRequest, secName, host string) (EvalResult, bool) {
 	meta, ok := req.SecretsMeta[secName]
 	if !ok {
@@ -175,8 +235,11 @@ func checkVaultHTTPSecretMeta(req EvalRequest, secName, host string) (EvalResult
 		}
 		return denyPolicy(fmt.Sprintf("secret %q not found", secName), code), true
 	}
-	if meta.ExposureMode != "http" {
-		return denyPolicy(fmt.Sprintf("secret %q has mode %q, not http", secName, meta.ExposureMode), "POLICY_DENIED"), true
+	if denied, bad := checkSecretScopeAllowed(req, secName, meta); bad {
+		return denied, true
+	}
+	if !isHTTPExposureMode(meta.ExposureMode) {
+		return denyPolicy(fmt.Sprintf("secret %q has mode %q, not http/http_basic/http_hmac", secName, meta.ExposureMode), "POLICY_DENIED"), true
 	}
 	if !slices.ContainsFunc(meta.AllowedHosts, func(p string) bool { return matchSingleLabelHost(p, host) }) {
 		return denyPolicy(fmt.Sprintf("host %q not in allowed_hosts for %q", host, secName), "POLICY_DENIED"), true
@@ -269,6 +332,9 @@ func resolveSecretShellMetas(req EvalRequest, secretNames []string) ([]SecretMet
 			}
 			return nil, false, denyPolicy(fmt.Sprintf("secret %q not found", secName), code), false
 		}
+		if denied, bad := checkSecretScopeAllowed(req, secName, meta); bad {
+			return nil, false, denied, false
+		}
 		if meta.ExposureMode == "pipe_fd" {
 			hasPipeFD = true
 		}
@@ -356,7 +422,7 @@ func secretShellGrantPattern(secName, exposureMode, targetBin string) string {
 
 func validateSecretShellBinding(settings config.Settings, req EvalRequest, secName string, meta SecretMeta, targetBin string, parsed ParsedShell) (EvalResult, bool) {
 	if meta.ExposureMode != "pipe_fd" && meta.ExposureMode != "env" {
-		return denyPolicy(fmt.Sprintf("secret %q uses http mode; use vault_http instead", secName), "POLICY_DENIED"), true
+		return denyPolicy(fmt.Sprintf("secret %q uses %s mode; cannot inject into run_shell_with_secrets", secName, meta.ExposureMode), "POLICY_DENIED"), true
 	}
 	if len(meta.AllowedBins) == 0 || !slices.Contains(meta.AllowedBins, targetBin) {
 		return denyPolicy(fmt.Sprintf("binary %q is not in allowed_bins for secret %q", targetBin, secName), "POLICY_DENIED"), true
@@ -432,7 +498,7 @@ func classifySecretHarvestPattern(p string) (blast string, matched, valid bool) 
 		return "", true, false
 	}
 	parts := strings.SplitN(rest, ":", 5)
-	if len(parts) < 3 || !isValidSecretNameToken(parts[0]) {
+	if len(parts) < 2 || !isValidSecretNameToken(parts[0]) {
 		return "", true, false
 	}
 	return describeSecretGrantParts(parts[0], parts[1], parts[2:])
@@ -440,6 +506,11 @@ func classifySecretHarvestPattern(p string) (blast string, matched, valid bool) 
 
 func describeSecretGrantParts(secName, kind string, tail []string) (blast string, matched, valid bool) {
 	switch kind {
+	case "totp":
+		if len(tail) != 0 {
+			return "", true, false
+		}
+		return fmt.Sprintf("Mints 2FA TOTP codes using secret %s", secName), true, true
 	case "http":
 		if len(tail) < 3 || slices.Contains(tail[:3], "") {
 			return "", true, false

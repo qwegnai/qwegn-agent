@@ -75,7 +75,8 @@ func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
 	if !s.requireVault(w, r) {
 		return
 	}
-	items, err := s.vault.ListMetadata(r.Context())
+	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	items, err := s.vault.ListMetadataForSession(r.Context(), sessionID)
 	if err != nil {
 		s.writeVaultError(w, r, err)
 		return
@@ -101,11 +102,32 @@ func (s *Server) handleCreateSecret(w http.ResponseWriter, r *http.Request) {
 	if !decodeSecretBodyNoLog(w, r, &req) {
 		return
 	}
-	meta, err := s.vault.Create(r.Context(), req, "user", "webui")
+	actorKind, actorID := "user", "webui"
+	if strings.TrimSpace(req.Scope) == "session" {
+		sid := strings.TrimSpace(req.SessionID)
+		if sid == "" {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_SECRET", "session scope requires session_id.", nil)
+			return
+		}
+		if _, err := s.store.GetSession(r.Context(), sid); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+				return
+			}
+			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to verify session.", nil)
+			return
+		}
+		req.SessionID = sid
+		actorKind, actorID = "session", sid
+	}
+	meta, err := s.vault.Create(r.Context(), req, actorKind, actorID)
 	req.Value = ""
 	if err != nil {
 		s.writeVaultError(w, r, err)
 		return
+	}
+	if meta.Scope == "session" && meta.SessionID != "" && s.loop != nil {
+		s.loop.GrantSessionSecret(meta.SessionID, meta.Name)
 	}
 	writeJSON(w, http.StatusCreated, meta)
 }

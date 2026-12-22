@@ -384,3 +384,10 @@ All under `internal/ui/assets/js/components/` (plus `js/api-secrets.js`):
 3. Non-blocking composer paste hint (recognizing `sk-`, `sk-proj-`, `ghp_`, `gho_`, `ghs_`, `ghr_`, `github_pat_`, `xoxb-`, `xoxp-`, `glpat-`, `AKIA`, `AIza`, `npm_`, `hf_`, JWT `eyJ...`, PEM keys — documented strictly as UX hint).
 4. Automations View B/C updates (`automations-form.js`, `automations-inspector.js`) for `secret_bindings` multi-select and `candidate` `use_secret` grant promotion.
 5. `settings-subviews.js` updated: relabel `ShellEnvVars` to *"Plain Environment Variables (Non-Secret)"*, remove `Show`/`Hide` draft reveal toggle, sync firewall list.
+
+---
+
+## 8. Schema v8 Update — Expanded Modes & Strict Session Scoping
+- **6 exposure modes:** `http` (Bearer/header, default), `http_basic` (`user:pass` auto-encoded to `Basic {{basic}}` inside `vault_http`, registering raw, password, and base64 variants in `SessionRedactor`), `http_hmac` (HMAC-SHA256 request-body signing inside `vault_http`, default `X-Signature-256: sha256={{signature}}`), `totp` (stdlib RFC 6238 `vault_totp` tool + `mint_totp` audit action, `otpauth://totp/...` or Base32 seed), `pipe_fd`, and `env`.
+- **Strict session scoping (`scope = 'session'`):** `vault_secrets.session_id` references `sessions(id) ON DELETE CASCADE` with partial unique indexes (`idx_vault_secrets_name_shared`, `idx_vault_secrets_name_session`). Secrets created from inside a chat (either the inline `Secret Required` card or the proactive composer **`+ Add Session Secret`** suggestion) are strictly `scope = 'session'`: invisible to other sessions, automations, Settings → Secrets Vault, and MCP `secret://` refs, and cascade-deleted when the session is deleted.
+- **Policy & grant patterns:** Adds `secret:<NAME>:totp` (forced to `status = "candidate"` in Dry-Run harvesting) and `SECRET_SCOPE_DENIED` guard across `Evaluate`, `EvaluateBatch`, and `ModeReadOnly`.

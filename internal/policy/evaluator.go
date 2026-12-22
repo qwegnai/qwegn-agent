@@ -63,6 +63,7 @@ type GuardClient interface {
 // EvalRequest carries all inputs needed to authorize one tool invocation.
 type EvalRequest struct {
 	SessionID           string
+	RootSessionID       string // Top-level interactive session ID for session-scoped Vault secrets.
 	Mode                config.ApprovalMode
 	ExecutionScope      config.ExecutionScope // Host Mode posture for this session ("sandbox" default).
 	UserGoal            string                // Active turn goal used for intent-vs-action alignment screening.
@@ -203,6 +204,8 @@ func (e *Evaluator) dispatchByTool(ctx context.Context, mode config.ApprovalMode
 		return evaluateRequestSecret(req), nil
 	case "vault_http":
 		return evaluateVaultHTTP(mode, settings, req), nil
+	case "vault_totp":
+		return evaluateVaultTOTP(settings, req), nil
 	case "run_shell_with_secrets":
 		return e.evaluateRunShellWithSecrets(ctx, mode, settings, req)
 	case "run_shell":

@@ -1044,3 +1044,9 @@ Verified against `QWHttpServer+Cognitive.swift:21-34,160-171` and `QWCognitiveRa
 - Preserves the frozen 8-tool Radix KV prefix byte-for-byte; appends 4 post-prefix Vault tools (`vault_list_secrets`, `request_secret`, `vault_http`, `run_shell_with_secrets`, omitting `request_secret` in subagents and unattended runs).
 - Adds 7 write-only HTTP endpoints under `/v1/agent/secrets*` and `/v1/agent/sessions/{id}/secret-requests/{reqId}` with mandatory `Cache-Control: no-store`, type-only panic recovery logging, and expanded `isSensitiveAttrKey` scrubbing.
 - Removes `Length` from `MaskedShellEnvVar`. See [08-secrets-vault.md](08-secrets-vault.md) for full details.
+
+## Schema v8 Addendum — Session-Scoped Secrets & Expanded Modes
+- `CurrentSchemaVersion = 8`: rebuilds `vault_secrets` adding `session_id` (`REFERENCES sessions(id) ON DELETE CASCADE`), `scope IN ('global','workspace','session')`, `exposure_mode IN ('http','http_basic','http_hmac','pipe_fd','env','totp')`, and partial unique indexes (`idx_vault_secrets_name_shared`, `idx_vault_secrets_name_session`).
+- Rebuilds `secret_requests` with all 6 exposure modes and `vault_audit_log` adding `'mint_totp'`.
+- Appends 5th post-prefix Vault tool `vault_totp` (`internal/vault/totp.go`, stdlib RFC 6238).
+- `GET /v1/agent/secrets?session_id=<id>` returns shared + session secrets for `<id>` only; omitting `session_id` returns shared secrets only. `POST /v1/agent/secrets` with `scope: "session"` validates session existence and auto-grants in RAM for that session.

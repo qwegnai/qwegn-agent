@@ -158,6 +158,7 @@ func (f *fakeLoop) ResolveApproval(ctx context.Context, approvalID string, decis
 func (f *fakeLoop) ResolveSecretRequest(_ context.Context, _, _ string, _ loop.SecretRequestResolution) (store.SecretRequest, error) {
 	return store.SecretRequest{}, store.ErrNotFound
 }
+func (f *fakeLoop) GrantSessionSecret(_, _ string) {}
 
 func (f *fakeLoop) AnswerQuestion(ctx context.Context, questionID, answer, selectedOption string) (store.UserQuestion, error) {
 	q, err := f.st.GetUserQuestion(ctx, questionID)

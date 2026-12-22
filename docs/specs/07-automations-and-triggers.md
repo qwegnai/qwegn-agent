@@ -61,3 +61,5 @@ Schema v6 adds:
 - `allow_unscreened_webhook = true` is rejected when `secret_bindings` is non-empty.
 - `env`-mode secrets are rejected on unattended enable/execution unless disk-locked `locked.allow_unattended_env_secrets = true`.
 - `preflight_script` receives **zero** Vault secrets; `agent_turn` outcomes, permission hits, and summaries are scrubbed through the run's isolated `vault.SessionRedactor`.
+- Guided setup (`+ New Automation` / `builtin://automation/SKILL.md`) derives `trigger_type` and plain-English preflight rules automatically (event filter, Seatbelt `preflight_script` exit `0`/`2`, or Step-1 `vault_http` check when secrets are needed) and requires a plain-English Pre-Save Review confirmation via `ask_user` before creating a disabled draft.
+- Session-scoped secrets (`scope = 'session'`) cannot be bound to automations.

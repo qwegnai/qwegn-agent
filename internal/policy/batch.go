@@ -134,6 +134,9 @@ func (e *Evaluator) classifyBatchItem(ctx context.Context, state *batchEvalState
 		return nil
 	}
 
+	if handled, err := e.classifyBatchVaultTool(ctx, state, idx, mode, req); handled || err != nil {
+		return err
+	}
 	switch req.ToolName {
 	case "edit_file":
 		state.results[idx] = e.evaluateEditFile(mode, state.settings, req)
@@ -141,22 +144,35 @@ func (e *Evaluator) classifyBatchItem(ctx context.Context, state *batchEvalState
 		state.results[idx] = evaluateDownloadFile(mode, state.settings, req)
 	case "qwg_vault_mount":
 		state.results[idx] = e.evaluateVaultMount(mode, state.settings, req)
-	case "request_secret":
-		state.results[idx] = evaluateRequestSecret(req)
-	case "vault_http":
-		state.results[idx] = evaluateVaultHTTP(mode, state.settings, req)
-	case "run_shell_with_secrets":
-		res, err := e.evaluateRunShellWithSecrets(ctx, mode, state.settings, req)
-		if err != nil {
-			return err
-		}
-		state.results[idx] = res
 	case "run_shell":
 		return e.classifyBatchShell(state, idx, mode, req)
 	default:
 		classifyBatchOther(state, idx, mode, req)
 	}
 	return nil
+}
+
+func (e *Evaluator) classifyBatchVaultTool(ctx context.Context, state *batchEvalState, idx int, mode config.ApprovalMode, req EvalRequest) (bool, error) {
+	switch req.ToolName {
+	case "request_secret":
+		state.results[idx] = evaluateRequestSecret(req)
+		return true, nil
+	case "vault_http":
+		state.results[idx] = evaluateVaultHTTP(mode, state.settings, req)
+		return true, nil
+	case "vault_totp":
+		state.results[idx] = evaluateVaultTOTP(state.settings, req)
+		return true, nil
+	case "run_shell_with_secrets":
+		res, err := e.evaluateRunShellWithSecrets(ctx, mode, state.settings, req)
+		if err != nil {
+			return true, err
+		}
+		state.results[idx] = res
+		return true, nil
+	default:
+		return false, nil
+	}
 }
 
 func classifyBatchOther(state *batchEvalState, idx int, mode config.ApprovalMode, req EvalRequest) {

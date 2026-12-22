@@ -205,6 +205,11 @@ func (m *Manager) resolveSecretRequestTTL() time.Duration {
 	return defaultSecretRequestTTL
 }
 
+// GrantSessionSecret records an in-RAM session grant so a freshly created session-only secret can be used immediately.
+func (m *Manager) GrantSessionSecret(sessionID, name string) {
+	m.grantSessionSecret(sessionID, name)
+}
+
 func (m *Manager) grantSessionSecret(sessionID, name string) {
 	name = strings.TrimSpace(name)
 	if sessionID == "" || name == "" {
@@ -236,11 +241,11 @@ func (m *Manager) snapshotSessionSecretGrants(sessionID string) []string {
 	return out
 }
 
-func (m *Manager) snapshotSecretsMeta(ctx context.Context) map[string]policy.SecretMeta {
+func (m *Manager) snapshotSecretsMeta(ctx context.Context, rootSessionID string) map[string]policy.SecretMeta {
 	if m.vault == nil {
 		return nil
 	}
-	items, err := m.vault.ListMetadata(ctx)
+	items, err := m.vault.ListMetadataForSession(ctx, rootSessionID)
 	if err != nil || len(items) == 0 {
 		return nil
 	}
@@ -249,6 +254,8 @@ func (m *Manager) snapshotSecretsMeta(ctx context.Context) map[string]policy.Sec
 		out[it.Name] = policy.SecretMeta{
 			Name:         it.Name,
 			ExposureMode: string(it.ExposureMode),
+			Scope:        it.Scope,
+			SessionID:    it.SessionID,
 			AllowedHosts: slices.Clone(it.AllowedHosts),
 			AllowedBins:  slices.Clone(it.AllowedBins),
 		}
@@ -444,6 +451,10 @@ func resolveRunVaultActor(run *activeRun, sessID string) (redactor *vault.Sessio
 		if run.automationID != "" {
 			actorID = run.automationID
 		}
+		return redactor, actorKind, actorID
+	}
+	if run.parentSessionID != "" {
+		actorID = run.parentSessionID
 	}
 	return redactor, actorKind, actorID
 }

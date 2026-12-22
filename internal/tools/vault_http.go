@@ -3,6 +3,10 @@ package tools
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,7 +73,7 @@ func executeVaultHTTP(ctx context.Context, sv SecretVault, customClient *http.Cl
 		redactor = vault.NewSessionRedactor()
 		defer redactor.Clear()
 	}
-	redactor.RegisterSecret(plain)
+	registerVaultSecretVariants(redactor, meta.ExposureMode, plain)
 
 	req, err := buildVaultHTTPRequest(ctx, method, parsedURL, targetHost, args.Headers, args.Body, meta, plain)
 	if err != nil {
@@ -162,14 +166,7 @@ func buildVaultHTTPRequest(
 	}
 	req.Host = targetHost
 
-	injectName := strings.TrimSpace(meta.HeaderName)
-	if injectName == "" {
-		injectName = "Authorization"
-	}
-	injectFormat := strings.TrimSpace(meta.HeaderFormat)
-	if injectFormat == "" {
-		injectFormat = "Bearer {{secret}}"
-	}
+	injectName, injectFormat := defaultVaultHeaderSpec(meta)
 
 	for k, v := range callerHeaders {
 		if !isValidRFC9110HeaderName(k) || strings.ContainsAny(v, "\r\n\x00") {
@@ -184,23 +181,90 @@ func buildVaultHTTPRequest(
 	req.Header.Del("Accept-Encoding")
 	req.Header.Set("User-Agent", defaultUserAgent)
 
-	formatted := formatSecretHeaderValue(injectFormat, plain)
+	formatted := formatVaultHeaderForMode(meta.ExposureMode, injectFormat, plain, body)
 	defer clear(formatted)
 	req.Header.Set(injectName, string(formatted))
 	return req, nil
 }
 
-func formatSecretHeaderValue(tmpl string, plain []byte) []byte {
-	before, after, ok := bytes.Cut([]byte(tmpl), []byte("{{secret}}"))
-	if !ok {
-		out := make([]byte, len(plain))
-		copy(out, plain)
-		return out
+func defaultVaultHeaderSpec(meta vault.SecretMetadata) (name, format string) {
+	name = strings.TrimSpace(meta.HeaderName)
+	format = strings.TrimSpace(meta.HeaderFormat)
+	switch meta.ExposureMode {
+	case vault.ExposureHTTPBasic:
+		if name == "" {
+			name = "Authorization"
+		}
+		if format == "" {
+			format = "Basic {{basic}}"
+		}
+	case vault.ExposureHTTPHMAC:
+		if name == "" {
+			name = "X-Signature-256"
+		}
+		if format == "" {
+			format = "sha256={{signature}}"
+		}
+	default:
+		if name == "" {
+			name = "Authorization"
+		}
+		if format == "" {
+			format = "Bearer {{secret}}"
+		}
 	}
-	out := make([]byte, 0, len(before)+len(plain)+len(after))
-	out = append(out, before...)
-	out = append(out, plain...)
-	out = append(out, after...)
+	return name, format
+}
+
+func registerVaultSecretVariants(redactor *vault.SessionRedactor, mode vault.ExposureMode, plain []byte) {
+	if redactor == nil || len(plain) == 0 {
+		return
+	}
+	redactor.RegisterSecret(plain)
+	if mode == vault.ExposureHTTPBasic {
+		if _, pass, ok := bytes.Cut(plain, []byte(":")); ok && len(pass) > 0 {
+			redactor.RegisterSecret(pass)
+		}
+		b64 := make([]byte, base64.StdEncoding.EncodedLen(len(plain)))
+		base64.StdEncoding.Encode(b64, plain)
+		redactor.RegisterSecret(b64)
+		clear(b64)
+	}
+}
+
+func formatVaultHeaderForMode(mode vault.ExposureMode, tmpl string, plain []byte, body string) []byte {
+	switch mode {
+	case vault.ExposureHTTPBasic:
+		b64 := make([]byte, base64.StdEncoding.EncodedLen(len(plain)))
+		base64.StdEncoding.Encode(b64, plain)
+		defer clear(b64)
+		return replaceVaultPlaceholder(tmpl, b64, "{{basic}}", "{{secret}}", "{secret}")
+	case vault.ExposureHTTPHMAC:
+		mac := hmac.New(sha256.New, plain)
+		mac.Write([]byte(body))
+		sum := mac.Sum(nil)
+		defer clear(sum)
+		sig := make([]byte, hex.EncodedLen(len(sum)))
+		hex.Encode(sig, sum)
+		defer clear(sig)
+		return replaceVaultPlaceholder(tmpl, sig, "{{signature}}", "{{secret}}", "{secret}")
+	default:
+		return replaceVaultPlaceholder(tmpl, plain, "{{secret}}", "{secret}")
+	}
+}
+
+func replaceVaultPlaceholder(tmpl string, val []byte, tokens ...string) []byte {
+	for _, tok := range tokens {
+		if before, after, ok := bytes.Cut([]byte(tmpl), []byte(tok)); ok {
+			out := make([]byte, 0, len(before)+len(val)+len(after))
+			out = append(out, before...)
+			out = append(out, val...)
+			out = append(out, after...)
+			return out
+		}
+	}
+	out := make([]byte, len(val))
+	copy(out, val)
 	return out
 }
 

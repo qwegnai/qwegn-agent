@@ -193,3 +193,60 @@ func TestSecretRequestsLifecycle(t *testing.T) {
 		t.Fatalf("ResolveSecretRequest: %+v err=%v", resolved, err)
 	}
 }
+
+func TestVaultSessionScopeIsolationAndCascade(t *testing.T) {
+	t.Parallel()
+	st, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	s1, err := st.CreateSession(t.Context(), Session{Title: "S1"})
+	if err != nil {
+		t.Fatalf("CreateSession s1: %v", err)
+	}
+	s2, err := st.CreateSession(t.Context(), Session{Title: "S2"})
+	if err != nil {
+		t.Fatalf("CreateSession s2: %v", err)
+	}
+
+	// Same secret name can exist separately in s1, s2, and global without collision.
+	for _, item := range []VaultSecret{
+		{Name: "API_TOKEN", ExposureMode: "http", Scope: "global", HeaderName: "Authorization", HeaderFormat: "Bearer {{secret}}", Ciphertext: make([]byte, 64), Nonce: make([]byte, 12)},
+		{Name: "API_TOKEN", ExposureMode: "http_basic", Scope: "session", SessionID: s1.ID, HeaderName: "Authorization", HeaderFormat: "Basic {{basic}}", Ciphertext: make([]byte, 64), Nonce: make([]byte, 12)},
+		{Name: "SESSION_ONLY", ExposureMode: "totp", Scope: "session", SessionID: s2.ID, HeaderName: "Authorization", HeaderFormat: "Bearer {{secret}}", Ciphertext: make([]byte, 64), Nonce: make([]byte, 12)},
+	} {
+		if _, err := st.CreateVaultSecret(t.Context(), item); err != nil {
+			t.Fatalf("CreateVaultSecret(%s,%s): %v", item.Name, item.Scope, err)
+		}
+	}
+
+	// Shared listing hides session-scoped secrets.
+	shared, err := st.ListVaultSecrets(t.Context())
+	if err != nil || len(shared) != 1 || shared[0].Scope != "global" {
+		t.Fatalf("shared list = %+v err=%v", shared, err)
+	}
+
+	// s1 sees its own session secret + global, never s2's secret.
+	s1List, err := st.ListVaultSecretsForSession(t.Context(), s1.ID)
+	if err != nil || len(s1List) != 2 {
+		t.Fatalf("s1 list = %+v err=%v", s1List, err)
+	}
+	for _, sec := range s1List {
+		if sec.Name == "SESSION_ONLY" {
+			t.Fatal("s1 unexpectedly saw s2's session-only secret")
+		}
+	}
+	if _, err := st.GetVaultSecretForSession(t.Context(), s1.ID, "SESSION_ONLY"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("s1 resolved s2 secret: err=%v, want ErrNotFound", err)
+	}
+
+	// Deleting s2 cascades deletion of its session secret.
+	if _, err := st.DeleteSession(t.Context(), s2.ID); err != nil {
+		t.Fatalf("DeleteSession s2: %v", err)
+	}
+	if _, err := st.GetVaultSecretForSession(t.Context(), s2.ID, "SESSION_ONLY"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected s2 secret cascade deleted, err=%v", err)
+	}
+}

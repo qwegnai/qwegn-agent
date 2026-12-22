@@ -157,8 +157,13 @@ func (m *Manager) buildPolicyEvalRequestWithRules(run *activeRun, sess store.Ses
 	unattended := run != nil && run.unattended
 	autopilot := resolveEvalAutopilot(run, sess)
 	grantSessionID, boundSecrets := resolveRunSecretContext(run, sess.ID)
+	rootSessionID := ""
+	if !unattended {
+		rootSessionID = grantSessionID
+	}
 	return policy.EvalRequest{
 		SessionID:           sess.ID,
+		RootSessionID:       rootSessionID,
 		Mode:                sess.ApprovalMode,
 		ExecutionScope:      ResolveSessionExecutionScope(sess.ParamsJSON, settings),
 		UserGoal:            userGoal,
@@ -177,7 +182,7 @@ func (m *Manager) buildPolicyEvalRequestWithRules(run *activeRun, sess store.Ses
 		PlanMode:            ResolveSessionPlanMode(sess.ParamsJSON),
 		VaultWorkspacePath:  extractStringArg(tc.Function.Arguments, "workspace_path"),
 		SessionAllowRules:   allowPatterns,
-		SecretsMeta:         m.snapshotSecretsMeta(context.Background()),
+		SecretsMeta:         m.snapshotSecretsMeta(context.Background(), rootSessionID),
 		BoundSecrets:        boundSecrets,
 		SessionSecretGrants: m.snapshotSessionSecretGrants(grantSessionID),
 	}

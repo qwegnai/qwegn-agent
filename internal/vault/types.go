@@ -15,9 +15,12 @@ import (
 type ExposureMode string
 
 const (
-	ExposureHTTP   ExposureMode = "http"
-	ExposurePipeFD ExposureMode = "pipe_fd"
-	ExposureEnv    ExposureMode = "env"
+	ExposureHTTP      ExposureMode = "http"
+	ExposureHTTPBasic ExposureMode = "http_basic"
+	ExposureHTTPHMAC  ExposureMode = "http_hmac"
+	ExposurePipeFD    ExposureMode = "pipe_fd"
+	ExposureEnv       ExposureMode = "env"
+	ExposureTOTP      ExposureMode = "totp"
 )
 
 // BackendKind identifies how the Vault master KEK is protected.
@@ -55,6 +58,8 @@ var (
 	ErrBinaryDenied = errors.New("vault: binary denied by secret policy")
 	// ErrPayloadTooLarge reports a pipe_fd secret exceeding MaxPipeFDPayloadBytes.
 	ErrPayloadTooLarge = errors.New("vault: secret payload exceeds pipe_fd limit")
+	// ErrSecretScopeDenied reports an attempt to access a session-scoped secret from another context.
+	ErrSecretScopeDenied = errors.New("vault: secret is restricted to its owning session")
 )
 
 // SecretMetadata exposes non-secret metadata only (never plaintext, ciphertext, or byte lengths).
@@ -65,6 +70,7 @@ type SecretMetadata struct {
 	ExposureMode  ExposureMode `json:"exposure_mode"`
 	Scope         string       `json:"scope"`
 	WorkspacePath string       `json:"workspace_path,omitempty"`
+	SessionID     string       `json:"session_id,omitempty"`
 	AllowedHosts  []string     `json:"allowed_hosts"`
 	AllowedBins   []string     `json:"allowed_bins"`
 	HeaderName    string       `json:"header_name"`
@@ -103,6 +109,7 @@ type CreateInput struct {
 	ExposureMode  ExposureMode `json:"exposure_mode"`
 	Scope         string       `json:"scope"`
 	WorkspacePath string       `json:"workspace_path"`
+	SessionID     string       `json:"session_id,omitempty"`
 	AllowedHosts  []string     `json:"allowed_hosts"`
 	AllowedBins   []string     `json:"allowed_bins"`
 	HeaderName    string       `json:"header_name"`
@@ -132,14 +139,19 @@ func ValidateSecretName(name string) error {
 	return nil
 }
 
-// ValidateExposureMode checks that mode is one of http, pipe_fd, or env.
+// ValidateExposureMode checks that mode is one of the 6 supported Vault exposure modes.
 func ValidateExposureMode(mode ExposureMode) error {
 	switch mode {
-	case ExposureHTTP, ExposurePipeFD, ExposureEnv:
+	case ExposureHTTP, ExposureHTTPBasic, ExposureHTTPHMAC, ExposurePipeFD, ExposureEnv, ExposureTOTP:
 		return nil
 	default:
 		return fmt.Errorf("%w: unsupported exposure_mode %q", ErrInvalidSecret, mode)
 	}
+}
+
+// IsHTTPExposure reports whether mode uses the daemon-owned vault_http transport.
+func IsHTTPExposure(mode ExposureMode) bool {
+	return mode == ExposureHTTP || mode == ExposureHTTPBasic || mode == ExposureHTTPHMAC
 }
 
 // ValidateAllowedHost validates an ASCII lowercase DNS hostname or single-label *.domain wildcard.
@@ -268,10 +280,14 @@ func isForbiddenHeaderName(name string) bool {
 	}
 }
 
-// ValidateHeaderFormat checks {secret} placeholder presence and forbids CRLF/NUL injection.
+// ValidateHeaderFormat checks placeholder presence ({{secret}}, {secret}, {{basic}}, or {{signature}}) and forbids CRLF/NUL injection.
 func ValidateHeaderFormat(format string) error {
-	if format == "" || len(format) > 256 || !strings.Contains(format, "{secret}") {
-		return fmt.Errorf("%w: header_format must contain {secret}", ErrInvalidSecret)
+	hasPlaceholder := strings.Contains(format, "{{secret}}") ||
+		strings.Contains(format, "{secret}") ||
+		strings.Contains(format, "{{basic}}") ||
+		strings.Contains(format, "{{signature}}")
+	if format == "" || len(format) > 256 || !hasPlaceholder {
+		return fmt.Errorf("%w: header_format must contain {{secret}}, {{basic}}, or {{signature}}", ErrInvalidSecret)
 	}
 	if strings.ContainsAny(format, "\r\n\x00") {
 		return fmt.Errorf("%w: header_format contains forbidden control characters", ErrInvalidSecret)
