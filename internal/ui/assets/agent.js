@@ -5,6 +5,8 @@
  */
 
 import { createAgentApi } from "./js/api.js";
+import { createAutomationsController } from "./js/automations-controller.js";
+import { createAutomationsDrawer } from "./js/components/automations-drawer.js";
 import { createConfirmDeleteDialog } from "./js/components/confirm-delete-dialog.js";
 import { createContextMeter } from "./js/components/context-meter.js";
 import { createSettingsDrawer } from "./js/components/settings-drawer.js";
@@ -156,6 +158,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
     try {
       const res = await api.listSessions({
         includeArchived: false,
+        includeAutomations: store.getState().includeAutomationRuns,
         limit: 50,
         cursor: opts.cursor || "",
         q: opts.q || "",
@@ -206,45 +209,18 @@ export function mountAgentApp(rootEl, bridge = {}) {
     }
   }
 
-  async function deleteEntity(kind, item) {
-    const isProj = kind === "project";
-    const id = isProj ? item?.id : item;
-    if (!id) return;
-    const st = store.getState();
-    const sess = isProj ? null : st.sessions.find((s) => s.id === id);
-    const sessionCount = isProj ? st.sessions.filter((s) => s.project_id === id).length : 0;
-    const ok = await confirmDelete.confirm({
-      kind,
-      name: isProj ? item.name || "Untitled project" : sess?.title || "Untitled session",
-      workspacePath: isProj ? item.workspace_root || "" : sess?.workspace_root || "",
-      sessionCount,
-    });
-    if (!ok) return;
-    try {
-      const wasActive = isProj ? st.activeSession?.project_id === id : st.activeSessionId === id;
-      if (wasActive) closeStreamOnly();
-      if (isProj) {
-        const resp = await api.deleteProject(id, true);
-        if (destroyed) return;
-        const deletedIds = new Set([...(resp?.deleted_session_ids || []), ...st.sessions.filter((s) => s.project_id === id).map((s) => s.id)]);
-        transcript.clearSessionDraft(Array.from(deletedIds));
-        store.removeProject(id, resp?.deleted_session_ids || []);
-        announce(rootEl, `Project ${item.name || ""} deleted`);
-      } else {
-        await api.deleteSession(id, true);
-        if (destroyed) return;
-        transcript.clearSessionDraft(id);
-        store.removeSession(id);
-        announce(rootEl, "Session deleted");
-      }
-      if (wasActive) {
-        const next = store.getState().sessions[0];
-        if (next) await hydrateAndSubscribe(next.id);
-      }
-    } catch (err) {
-      bridge?.showToast?.(err?.message || `Failed to delete ${isProj ? "project" : "session"}.`, true);
-    }
-  }
+  const automationsController = createAutomationsController({ store, api, bridge, rootEl, confirmDelete });
+  const automationsDrawer = createAutomationsDrawer(rootEl, {
+    store, api, bridge, controller: automationsController, toolDialogs,
+    onSelectSession: (id) => hydrateAndSubscribe(id),
+  });
+  const deleteEntity = (kind, item) => automationsController.deleteSessionOrProject(kind, item, {
+    closeStreamOnly, clearSessionDraft: (ids) => transcript.clearSessionDraft(ids), hydrateAndSubscribe,
+  });
+  const onGuideAutomation = async () => {
+    if (!store.getState().activeSession) await createNewSession({});
+    transcript.prefillAutomationGuide();
+  };
 
   async function pollHealth() {
     if (destroyed || !tabActive) return;
@@ -254,6 +230,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
       const [health, mcpRes] = await Promise.all([
         api.getHealth(healthAbort.signal),
         api.listMcpServers().catch(() => null),
+        automationsController.refreshAutomations(),
       ]);
       if (destroyed) return;
       store.setHealth(health);
@@ -300,6 +277,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
 
   const statusBar = createStatusBar(statusSlot, store, api, bridge, {
     rootEl,
+    onOpenAutomations: (id) => automationsDrawer.open(id),
     onReconnect: async () => {
       terminalAuthOrRemote = false;
       await pollHealth();
@@ -325,6 +303,11 @@ export function mountAgentApp(rootEl, bridge = {}) {
     },
     onImported: () => refreshSessions(true),
     onSelectMcpTool: (serverName, toolName) => transcript.attachMcpTool(serverName, toolName),
+    automationsController,
+    onOpenAutomations: (id) => automationsDrawer.open(id),
+    onNewManualAutomation: () => automationsDrawer.openNewManual(),
+    onGuideAutomation,
+    onToggleAutomationRuns: () => refreshSessions(false, { q: store.getState().filterQuery.trim() }),
   });
 
   const workspaceBar = createWorkspaceBar(workspaceSlot, store, api, bridge, { rootEl });
@@ -334,6 +317,10 @@ export function mountAgentApp(rootEl, bridge = {}) {
     toolDialogs,
     onCreateSession: (projectId = "") => createNewSession(projectId ? { project_id: projectId } : {}),
     onSyncSession: (id) => hydrateAndSubscribe(id || store.getState().activeSessionId),
+    onOpenAutomations: (id) => automationsDrawer.open(id),
+    onDryRunAutomation: (a) => automationsController.startDryRun(a, (sid) => hydrateAndSubscribe(sid)),
+    onEnableAutomation: (a) => automationsController.enableWithTOCTOU(a),
+    onDisableAutomation: (a) => automationsController.disableAutomation(a),
   });
 
   const contextMeter = createContextMeter(contextSlot, store, api, bridge, {
@@ -343,11 +330,11 @@ export function mountAgentApp(rootEl, bridge = {}) {
 
   const settingsDrawer = createSettingsDrawer(settingsSlot, store, api, bridge, { rootEl });
 
-  const STATUS_REASONS = new Set(["init", "connection", "health", "settings", "sessions", "hydrate", "status", "mode", "turn", "turn-end", "approval", "question"]);
-  const SIDEBAR_REASONS = new Set(["init", "sessions", "projects", "mcp", "filter", "sidebar", "hydrate", "status", "turn", "turn-end", "approval", "question"]);
+  const STATUS_REASONS = new Set(["init", "connection", "health", "settings", "sessions", "hydrate", "status", "mode", "turn", "turn-end", "approval", "question", "sidebar", "automations"]);
+  const SIDEBAR_REASONS = new Set(["init", "sessions", "projects", "mcp", "filter", "sidebar", "hydrate", "status", "turn", "turn-end", "approval", "question", "automations"]);
   const WORKSPACE_REASONS = new Set(["init", "hydrate", "session", "sessions", "projects", "settings", "sidebar", "status", "workspace", "turn", "turn-end", "approval"]);
   const CONTEXT_REASONS = new Set(["init", "hydrate", "session", "status", "context", "turn", "turn-end", "approval"]);
-  const TRANSCRIPT_REASONS = new Set(["init", "hydrate", "session", "sessions", "settings", "projects", "catalog", "mcp", "transcript", "tool", "tool-output", "approval", "question", "plan", "queue", "subagent", "warning", "error", "turn", "turn-end", "delta", "dashboard", "status"]);
+  const TRANSCRIPT_REASONS = new Set(["init", "hydrate", "session", "sessions", "settings", "projects", "catalog", "mcp", "transcript", "tool", "tool-output", "approval", "question", "plan", "queue", "subagent", "warning", "error", "turn", "turn-end", "delta", "dashboard", "status", "automations"]);
 
   unsubStore = store.subscribe((state, reason) => {
     if (reason === "sidebar" || reason === "init") {
@@ -365,6 +352,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
     if (WORKSPACE_REASONS.has(reason)) workspaceBar.update(state);
     if (CONTEXT_REASONS.has(reason)) contextMeter.update(state);
     if (TRANSCRIPT_REASONS.has(reason)) transcript.update(state, reason);
+    if (reason === "automations" || reason === "init") automationsDrawer.update(state);
     if (reason === "settings" || reason === "health" || reason === "warning" || reason === "init") settingsDrawer.update(state);
   });
 
@@ -377,6 +365,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
 
   const onBeforeUnload = () => {
     closeStreamOnly();
+    automationsController.closeGlobalStream();
     stopHealthPolling();
   };
   let lastFocusSkillsAt = 0;
@@ -410,12 +399,14 @@ export function mountAgentApp(rootEl, bridge = {}) {
     pause() {
       tabActive = false;
       closeStreamOnly();
+      automationsController.pause();
       stopHealthPolling();
     },
     resume() {
       if (destroyed) return;
       tabActive = true;
       pollHealth();
+      automationsController.resume();
       startHealthPolling();
       const id = store.getState().activeSessionId;
       if (id) {
@@ -448,6 +439,8 @@ export function mountAgentApp(rootEl, bridge = {}) {
       contextMeter.destroy();
       transcript.destroy();
       settingsDrawer.destroy();
+      automationsDrawer.destroy();
+      automationsController.destroy();
       toolDialogs.destroy();
       confirmDelete.destroy();
       cleanupPlatform();

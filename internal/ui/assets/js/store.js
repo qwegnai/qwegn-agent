@@ -3,6 +3,7 @@
  * and deterministic reducers for all 17 /v1/agent/sessions/:id/events SSE event types.
  */
 
+import { createAutomationStoreSlice } from "./store-automations.js";
 import { applyMessageCreatedSse, applyPlanSse, applyProcessSse, applyQuestionSse, applyQueueSse, applySubagentSse, applyWarningSse, appendLiveOutput, hydratePlanAndQuestions, rebuildRecentWorkspaces, syncActiveSessionFromSettings } from "./store-live.js";
 
 export function createAgentStore() {
@@ -491,5 +492,6 @@ export function createAgentStore() {
     markToolRunUndone,
     applyCompactionResult,
     applySseEvent,
+    ...createAutomationStoreSlice(state, emit),
   };
 }

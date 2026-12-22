@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 5
+const CurrentSchemaVersion = 6
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
@@ -25,6 +25,20 @@ var (
 	ErrQuestionExpired = errors.New("store: question expired")
 	// ErrQuestionAlreadyAnswered reports that a user question was already answered or resolved.
 	ErrQuestionAlreadyAnswered = errors.New("store: question already resolved")
+	// ErrDuplicateTrigger reports an already-enqueued scheduled occurrence or idempotent request.
+	ErrDuplicateTrigger = errors.New("store: duplicate automation trigger")
+	// ErrAutomationSpecChanged reports a TOCTOU spec hash mismatch on enable.
+	ErrAutomationSpecChanged = errors.New("store: automation spec changed since review")
+	// ErrAutomationRateLimited reports that an automation exceeded max_runs_per_hour.
+	ErrAutomationRateLimited = errors.New("store: automation hourly run limit exceeded")
+)
+
+// SessionOrigin enumerates valid sessions.origin values.
+type SessionOrigin string
+
+const (
+	SessionOriginInteractive SessionOrigin = "interactive"
+	SessionOriginAutomation  SessionOrigin = "automation"
 )
 
 // SessionStatus enumerates valid sessions.status values.
@@ -210,6 +224,7 @@ type Session struct {
 	LastPromptTokens     int
 	SummaryFiles         int
 	Status               SessionStatus
+	Origin               SessionOrigin
 	PauseReason          PauseReason
 	InterruptedOnRestart bool
 	CreatedAt            time.Time
@@ -331,12 +346,13 @@ type SessionPatch struct {
 
 // SessionListFilter configures paginated session listing.
 type SessionListFilter struct {
-	IncludeArchived  bool
-	IncludeSubagents bool
-	ProjectID        *string
-	Limit            int
-	Cursor           string
-	Query            string
+	IncludeArchived    bool
+	IncludeSubagents   bool
+	IncludeAutomations bool
+	ProjectID          *string
+	Limit              int
+	Cursor             string
+	Query              string
 }
 
 // SessionListPage returns one page of sessions plus an optional next cursor.
@@ -517,9 +533,177 @@ type AgentEdge struct {
 
 // RecoveryReport summarizes rows repaired by RecoverOnBoot.
 type RecoveryReport struct {
-	CancelledToolRuns  int
-	CancelledAgentRuns int
-	ExpiredApprovals   int
-	ExpiredQuestions   int
-	ResetSessions      int
+	CancelledToolRuns       int
+	CancelledAgentRuns      int
+	CancelledAutomationRuns int
+	FailedAutomationSteps   int
+	ExpiredApprovals        int
+	ExpiredQuestions        int
+	ResetSessions           int
+}
+
+// AutomationTriggerType enumerates valid automations.trigger_type values.
+type AutomationTriggerType string
+
+const (
+	TriggerCron     AutomationTriggerType = "cron"
+	TriggerInterval AutomationTriggerType = "interval"
+	TriggerOneshot  AutomationTriggerType = "oneshot"
+	TriggerFSWatch  AutomationTriggerType = "fs_watch"
+	TriggerWebhook  AutomationTriggerType = "webhook"
+)
+
+// AutomationRunStatus enumerates valid automation_runs.status values.
+type AutomationRunStatus string
+
+const (
+	AutoRunQueued    AutomationRunStatus = "queued"
+	AutoRunRunning   AutomationRunStatus = "running"
+	AutoRunCompleted AutomationRunStatus = "completed"
+	AutoRunFailed    AutomationRunStatus = "failed"
+	AutoRunCancelled AutomationRunStatus = "cancelled"
+	AutoRunSkipped   AutomationRunStatus = "skipped"
+)
+
+// AutomationStepStatus enumerates valid automation_steps.status values.
+type AutomationStepStatus string
+
+const (
+	AutoStepRunning   AutomationStepStatus = "running"
+	AutoStepCompleted AutomationStepStatus = "completed"
+	AutoStepFailed    AutomationStepStatus = "failed"
+	AutoStepSkipped   AutomationStepStatus = "skipped"
+)
+
+// Automation maps 1:1 to the automations SQLite table.
+type Automation struct {
+	ID                     string                `json:"id"`
+	Name                   string                `json:"name"`
+	Description            string                `json:"description"`
+	Enabled                bool                  `json:"enabled"`
+	ProjectID              *string               `json:"project_id,omitempty"`
+	WorkspacePath          string                `json:"workspace_path"`
+	TriggerType            AutomationTriggerType `json:"trigger_type"`
+	TriggerConfigJSON      string                `json:"trigger_config_json"`
+	Prompt                 string                `json:"prompt"`
+	SessionMode            string                `json:"session_mode"` // "ephemeral" | "reuse"
+	ReuseSessionID         *string               `json:"reuse_session_id,omitempty"`
+	PolicyMode             config.ApprovalMode   `json:"policy_mode"`     // "read-only" | "sandbox-auto"
+	ExecutionScope         string                `json:"execution_scope"` // "sandbox"
+	ModelID                *string               `json:"model_id,omitempty"`
+	ReasoningEffort        *string               `json:"reasoning_effort,omitempty"`
+	PreflightScript        string                `json:"preflight_script"`
+	NoAgent                bool                  `json:"no_agent"`
+	CheckpointGit          bool                  `json:"checkpoint_git"`
+	AllowUnscreenedWebhook bool                  `json:"allow_unscreened_webhook"`
+	IdleTimeoutSec         int                   `json:"idle_timeout_sec"`
+	RetentionRuns          int                   `json:"retention_runs"`
+	MaxRunsPerHour         int                   `json:"max_runs_per_hour"`
+	NotifyPolicy           string                `json:"notify_policy"` // "always" | "on_error" | "never"
+	AllowOnBattery         bool                  `json:"allow_on_battery"`
+	WebhookSlug            *string               `json:"webhook_slug,omitempty"`
+	WebhookSecretGen       int                   `json:"webhook_secret_gen"`
+	SpecSHA256             string                `json:"spec_sha256"`
+	ConsecutiveFailures    int                   `json:"consecutive_failures"`
+	AutoPausedReason       *string               `json:"auto_paused_reason,omitempty"`
+	Revision               int                   `json:"revision"`
+	CreatedAt              time.Time             `json:"created_at"`
+	UpdatedAt              time.Time             `json:"updated_at"`
+	DeletedAt              *time.Time            `json:"deleted_at,omitempty"`
+}
+
+// AutomationPatch holds partial updates applied by UpdateAutomation.
+type AutomationPatch struct {
+	Name                   *string
+	Description            *string
+	ProjectID              *string
+	ClearProject           bool
+	WorkspacePath          *string
+	TriggerType            *AutomationTriggerType
+	TriggerConfigJSON      *string
+	Prompt                 *string
+	SessionMode            *string
+	ReuseSessionID         *string
+	ClearReuseSession      bool
+	PolicyMode             *config.ApprovalMode
+	ModelID                *string
+	ClearModelID           bool
+	ReasoningEffort        *string
+	ClearReasoningEffort   bool
+	PreflightScript        *string
+	NoAgent                *bool
+	CheckpointGit          *bool
+	AllowUnscreenedWebhook *bool
+	IdleTimeoutSec         *int
+	RetentionRuns          *int
+	MaxRunsPerHour         *int
+	NotifyPolicy           *string
+	AllowOnBattery         *bool
+	WebhookSlug            *string
+	ClearWebhookSlug       bool
+}
+
+// AutomationGrant maps 1:1 to the automation_grants SQLite table.
+type AutomationGrant struct {
+	ID            string    `json:"id"`
+	AutomationID  string    `json:"automation_id"`
+	Pattern       string    `json:"pattern"`
+	ToolName      string    `json:"tool_name"`
+	BlastRadius   string    `json:"blast_radius"`
+	Status        string    `json:"status"`         // "active" | "candidate"
+	HarvestedFrom string    `json:"harvested_from"` // "dry_run_session" | "dry_run_once" | "user_manual"
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// SchedulerJob maps 1:1 to the scheduler_jobs SQLite table.
+type SchedulerJob struct {
+	AutomationID       string `json:"automation_id"`
+	Timezone           string `json:"timezone"`
+	ScheduleSpec       string `json:"schedule_spec"`
+	GraceMS            int64  `json:"grace_ms"`
+	MisfirePolicy      string `json:"misfire_policy"` // "skip" | "run_once"
+	State              string `json:"state"`          // "active" | "paused" | "completed" | "expired"
+	NextRunAtMS        *int64 `json:"next_run_at_ms,omitempty"`
+	LastScheduledMS    *int64 `json:"last_scheduled_ms,omitempty"`
+	ScheduleGeneration int    `json:"schedule_generation"`
+}
+
+// AutomationRun maps 1:1 to the automation_runs SQLite table.
+type AutomationRun struct {
+	ID                 string              `json:"id"`
+	AutomationID       string              `json:"automation_id"`
+	TriggerSource      string              `json:"trigger_source"` // "scheduled" | "fs_watch" | "webhook" | "manual" | "dry_run"
+	ScheduledAtMS      *int64              `json:"scheduled_at_ms,omitempty"`
+	ManualRequestID    *string             `json:"manual_request_id,omitempty"`
+	TriggerPayloadJSON string              `json:"trigger_payload_json"`
+	Status             AutomationRunStatus `json:"status"`
+	Attempt            int                 `json:"attempt"`
+	SessionID          *string             `json:"session_id,omitempty"`
+	CheckpointRef      *string             `json:"checkpoint_ref,omitempty"`
+	Summary            string              `json:"summary"`
+	ErrorCode          *string             `json:"error_code,omitempty"`
+	ErrorText          *string             `json:"error_text,omitempty"`
+	CreatedAt          time.Time           `json:"created_at"`
+	StartedAt          *time.Time          `json:"started_at,omitempty"`
+	FinishedAt         *time.Time          `json:"finished_at,omitempty"`
+}
+
+// AutomationStep maps 1:1 to the automation_steps SQLite table.
+type AutomationStep struct {
+	RunID            string               `json:"run_id"`
+	StepKey          string               `json:"step_key"`
+	Status           AutomationStepStatus `json:"status"`
+	OutputJSON       string               `json:"output_json"`
+	OutputBlobSHA256 *string              `json:"output_blob_sha256,omitempty"`
+	ErrorText        *string              `json:"error_text,omitempty"`
+	StartedAt        time.Time            `json:"started_at"`
+	FinishedAt       *time.Time           `json:"finished_at,omitempty"`
+}
+
+// AutomationWithScheduler joins an automation definition with its optional scheduler state.
+type AutomationWithScheduler struct {
+	Automation Automation
+	Scheduler  *SchedulerJob
+	Grants     []AutomationGrant
+	LastRun    *AutomationRun
 }

@@ -165,3 +165,74 @@ func (s *Server) tryAcquireSSESlot() bool {
 func (s *Server) releaseSSESlot() {
 	s.activeSSE.Add(-1)
 }
+
+func (s *Server) handleGlobalEvents(w http.ResponseWriter, r *http.Request) {
+	if !s.tryAcquireGlobalSSESlot() {
+		w.Header().Set("Retry-After", "2")
+		writeAPIError(w, r, http.StatusTooManyRequests, "rate_limit_error", "SSE_QUOTA_EXCEEDED", "Maximum concurrent global event streams reached.", nil)
+		return
+	}
+	defer s.releaseGlobalSSESlot()
+
+	afterPtr, err := parseSSECursor(r)
+	if err != nil {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+		return
+	}
+
+	headBeforeSub := s.loop.GlobalSnapshotSeq()
+	evCh, _, overflowed, unsub := s.loop.SubscribeGlobal(r.Context(), afterPtr)
+	defer unsub()
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+
+	if overflowed && afterPtr != nil {
+		if !s.writeGlobalSyncRequiredFrame(w, rc, *afterPtr, headBeforeSub) {
+			return
+		}
+	}
+	s.streamSSELoop(w, r, rc, evCh)
+}
+
+func (s *Server) writeGlobalSyncRequiredFrame(
+	w http.ResponseWriter,
+	rc *http.ResponseController,
+	afterSeq, headBeforeSub uint64,
+) bool {
+	reason := "ring_overflow"
+	if afterSeq > headBeforeSub {
+		reason = "daemon_restarted"
+	}
+	syncData, _ := json.Marshal(map[string]any{
+		"reason":      reason,
+		"current_seq": s.loop.GlobalSnapshotSeq(),
+		"ts":          loop.FormatTime(s.nowFn().UTC()),
+	})
+	if _, err := fmt.Fprintf(w, "event: sync.required\ndata: %s\n\n", syncData); err != nil {
+		return false
+	}
+	_ = rc.Flush()
+	return true
+}
+
+func (s *Server) tryAcquireGlobalSSESlot() bool {
+	for {
+		cur := s.activeGlobalSSE.Load()
+		if cur >= defaultMaxGlobalSSEConns {
+			return false
+		}
+		if s.activeGlobalSSE.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (s *Server) releaseGlobalSSESlot() {
+	s.activeGlobalSSE.Add(-1)
+}

@@ -38,7 +38,7 @@ func (m *Manager) executeOneToolCall(
 		return true
 	}
 
-	evalReq := m.buildPolicyEvalRequest(ctx, sess, tool, tc, userGoal)
+	evalReq := m.buildPolicyEvalRequest(ctx, run, sess, tool, tc, userGoal)
 	evalRes, err := m.policy.Evaluate(ctx, evalReq)
 	toolErrored, _ := m.executePreparedToolCall(ctx, run, sess, assistantMsgID, userGoal, maxSteps, budget, tc, tool, known, evalReq, evalRes, err)
 	return toolErrored
@@ -84,6 +84,13 @@ func (m *Manager) executePreparedToolCall(
 	}
 	hostApproved := false
 	if evalRes.Decision == policy.DecisionAsk {
+		if run != nil && run.unattended {
+			reason := strings.TrimSpace(evalRes.Reason)
+			if reason == "" {
+				reason = "unattended automation cannot prompt for interactive approval"
+			}
+			return m.finalizeDeniedToolRun(ctx, run, sess.ID, toolRun, policy.ErrCodeUnattendedPermissionRequired, reason), false
+		}
 		triggeredApproval = true
 		if ok, cont := m.handlePendingToolApproval(ctx, run, sess, toolRun, evalRes, maxSteps, budget); !ok {
 			return cont, triggeredApproval
@@ -116,16 +123,23 @@ func (m *Manager) emitPolicyEvalWarnings(sessID, toolName string, evalReq policy
 	}
 }
 
-func (m *Manager) buildPolicyEvalRequest(ctx context.Context, sess store.Session, tool tools.Tool, tc engine.ToolCall, userGoal string) policy.EvalRequest {
+func (m *Manager) buildPolicyEvalRequest(ctx context.Context, run *activeRun, sess store.Session, tool tools.Tool, tc engine.ToolCall, userGoal string) policy.EvalRequest {
 	rules, _ := m.store.ListSessionAllowRules(ctx, sess.ID)
-	return m.buildPolicyEvalRequestWithRules(sess, tool, tc, rules, userGoal)
+	return m.buildPolicyEvalRequestWithRules(run, sess, tool, tc, rules, userGoal)
 }
 
-func (m *Manager) buildPolicyEvalRequestWithRules(sess store.Session, tool tools.Tool, tc engine.ToolCall, rules []store.SessionAllowRule, userGoal string) policy.EvalRequest {
+func (m *Manager) buildPolicyEvalRequestWithRules(run *activeRun, sess store.Session, tool tools.Tool, tc engine.ToolCall, rules []store.SessionAllowRule, userGoal string) policy.EvalRequest {
 	allowPatterns := make([]string, 0, len(rules))
 	for _, r := range rules {
 		if r.ToolName == tc.Function.Name {
 			allowPatterns = append(allowPatterns, r.Pattern)
+		}
+	}
+	if run != nil {
+		for _, g := range run.grants {
+			if g.ToolName == tc.Function.Name {
+				allowPatterns = append(allowPatterns, g.Pattern)
+			}
 		}
 	}
 
@@ -139,6 +153,8 @@ func (m *Manager) buildPolicyEvalRequestWithRules(sess store.Session, tool tools
 	}
 	settings := m.settings.Get()
 	sessionWeb := ResolveSessionWebEnabled(sess.ParamsJSON, settings)
+	unattended := run != nil && run.unattended
+	autopilot := resolveEvalAutopilot(run, sess)
 	return policy.EvalRequest{
 		SessionID:          sess.ID,
 		Mode:               sess.ApprovalMode,
@@ -154,7 +170,8 @@ func (m *Manager) buildPolicyEvalRequestWithRules(sess store.Session, tool tools
 		EditedPath:         editedPath,
 		TargetURL:          extractStringArg(tc.Function.Arguments, "url"),
 		SessionWebEnabled:  sessionWeb,
-		Autopilot:          ResolveSessionAutopilot(sess.ParamsJSON).Enabled || ResolveSessionGoalMode(sess.ParamsJSON),
+		Autopilot:          autopilot,
+		Unattended:         unattended,
 		PlanMode:           ResolveSessionPlanMode(sess.ParamsJSON),
 		VaultWorkspacePath: extractStringArg(tc.Function.Arguments, "workspace_path"),
 		SessionAllowRules:  allowPatterns,
@@ -380,6 +397,16 @@ func (m *Manager) buildToolExecEnv(
 	throttler *outputThrottler,
 ) tools.ExecEnv {
 	jail := bundle.Jail
+	onOutput := throttler.Push
+	if run != nil && run.onActivity != nil {
+		act := run.onActivity
+		onOutput = func(stream string, chunk []byte) {
+			if len(chunk) > 0 {
+				act()
+			}
+			throttler.Push(stream, chunk)
+		}
+	}
 	return tools.ExecEnv{
 		SessionID:               sess.ID,
 		QwgSessionIDs:           EpisodicShardIDs(sess.ID, sess.QwgSessionID),
@@ -406,7 +433,7 @@ func (m *Manager) buildToolExecEnv(
 		WebDomainDenylist:       settings.Locked.WebDomainDenylist,
 		MaxDownloadBytes:        settings.Locked.MaxDownloadBytes,
 		ToolTimeout:             time.Duration(settings.Ergonomic.ToolTimeoutSeconds) * time.Second,
-		OnOutput:                throttler.Push,
+		OnOutput:                onOutput,
 		OnProcessesChanged:      func() { m.emitProcessesUpdated(sess.ID) },
 		OnSkillsReloaded: func(summary config.SkillReloadSummary) {
 			m.applySkillReloadToSessions(sess.WorkspacePath, summary)
@@ -429,6 +456,19 @@ func (m *Manager) buildToolExecEnv(
 		},
 		DelegateTask: func(callCtx context.Context, req tools.DelegateTaskRequest) (tools.DelegateTaskResult, error) {
 			return m.subagents.handleDelegateTask(callCtx, run, sess, req)
+		},
+		ManageAutomation: func(callCtx context.Context, rawArgs json.RawMessage) (json.RawMessage, error) {
+			if run != nil && run.unattended {
+				return nil, errors.New("manage_automation is disabled inside unattended automation runs")
+			}
+			if run != nil && run.subagentDepth > 0 {
+				return nil, errors.New("manage_automation is only available in root interactive sessions")
+			}
+			hp := m.automationHandler.Load()
+			if hp == nil || *hp == nil {
+				return nil, errors.New("manage_automation handler is not configured")
+			}
+			return (*hp)(callCtx, sess.ID, sess.WorkspacePath, rawArgs)
 		},
 	}
 }

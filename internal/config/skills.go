@@ -23,6 +23,7 @@ const (
 	SkillSourceProject SkillSource = "project"
 	SkillSourceQwg     SkillSource = "qwg"
 	SkillSourceGlobal  SkillSource = "global"
+	SkillSourceBuiltin SkillSource = "builtin"
 )
 
 // SkillEntry describes a discovered skill metadata entry for the / slash palette.
@@ -42,6 +43,16 @@ type skillRootSpec struct {
 // DiscoverSkills scans project-local, ~/.qwg/skills, and standard global cross-agent
 // skill roots in precedence order, deduplicating by canonical name and realpath/hash.
 func DiscoverSkills(workspacePath, homeDir string) []SkillEntry {
+	return discoverSkills(workspacePath, homeDir, false)
+}
+
+// DiscoverSkillsWithBuiltins runs DiscoverSkills and appends embedded built-in skills
+// that are not shadowed by a user or project skill of the same name.
+func DiscoverSkillsWithBuiltins(workspacePath, homeDir string) []SkillEntry {
+	return discoverSkills(workspacePath, homeDir, true)
+}
+
+func discoverSkills(workspacePath, homeDir string, includeBuiltins bool) []SkillEntry {
 	roots := skillSearchRoots(workspacePath, homeDir)
 	seenNames := make(map[string]struct{})
 	seenRealPaths := make(map[string]struct{})
@@ -54,41 +65,14 @@ func DiscoverSkills(workspacePath, homeDir string) []SkillEntry {
 			continue
 		}
 		for _, skillFile := range collectSkillFiles(root.dir) {
-			realFile := skillFile
-			if resolved, err := filepath.EvalSymlinks(skillFile); err == nil {
-				realFile = resolved
+			if entry, ok := loadSkillFileEntry(skillFile, root.source, seenNames, seenRealPaths, seenHashes); ok {
+				out = append(out, entry)
 			}
-			if _, dup := seenRealPaths[realFile]; dup {
-				continue
-			}
-			raw, err := readBoundedFile(realFile, maxSkillFileBytes)
-			if err != nil {
-				continue
-			}
-			sum := sha256.Sum256(raw)
-			sumHex := hex.EncodeToString(sum[:])
-			if _, dup := seenHashes[sumHex]; dup {
-				continue
-			}
-			name, desc := parseSkillFrontmatter(string(raw), filepath.Base(filepath.Dir(skillFile)))
-			if name == "" {
-				continue
-			}
-			normName := strings.ToLower(name)
-			if _, dup := seenNames[normName]; dup {
-				continue
-			}
-			seenNames[normName] = struct{}{}
-			seenRealPaths[realFile] = struct{}{}
-			seenHashes[sumHex] = struct{}{}
-			out = append(out, SkillEntry{
-				Name:        name,
-				Description: desc,
-				Source:      root.source,
-				Path:        realFile,
-				ContentHash: sumHex,
-			})
 		}
+	}
+
+	if includeBuiltins {
+		out = appendBuiltinSkills(out, seenNames, seenHashes)
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -101,15 +85,62 @@ func DiscoverSkills(workspacePath, homeDir string) []SkillEntry {
 	return out
 }
 
+func loadSkillFileEntry(skillFile string, source SkillSource, seenNames, seenRealPaths, seenHashes map[string]struct{}) (SkillEntry, bool) {
+	realFile := skillFile
+	if resolved, err := filepath.EvalSymlinks(skillFile); err == nil {
+		realFile = resolved
+	}
+	if _, dup := seenRealPaths[realFile]; dup {
+		return SkillEntry{}, false
+	}
+	raw, err := readBoundedFile(realFile, maxSkillFileBytes)
+	if err != nil {
+		return SkillEntry{}, false
+	}
+	sum := sha256.Sum256(raw)
+	sumHex := hex.EncodeToString(sum[:])
+	if _, dup := seenHashes[sumHex]; dup {
+		return SkillEntry{}, false
+	}
+	name, desc := parseSkillFrontmatter(string(raw), filepath.Base(filepath.Dir(skillFile)))
+	if name == "" {
+		return SkillEntry{}, false
+	}
+	normName := strings.ToLower(name)
+	if _, dup := seenNames[normName]; dup {
+		return SkillEntry{}, false
+	}
+	seenNames[normName] = struct{}{}
+	seenRealPaths[realFile] = struct{}{}
+	seenHashes[sumHex] = struct{}{}
+	return SkillEntry{Name: name, Description: desc, Source: source, Path: realFile, ContentHash: sumHex}, true
+}
+
+func appendBuiltinSkills(out []SkillEntry, seenNames, seenHashes map[string]struct{}) []SkillEntry {
+	for _, entry := range builtinSkillEntries() {
+		normName := strings.ToLower(entry.Name)
+		if _, dup := seenNames[normName]; dup {
+			continue
+		}
+		if _, dup := seenHashes[entry.ContentHash]; dup {
+			continue
+		}
+		seenNames[normName] = struct{}{}
+		seenHashes[entry.ContentHash] = struct{}{}
+		out = append(out, entry)
+	}
+	return out
+}
+
 // ReadSkillBody resolves name across discovered skills and returns the bounded SKILL.md body.
 func ReadSkillBody(workspacePath, homeDir, name string) (SkillEntry, string, error) {
 	target := strings.ToLower(strings.TrimSpace(name))
 	if target == "" {
 		return SkillEntry{}, "", errors.New("config: skill name must not be empty")
 	}
-	for _, entry := range DiscoverSkills(workspacePath, homeDir) {
+	for _, entry := range DiscoverSkillsWithBuiltins(workspacePath, homeDir) {
 		if strings.ToLower(entry.Name) == target {
-			raw, err := readBoundedFile(entry.Path, maxSkillBodyBytes)
+			raw, err := readSkillEntryBody(entry, maxSkillBodyBytes)
 			if err != nil {
 				return SkillEntry{}, "", err
 			}
@@ -161,8 +192,12 @@ func skillSourceRank(s SkillSource) int {
 		return 0
 	case SkillSourceQwg:
 		return 1
-	default:
+	case SkillSourceGlobal:
 		return 2
+	case SkillSourceBuiltin:
+		return 3
+	default:
+		return 4
 	}
 }
 

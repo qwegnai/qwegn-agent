@@ -177,7 +177,12 @@ func (m *Manager) PatchErgonomic(ctx context.Context, patch SettingsPatch) (Sett
 }
 
 func applyErgonomicPatch(base ErgonomicSettings, patch SettingsPatch) ErgonomicSettings {
-	merged := base
+	merged := applyErgonomicCorePatch(base, patch)
+	merged = applyErgonomicModelPatch(merged, patch)
+	return applyErgonomicUIAndEnvPatch(merged, patch)
+}
+
+func applyErgonomicCorePatch(merged ErgonomicSettings, patch SettingsPatch) ErgonomicSettings {
 	if patch.DefaultApprovalMode != nil {
 		merged.DefaultApprovalMode = *patch.DefaultApprovalMode
 	}
@@ -196,6 +201,13 @@ func applyErgonomicPatch(base ErgonomicSettings, patch SettingsPatch) ErgonomicS
 	if patch.ScratchTTLDays != nil {
 		merged.ScratchTTLDays = *patch.ScratchTTLDays
 	}
+	if patch.MaxConcurrentAutomations != nil {
+		merged.MaxConcurrentAutomations = *patch.MaxConcurrentAutomations
+	}
+	return merged
+}
+
+func applyErgonomicModelPatch(merged ErgonomicSettings, patch SettingsPatch) ErgonomicSettings {
 	if patch.DefaultSystemPrompt != nil {
 		merged.DefaultSystemPrompt = *patch.DefaultSystemPrompt
 	}
@@ -216,7 +228,7 @@ func applyErgonomicPatch(base ErgonomicSettings, patch SettingsPatch) ErgonomicS
 	if patch.WebSearchProvider != nil {
 		merged.WebSearchProvider = strings.ToLower(strings.TrimSpace(*patch.WebSearchProvider))
 	}
-	return applyErgonomicUIAndEnvPatch(merged, patch)
+	return merged
 }
 
 func applyErgonomicUIAndEnvPatch(merged ErgonomicSettings, patch SettingsPatch) ErgonomicSettings {
@@ -301,6 +313,9 @@ func (m *Manager) readFromDisk() (Settings, error) {
 	}
 	if disk.Ergonomic.ShellEnvVars == nil {
 		disk.Ergonomic.ShellEnvVars = map[string]string{}
+	}
+	if disk.Ergonomic.MaxConcurrentAutomations == 0 {
+		disk.Ergonomic.MaxConcurrentAutomations = DefaultMaxConcurrentAutomations
 	}
 	if err := ValidateLocked(disk.Locked); err != nil {
 		return Settings{}, err

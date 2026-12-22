@@ -409,7 +409,11 @@ func (f *fakeLoop) Subscribe(ctx context.Context, sessionID string, afterSeq *ui
 	return f.hub.Subscribe(ctx, sessionID, afterSeq)
 }
 func (f *fakeLoop) SnapshotSeq(sessionID string) uint64 { return f.hub.SnapshotSeq(sessionID) }
-func (f *fakeLoop) DropSession(sessionID string)        { f.hub.DropSession(sessionID) }
+func (f *fakeLoop) SubscribeGlobal(ctx context.Context, afterSeq *uint64) (<-chan loop.Event, uint64, bool, func()) {
+	return f.hub.SubscribeGlobal(ctx, afterSeq)
+}
+func (f *fakeLoop) GlobalSnapshotSeq() uint64    { return f.hub.GlobalSnapshotSeq() }
+func (f *fakeLoop) DropSession(sessionID string) { f.hub.DropSession(sessionID) }
 func (f *fakeLoop) ReleaseWorkspaceLock(workspacePath string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -15,8 +15,8 @@ import { activateGoalMode, createComposerToolbar, toggleSessionAutopilot, toggle
 import { addSessionFolder, toggleSessionHostMode } from "./host-mode.js";
 import { renderQuestionCard } from "./question-card.js";
 import { createQueueTray } from "./queue-tray.js";
+import { buildToolOrAutomationCardNode } from "./automation-card.js";
 import { createSessionPanels } from "./session-panels.js";
-import { renderToolCard } from "./tool-card.js";
 import { renderInlineWarning } from "./warning-review.js";
 import {
   buildMessageActionsFooter, collectMediaAttachments, computeTurnDurationsByMsgId, createLiveTurnArticle,
@@ -56,9 +56,8 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   const warningOpenKeys = new Set();
   const lastToolStatusById = new Map();
   const isAutoCollapseTools = () => { try { return window.localStorage?.getItem("qwg.agent.autoCollapseSucceededTools") !== "false"; } catch (_) { return true; } };
-
   const announcedQuestions = new Set();
-  const sessionPanels = createSessionPanels({ store, api, bridge, rootEl: callbacks.rootEl });
+  const sessionPanels = createSessionPanels({ store, api, bridge, rootEl: callbacks.rootEl, onOpenAutomations: callbacks.onOpenAutomations });
   const emptyStageEl = h("div", { id: "agent-empty-stage", className: "agent-empty-stage", hidden: true });
   const historyHostEl = h("div", { className: "agent-history-host" });
   const liveHostEl = h("div", { className: "agent-live-host" });
@@ -282,24 +281,13 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   });
 
   function buildToolCardOpts(state) {
-    return {
-      sessionStatus: state.activeSession?.status || "idle",
-      liveOutput: null,
-      isOpen: false,
-      isOpenKey: burstOpenKeys,
-      onToggleGroup: (key, open) => (open ? burstOpenKeys.add(key) : burstOpenKeys.delete(key)),
-      onToggleOpen: (id, open) => (open ? toolDetailsOpenById.add(id) : toolDetailsOpenById.delete(id)),
-      onViewBlob: (r) => callbacks.toolDialogs.openBlobViewer(r),
-      onUndo: (r) => callbacks.toolDialogs.executeUndo(r, false),
-      onStop: () => stopBtn.click(),
-    };
+    return { sessionStatus: state.activeSession?.status || "idle", liveOutput: null, isOpen: false, isOpenKey: burstOpenKeys, onToggleGroup: (k, o) => (o ? burstOpenKeys.add(k) : burstOpenKeys.delete(k)), onToggleOpen: (id, o) => (o ? toolDetailsOpenById.add(id) : toolDetailsOpenById.delete(id)), onViewBlob: (r) => callbacks.toolDialogs.openBlobViewer(r), onUndo: (r) => callbacks.toolDialogs.executeUndo(r, false), onStop: () => stopBtn.click(), onInspectAutomation: callbacks.onOpenAutomations, onDryRunAutomation: callbacks.onDryRunAutomation, onEnableAutomation: callbacks.onEnableAutomation, onDisableAutomation: callbacks.onDisableAutomation };
   }
-
   function buildToolCardNode(run, state) {
     const opts = buildToolCardOpts(state);
     opts.liveOutput = state.liveToolOutputs.get(run.id) || null;
     opts.isOpen = toolDetailsOpenById.has(run.id);
-    return renderToolCard(run, opts);
+    return buildToolOrAutomationCardNode(run, state, opts);
   }
 
   function mountApprovalNode(appr) {
@@ -471,6 +459,11 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     prefillFromSmokeProbe(promptText, probeRaw) {
       const summary = probeRaw ? `\n\n---\nSmoke Probe Output:\n${String(probeRaw).slice(0, 1200)}` : "";
       composerInput.value = `${String(promptText || "").trim()}${summary}`.trim();
+      persistActiveDraft();
+      composerInput.focus();
+    },
+    prefillAutomationGuide() {
+      composerInput.value = 'Load the built-in automation skill (load_skill("automation")) and guide me step-by-step using ask_user to create an automation: ';
       persistActiveDraft();
       composerInput.focus();
     },

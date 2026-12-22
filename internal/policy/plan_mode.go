@@ -134,6 +134,9 @@ func (e *Evaluator) evaluateReadOnlyMode(
 	if isAlwaysMutatingBuiltin(req.ToolName) {
 		return denyReadOnlyResult(fmt.Sprintf("tool %q denied in read-only mode", req.ToolName)), nil
 	}
+	if req.ToolName == "manage_automation" {
+		return evaluateManageAutomation(config.ModeReadOnly, settings, req), nil
+	}
 	if req.ToolName == "manage_process" {
 		if isManageProcessReadOnly(req.ArgsJSON) {
 			return EvalResult{

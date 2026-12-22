@@ -1381,7 +1381,7 @@ func TestSearchMCPToolsDiscoveryAndBridge(t *testing.T) {
 	})
 
 	sess, _ := st.CreateSession(t.Context(), store.Session{Title: "MCP Search", ApprovalMode: config.ModeSandboxAuto})
-	if err := st.AddSessionAllowRule(t.Context(), store.SessionAllowRule{SessionID: sess.ID, ToolName: "call_mcp_tool", Pattern: "call_mcp_tool"}); err != nil {
+	if err := st.AddSessionAllowRule(t.Context(), store.SessionAllowRule{SessionID: sess.ID, ToolName: "call_mcp_tool", Pattern: "call_mcp_tool:github/get_issue"}); err != nil {
 		t.Fatalf("AddSessionAllowRule: %v", err)
 	}
 

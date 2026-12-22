@@ -143,6 +143,9 @@ func (m *Manager) awaitUserQuestion(
 	maxSteps, budget int,
 	req tools.AskUserRequest,
 ) (tools.AskUserResponse, error) {
+	if run != nil && run.unattended {
+		return tools.AskUserResponse{}, errors.New("UNATTENDED_NO_USER_PRESENT: ask_user is unavailable inside unattended automation runs")
+	}
 	settings := m.settings.Get()
 	ttl := m.resolveQuestionTTL(settings)
 	now := m.nowFn().UTC()

@@ -363,11 +363,11 @@ func (m *Manager) initTurnLimitsAndAutopilot(
 	}
 	cfg := ResolveSessionAutopilot(sess.ParamsJSON)
 	goalMode := ResolveSessionGoalMode(sess.ParamsJSON)
-	if !cfg.Enabled && !goalMode {
+	if !cfg.Enabled && !goalMode && !run.autopilot {
 		return maxSteps, maxConsecErrors
 	}
 	cfg.Enabled = true
-	if explicitMaxSteps <= 0 {
+	if explicitMaxSteps <= 0 && !run.unattended {
 		maxSteps = cfg.MaxSteps
 	}
 	run.ap = newAutopilotState(cfg, m.nowFn().UTC())

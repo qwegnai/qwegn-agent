@@ -28,7 +28,17 @@ func NewCacheSalt() string {
 
 // CreateSession inserts a new session row with generated defaults where omitted.
 func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error) {
-	now := s.nowFn().UTC()
+	applySessionDefaults(&sess, s.nowFn().UTC())
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		return insertSessionTx(ctx, tx, sess)
+	})
+	if err != nil {
+		return Session{}, err
+	}
+	return sess, nil
+}
+
+func applySessionDefaults(sess *Session, now time.Time) {
 	if sess.ID == "" {
 		sess.ID = NewID()
 	}
@@ -56,20 +66,15 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 	if sess.Status == "" {
 		sess.Status = SessionIdle
 	}
+	if sess.Origin == "" {
+		sess.Origin = SessionOriginInteractive
+	}
 	if sess.CreatedAt.IsZero() {
 		sess.CreatedAt = now
 	}
 	if sess.UpdatedAt.IsZero() {
 		sess.UpdatedAt = sess.CreatedAt
 	}
-
-	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
-		return insertSessionTx(ctx, tx, sess)
-	})
-	if err != nil {
-		return Session{}, err
-	}
-	return sess, nil
 }
 
 // GetSession returns one session by ID or ErrNotFound.
@@ -93,6 +98,9 @@ func buildSessionListWhere(filter SessionListFilter) ([]string, []any, error) {
 	}
 	if !filter.IncludeSubagents {
 		where = append(where, "parent_session_id IS NULL")
+	}
+	if !filter.IncludeAutomations {
+		where = append(where, "origin = 'interactive'")
 	}
 	if filter.ProjectID != nil {
 		if *filter.ProjectID == "" {
@@ -460,6 +468,9 @@ func normalizeImportedSession(sess *Session, now time.Time) {
 	if sess.Status == "" {
 		sess.Status = SessionIdle
 	}
+	if sess.Origin == "" {
+		sess.Origin = SessionOriginInteractive
+	}
 	if !sess.ApprovalMode.Valid() {
 		sess.ApprovalMode = config.ModeSandboxAuto
 	}
@@ -577,24 +588,28 @@ const sessionSelectSQL = `
 SELECT id, project_id, preset_id, parent_session_id, fork_from_seq, title, workspace_path, approval_mode,
        model_id, system_prompt, params_json, cache_salt, qwg_session_id, qwg_node_id,
        import_source_id, enabled_mcps_json, tokens_input, tokens_output, tokens_cache_read,
-       last_prompt_tokens, summary_files, status, pause_reason, interrupted_on_restart,
+       last_prompt_tokens, summary_files, status, origin, pause_reason, interrupted_on_restart,
        created_at, updated_at
 FROM sessions`
 
 func insertSessionTx(ctx context.Context, tx *sql.Tx, sess Session) error {
+	origin := sess.Origin
+	if origin == "" {
+		origin = SessionOriginInteractive
+	}
 	_, err := tx.ExecContext(ctx, `
 INSERT INTO sessions (
   id, project_id, preset_id, parent_session_id, fork_from_seq, title, workspace_path, approval_mode,
   model_id, system_prompt, params_json, cache_salt, qwg_session_id, qwg_node_id,
   import_source_id, enabled_mcps_json, tokens_input, tokens_output, tokens_cache_read,
-  last_prompt_tokens, summary_files, status, pause_reason, interrupted_on_restart,
+  last_prompt_tokens, summary_files, status, origin, pause_reason, interrupted_on_restart,
   created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.ID, sess.ProjectID, sess.PresetID, sess.ParentSessionID, sess.ForkFromSeq, sess.Title, sess.WorkspacePath,
 		string(sess.ApprovalMode), sess.ModelID, sess.SystemPrompt, sess.ParamsJSON,
 		sess.CacheSalt, sess.QwgSessionID, sess.QwgNodeID, sess.ImportSourceID,
 		sess.EnabledMCPsJSON, sess.TokensInput, sess.TokensOutput, sess.TokensCacheRead,
-		sess.LastPromptTokens, sess.SummaryFiles, string(sess.Status),
+		sess.LastPromptTokens, sess.SummaryFiles, string(sess.Status), string(origin),
 		nullablePause(sess.PauseReason), boolToInt(sess.InterruptedOnRestart),
 		sess.CreatedAt.UnixMilli(), sess.UpdatedAt.UnixMilli(),
 	)
@@ -619,6 +634,7 @@ func scanSession(r rowScanner) (Session, error) {
 		qwgNodeID   sql.NullString
 		importID    sql.NullString
 		status      string
+		origin      string
 		pauseReason sql.NullString
 		interrupted int
 		createdMS   int64
@@ -628,7 +644,7 @@ func scanSession(r rowScanner) (Session, error) {
 		&sess.ID, &projectID, &sess.PresetID, &parentID, &forkSeq, &sess.Title, &sess.WorkspacePath, &mode,
 		&modelID, &sess.SystemPrompt, &sess.ParamsJSON, &sess.CacheSalt, &sess.QwgSessionID, &qwgNodeID,
 		&importID, &sess.EnabledMCPsJSON, &sess.TokensInput, &sess.TokensOutput, &sess.TokensCacheRead,
-		&sess.LastPromptTokens, &sess.SummaryFiles, &status, &pauseReason, &interrupted,
+		&sess.LastPromptTokens, &sess.SummaryFiles, &status, &origin, &pauseReason, &interrupted,
 		&createdMS, &updatedMS,
 	)
 	if err != nil {
@@ -642,6 +658,7 @@ func scanSession(r rowScanner) (Session, error) {
 	sess.QwgNodeID = nullStringPtr(qwgNodeID)
 	sess.ImportSourceID = nullStringPtr(importID)
 	sess.Status = SessionStatus(status)
+	sess.Origin = SessionOrigin(origin)
 	if pauseReason.Valid {
 		sess.PauseReason = PauseReason(pauseReason.String)
 	}

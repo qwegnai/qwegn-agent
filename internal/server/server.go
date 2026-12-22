@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/qwegnai/qwegn-agent/internal/automation"
 	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/engine"
 	"github.com/qwegnai/qwegn-agent/internal/loop"
@@ -21,8 +22,9 @@ import (
 )
 
 const (
-	defaultMaxSSEConns    = 8
-	defaultReadHeaderTime = 10 * time.Second
+	defaultMaxSSEConns       = 8
+	defaultMaxGlobalSSEConns = 8
+	defaultReadHeaderTime    = 10 * time.Second
 )
 
 // SessionStore is the narrow persistence contract required by HTTP handlers.
@@ -62,6 +64,8 @@ type LoopController interface {
 	PendingApprovalCount() int
 	Subscribe(ctx context.Context, sessionID string, afterSeq *uint64) (<-chan loop.Event, uint64, bool, func())
 	SnapshotSeq(sessionID string) uint64
+	SubscribeGlobal(ctx context.Context, afterSeq *uint64) (<-chan loop.Event, uint64, bool, func())
+	GlobalSnapshotSeq() uint64
 	DropSession(sessionID string)
 	ReleaseWorkspaceLock(workspacePath string)
 }
@@ -162,10 +166,45 @@ func WithWorkspacePicker(fn WorkspacePickerFunc) Option {
 	}
 }
 
+// AutomationController is the narrow automation engine contract required by HTTP routes.
+type AutomationController interface {
+	StatusSummary(ctx context.Context) automation.StatusSummary
+	Validate(draft automation.DraftInput) automation.ValidateDraftResult
+	List(ctx context.Context, workspacePath string) ([]store.Automation, error)
+	GetDetail(ctx context.Context, id string) (automation.AutomationDetail, error)
+	Create(ctx context.Context, draft automation.DraftInput) (store.Automation, error)
+	Update(ctx context.Context, id string, patch store.AutomationPatch) (store.Automation, bool, error)
+	Enable(ctx context.Context, id, expectedSpecSHA256 string) (store.Automation, error)
+	Disable(ctx context.Context, id string) (store.Automation, error)
+	Delete(ctx context.Context, id string) error
+	RunNow(ctx context.Context, id string) (store.AutomationRun, error)
+	CancelRun(ctx context.Context, automationID, runID string) error
+	ListRuns(ctx context.Context, automationID string, limit int) ([]store.AutomationRun, error)
+	GetRunDetail(ctx context.Context, runID string) (automation.RunDetail, error)
+	ListGrants(ctx context.Context, automationID string) ([]store.AutomationGrant, error)
+	PromoteGrant(ctx context.Context, automationID, grantID string) error
+	DeleteGrant(ctx context.Context, automationID, grantID string) error
+	RotateWebhookSecret(ctx context.Context, id string) (string, int, error)
+	DeriveWebhookSecret(ctx context.Context, id string) (string, error)
+	HandleWebhook(ctx context.Context, req automation.WebhookRequest) (automation.WebhookResult, error)
+	StartDryRun(ctx context.Context, id string) (automation.DryRunStartResult, error)
+	NotifySystemWake()
+	UpdatePowerState(lowPower bool)
+}
+
+// WithAutomations wires an AutomationController into the HTTP server.
+func WithAutomations(ctrl AutomationController) Option {
+	return func(s *Server) error {
+		s.automations = ctrl
+		return nil
+	}
+}
+
 // Server serves /v1/agent/* and /ui/agent/* over 0o600 UDS or loopback TCP.
 type Server struct {
 	listen       ListenConfig
 	loop         LoopController
+	automations  AutomationController
 	store        SessionStore
 	projects     ProjectStore
 	settings     SettingsController
@@ -182,11 +221,12 @@ type Server struct {
 	nowFn        func() time.Time
 	startedAt    time.Time
 
-	handler      http.Handler
-	sseKeepalive time.Duration
-	activeSSE    atomic.Int64
-	pickerFn     WorkspacePickerFunc
-	pickingDir   atomic.Bool
+	handler         http.Handler
+	sseKeepalive    time.Duration
+	activeSSE       atomic.Int64
+	activeGlobalSSE atomic.Int64
+	pickerFn        WorkspacePickerFunc
+	pickingDir      atomic.Bool
 
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}

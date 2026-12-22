@@ -22,11 +22,12 @@ ALLOWED_INTERNAL = {
     "internal/policy": {"internal/config", "internal/engine"},
     "internal/tools": {"internal/config", "internal/sandbox", "internal/store", "internal/mcp", "internal/engine"},
     "internal/loop": {"internal/config", "internal/store", "internal/sandbox", "internal/policy", "internal/tools", "internal/engine"},
-    "internal/server": {"internal/config", "internal/store", "internal/engine", "internal/loop", "internal/ui"},
+    "internal/automation": {"internal/config", "internal/store", "internal/sandbox", "internal/policy", "internal/loop", "internal/engine"},
+    "internal/server": {"internal/config", "internal/store", "internal/engine", "internal/loop", "internal/ui", "internal/automation"},
     "cmd/qwg-agent": {
         "internal/config", "internal/ui", "internal/sandbox", "internal/store",
         "internal/engine", "internal/mcp", "internal/policy", "internal/tools",
-        "internal/loop", "internal/server",
+        "internal/loop", "internal/automation", "internal/server",
     },
 }
 
@@ -40,6 +41,13 @@ ALLOWED_EXTERNAL = {
     "internal/policy": {"mvdan.cc/sh/v3/syntax"},
     "internal/tools": set(),
     "internal/loop": set(),
+    "internal/automation": {
+        "github.com/expr-lang/expr",
+        "github.com/expr-lang/expr/ast",
+        "github.com/expr-lang/expr/vm",
+        "github.com/fsnotify/fsnotify",
+        "github.com/robfig/cron/v3",
+    },
     "internal/server": {"golang.org/x/sys/unix"},
     "cmd/qwg-agent": {"golang.org/x/sys/unix"},
 }
@@ -49,6 +57,9 @@ ALLOWED_DIRECT_MODS = {
     "mvdan.cc/sh/v3",
     "golang.org/x/sys",
     "go.uber.org/goleak",
+    "github.com/expr-lang/expr",
+    "github.com/fsnotify/fsnotify",
+    "github.com/robfig/cron/v3",
 }
 
 errors = []

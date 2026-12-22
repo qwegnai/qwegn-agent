@@ -191,13 +191,18 @@ func unwrapMCPServerAndArgs(toolName, argsJSON string) (string, string) {
 		return "", argsJSON
 	}
 	var env struct {
-		Server    string          `json:"server"`
-		Arguments json.RawMessage `json:"arguments"`
+		ServerName string          `json:"server_name"`
+		Server     string          `json:"server"`
+		Arguments  json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &env); err != nil {
 		return "", argsJSON
 	}
-	return env.Server, string(env.Arguments)
+	srv := strings.TrimSpace(env.ServerName)
+	if srv == "" {
+		srv = strings.TrimSpace(env.Server)
+	}
+	return srv, string(env.Arguments)
 }
 
 func extractCandidateURLs(argsJSON, fallbackURL string) []string {

@@ -188,6 +188,7 @@ type ExecEnv struct {
 	OnSkillsReloaded        func(summary config.SkillReloadSummary)
 	AskUser                 func(ctx context.Context, req AskUserRequest) (AskUserResponse, error)
 	DelegateTask            func(ctx context.Context, req DelegateTaskRequest) (DelegateTaskResult, error)
+	ManageAutomation        func(ctx context.Context, rawArgs json.RawMessage) (json.RawMessage, error)
 }
 
 // EditMeta records file mutation metadata emitted by edit_file for persistence and Undo.

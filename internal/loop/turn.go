@@ -400,17 +400,11 @@ func (m *Manager) streamOneAssistantStep(
 			m.latchDecisionRouteEffort(sess.ID, modelID, promptFlags.compactionID, configuredEffort, ch.DecisionRoute)
 		}
 		if ch.ReasoningDelta != "" {
-			reasBuf.WriteString(ch.ReasoningDelta)
-			run.mu.Lock()
-			run.reasoning.WriteString(ch.ReasoningDelta)
-			run.mu.Unlock()
+			recordStreamDelta(run, "reasoning", ch.ReasoningDelta, &reasBuf)
 			m.emitAssistantDelta(run, "reasoning", ch.ReasoningDelta)
 		}
 		if ch.TextDelta != "" {
-			textBuf.WriteString(ch.TextDelta)
-			run.mu.Lock()
-			run.content.WriteString(ch.TextDelta)
-			run.mu.Unlock()
+			recordStreamDelta(run, "content", ch.TextDelta, &textBuf)
 			m.emitAssistantDelta(run, "content", ch.TextDelta)
 		}
 		mergeToolCallDeltas(tcByIdx, ch.ToolCallDeltas)
@@ -459,13 +453,34 @@ func (m *Manager) resolveTurnTools(
 		return filterToolDefs(defs, run.allowedTools)
 	}
 
-	turnTools := make([]engine.ToolDef, 0, len(defs)+8)
+	turnTools := make([]engine.ToolDef, 0, len(defs)+9)
 	turnTools = append(turnTools, defs...)
-	turnTools = append(turnTools, tools.PlanningToolDefs()...)
+	unattended := run != nil && run.unattended
+	turnTools = appendPlanningAndProcessTools(turnTools, run, unattended)
+	return m.appendOptionalTurnTools(turnTools, run, sess, settings, promptFlags, unattended)
+}
+
+func appendPlanningAndProcessTools(turnTools []engine.ToolDef, run *activeRun, unattended bool) []engine.ToolDef {
+	if unattended {
+		turnTools = append(turnTools, tools.UpdatePlanToolDef())
+	} else {
+		turnTools = append(turnTools, tools.PlanningToolDefs()...)
+	}
 	turnTools = append(turnTools, tools.ManageProcessToolDef())
 	if run == nil || run.forkedPrefix || run.subagentDepth < defaultSubagentMaxDepth {
 		turnTools = append(turnTools, tools.DelegateTaskToolDef())
 	}
+	return turnTools
+}
+
+func (m *Manager) appendOptionalTurnTools(
+	turnTools []engine.ToolDef,
+	run *activeRun,
+	sess store.Session,
+	settings config.Settings,
+	promptFlags turnPromptFlags,
+	unattended bool,
+) []engine.ToolDef {
 	needMCPBridge := promptFlags.appendMCPBridge
 	if sc, ok := m.tools.(interface{ HasMCPSearch() bool }); ok && sc.HasMCPSearch() {
 		turnTools = append(turnTools, tools.SearchMCPToolsDef())
@@ -480,7 +495,31 @@ func (m *Manager) resolveTurnTools(
 	if promptFlags.appendLoadSkill {
 		turnTools = append(turnTools, tools.LoadSkillToolDef())
 	}
+	if m.shouldExposeManageAutomation(run, unattended) {
+		turnTools = append(turnTools, tools.ManageAutomationToolDef())
+	}
 	return turnTools
+}
+
+func (m *Manager) shouldExposeManageAutomation(run *activeRun, unattended bool) bool {
+	if unattended || m.automationHandler.Load() == nil {
+		return false
+	}
+	return run == nil || run.subagentDepth == 0 || run.forkedPrefix
+}
+
+func recordStreamDelta(run *activeRun, kind, delta string, buf *strings.Builder) {
+	if run.onActivity != nil {
+		run.onActivity()
+	}
+	buf.WriteString(delta)
+	run.mu.Lock()
+	if kind == "reasoning" {
+		run.reasoning.WriteString(delta)
+	} else {
+		run.content.WriteString(delta)
+	}
+	run.mu.Unlock()
 }
 
 func filterToolDefs(defs []engine.ToolDef, allowed []string) []engine.ToolDef {

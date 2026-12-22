@@ -21,6 +21,8 @@ export function parseComposerSlashPrefix(raw) {
   if (goalMatch) return { mode: "goal", prompt: (goalMatch[1] || "").trim() };
   const addDirMatch = trimmed.match(/^\/add-dir(?:\s+([\s\S]*))?$/i);
   if (addDirMatch) return { mode: "adddir", prompt: (addDirMatch[1] || "").trim() };
+  const autoMatch = trimmed.match(/^\/automation(?:\s+([\s\S]*))?$/i);
+  if (autoMatch) return { mode: "automation", prompt: (autoMatch[1] || "").trim() };
   return { mode: "", prompt: trimmed };
 }
 
@@ -41,6 +43,9 @@ export async function submitComposerOrQueue(opts) {
   const parsed = parseComposerSlashPrefix(draft.text);
   let text = parsed.prompt;
   if (!text && draft.attachments.length === 0 && draft.refs.length === 0 && !parsed.mode) return;
+  if (parsed.mode === "automation") {
+    text = `Load the built-in automation skill (load_skill("automation")) and guide me step-by-step using ask_user to create an automation: ${text}`.trim();
+  }
 
   if (parsed.mode === "adddir") {
     if (!text) {

@@ -34,6 +34,13 @@ export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, p
     }
     return;
   }
+  if (cmd === "/automation" && composerInput) {
+    const prefix = 'Load the built-in automation skill (load_skill("automation")) and guide me step-by-step using ask_user to create an automation: ';
+    const existing = composerInput.value.trim();
+    composerInput.value = existing ? `${prefix}${existing}` : prefix;
+    composerInput.focus();
+    return;
+  }
   if (cmd === "/orchestrate") {
     await switchPresetAndPrefill(sess, "orchestrator", "Decompose with update_plan and delegate_task (parallel research fan-out, depends_on coder chain, and verifier): ", { api, store, bridge, composerInput });
     return;

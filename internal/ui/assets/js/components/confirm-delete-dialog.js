@@ -44,6 +44,7 @@ export function createConfirmDeleteDialog(rootEl) {
       closedby: "closerequest",
       "aria-labelledby": "agent-confirm-delete-title",
     },
+    h("div", { className: "agent-dialog-live sr-only", role: "status", "aria-live": "polite" }),
     titleEl,
     introEl,
     listEl,
@@ -74,8 +75,9 @@ export function createConfirmDeleteDialog(rootEl) {
       pendingResolve = null;
     }
     const isProj = kind === "project";
-    const label = String(name || (isProj ? "Untitled project" : "Untitled session"));
-    titleEl.textContent = isProj ? "Delete Project?" : "Delete Conversation?";
+    const isAuto = kind === "automation";
+    const label = String(name || (isProj ? "Untitled project" : (isAuto ? "Untitled automation" : "Untitled session")));
+    titleEl.textContent = isProj ? "Delete Project?" : (isAuto ? "Delete Automation?" : "Delete Conversation?");
     replaceContent(introEl, [
       "You are about to delete ",
       h("strong", { text: label }),
@@ -88,11 +90,17 @@ export function createConfirmDeleteDialog(rootEl) {
           `All ${sessionCount} conversation${sessionCount === 1 ? "" : "s"}, messages, and tool run history in this project`,
           "All Agent scratch directories for this project and its conversations",
         ]
-      : [
-          "Conversation messages, tool runs, and approval history",
-          "Conversation Agent scratch directory",
-          "Agent workspace association (if no longer referenced elsewhere)",
-        ];
+      : isAuto
+        ? [
+            "Automation definition, trigger schedule, and webhook route",
+            "All harvested permission grants for this automation",
+            "Automation run history and associated scratch directories",
+          ]
+        : [
+            "Conversation messages, tool runs, and approval history",
+            "Conversation Agent scratch directory",
+            "Agent workspace association (if no longer referenced elsewhere)",
+          ];
     replaceContent(listEl, items.map((txt) => h("li", { text: txt })));
 
     const wsClean = String(workspacePath || "").trim();
@@ -108,7 +116,7 @@ export function createConfirmDeleteDialog(rootEl) {
 
     ackInput.checked = false;
     submitBtn.disabled = true;
-    submitBtn.textContent = isProj ? "Delete Project" : "Delete Conversation";
+    submitBtn.textContent = isProj ? "Delete Project" : (isAuto ? "Delete Automation" : "Delete Conversation");
     dialog.returnValue = "cancel";
 
     if (typeof dialog.showModal === "function") {

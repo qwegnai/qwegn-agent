@@ -44,6 +44,13 @@ func WithSkillCatalogClock(fn func() time.Time) SkillCatalogOption {
 	}
 }
 
+// WithBuiltinSkills enables embedded built-in skills (such as builtin://automation/SKILL.md).
+func WithBuiltinSkills() SkillCatalogOption {
+	return func(c *SkillCatalog) {
+		c.includeBuiltins = true
+	}
+}
+
 type cachedSkillScope struct {
 	skills   []SkillEntry
 	loadedAt time.Time
@@ -53,10 +60,11 @@ type cachedSkillScope struct {
 // SkillCatalog caches discovered SKILL.md metadata per (workspace, home) scope
 // while supporting explicit Reload diffing and fresh ReadBody disk reads.
 type SkillCatalog struct {
-	mu      sync.RWMutex
-	ttl     time.Duration
-	nowFn   func() time.Time
-	byScope map[string]cachedSkillScope
+	mu              sync.RWMutex
+	ttl             time.Duration
+	nowFn           func() time.Time
+	includeBuiltins bool
+	byScope         map[string]cachedSkillScope
 }
 
 // NewSkillCatalog constructs a thread-safe SkillCatalog with optional TTL/clock overrides.
@@ -89,7 +97,7 @@ func (c *SkillCatalog) Get(workspacePath, homeDir string) ([]SkillEntry, uint64)
 	}
 	c.mu.RUnlock()
 
-	fresh := DiscoverSkills(workspacePath, homeDir)
+	fresh := discoverSkills(workspacePath, homeDir, c.includeBuiltins)
 	if fresh == nil {
 		fresh = []SkillEntry{}
 	}
@@ -109,7 +117,7 @@ func (c *SkillCatalog) Get(workspacePath, homeDir string) ([]SkillEntry, uint64)
 // Reload forces an immediate disk rescan and returns the diff against the previous cached snapshot.
 func (c *SkillCatalog) Reload(workspacePath, homeDir string) SkillReloadSummary {
 	key := skillScopeKey(workspacePath, homeDir)
-	fresh := DiscoverSkills(workspacePath, homeDir)
+	fresh := discoverSkills(workspacePath, homeDir, c.includeBuiltins)
 	if fresh == nil {
 		fresh = []SkillEntry{}
 	}
@@ -150,7 +158,7 @@ func (c *SkillCatalog) ReadBody(workspacePath, homeDir, name string) (SkillEntry
 
 	skills, _ := c.Get(workspacePath, homeDir)
 	if entry, ok := findSkillEntry(skills, target); ok {
-		raw, err := readBoundedFile(entry.Path, maxSkillBodyBytes)
+		raw, err := readSkillEntryBody(entry, maxSkillBodyBytes)
 		if err == nil {
 			return entry, string(raw), nil
 		}
@@ -164,7 +172,7 @@ func (c *SkillCatalog) ReadBody(workspacePath, homeDir, name string) (SkillEntry
 	if !ok {
 		return SkillEntry{}, "", os.ErrNotExist
 	}
-	raw, err := readBoundedFile(entry.Path, maxSkillBodyBytes)
+	raw, err := readSkillEntryBody(entry, maxSkillBodyBytes)
 	if err != nil {
 		return SkillEntry{}, "", err
 	}

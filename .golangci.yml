@@ -65,21 +65,47 @@ linters:
           files:
             - "$all"
             - "!$test"
+            - "!**/internal/automation/**"
           allow:
             - $gostd
             - github.com/qwegnai/qwegn-agent
             - modernc.org/sqlite
             - mvdan.cc/sh/v3/syntax
             - golang.org/x/sys/unix
+        prod_automation:
+          files:
+            - "**/internal/automation/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/qwegnai/qwegn-agent
+            - github.com/expr-lang/expr
+            - github.com/expr-lang/expr/ast
+            - github.com/expr-lang/expr/vm
+            - github.com/fsnotify/fsnotify
+            - github.com/robfig/cron/v3
         tests:
           files:
             - "$test"
+            - "!**/internal/automation/**"
           allow:
             - $gostd
             - github.com/qwegnai/qwegn-agent
             - modernc.org/sqlite
             - mvdan.cc/sh/v3/syntax
             - golang.org/x/sys/unix
+            - go.uber.org/goleak
+        tests_automation:
+          files:
+            - "**/internal/automation/**_test.go"
+          allow:
+            - $gostd
+            - github.com/qwegnai/qwegn-agent
+            - github.com/expr-lang/expr
+            - github.com/expr-lang/expr/ast
+            - github.com/expr-lang/expr/vm
+            - github.com/fsnotify/fsnotify
+            - github.com/robfig/cron/v3
             - go.uber.org/goleak
     errcheck:
       check-type-assertions: true
@@ -119,6 +145,9 @@ linters:
           - gochecknoglobals
         text: "Err[A-Z]"
       - path: internal/ui/embed\.go
+        linters:
+          - gochecknoglobals
+      - path: internal/config/skills_builtin\.go
         linters:
           - gochecknoglobals
       - linters:

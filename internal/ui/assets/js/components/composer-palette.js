@@ -9,6 +9,7 @@ import { h, replaceContent } from "../dom.js";
 const BUILTIN_COMMANDS = [
   { name: "/plan", desc: "Toggle read-only Plan mode or /plan <task> to draft & approve a plan" },
   { name: "/goal", desc: "Break down & iterate autonomously until solved (/goal <task>)" },
+  { name: "/automation", desc: "Guide creating a background automation via Q&A (/automation <goal>)" },
   { name: "/orchestrate", desc: "Switch to Orchestrator preset for multi-agent DAG delegation" },
   { name: "/delegate", desc: "Prefill a delegate_task subagent/DAG prompt without switching preset" },
   { name: "/stop-agents", desc: "Stop all active queued or running subagents in this conversation" },

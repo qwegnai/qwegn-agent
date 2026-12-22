@@ -217,11 +217,7 @@ func (m *Manager) approvalEligibility(view store.ApprovalView) (bool, string) {
 	}
 	switch view.ToolName {
 	case "edit_file":
-		editedPath := extractStringArg(view.ArgsJSON, "path")
-		if tools.IsSensitiveEditPath(editedPath) && editedPath != "" {
-			return true, "edit_file:" + editedPath
-		}
-		return true, "edit_file"
+		return editFileApprovalEligibility(view.ArgsJSON)
 	case "qwg_vault_mount":
 		return vaultMountApprovalEligibility(view.ArgsJSON)
 	case "run_shell":
@@ -232,9 +228,26 @@ func (m *Manager) approvalEligibility(view store.ApprovalView) (bool, string) {
 		return webFetchApprovalEligibility(view.ArgsJSON)
 	case "download_file":
 		return downloadApprovalEligibility(view.ArgsJSON)
+	case "call_mcp_tool":
+		return mcpCallApprovalEligibility(view.ArgsJSON)
 	default:
 		return true, view.ToolName
 	}
+}
+
+func editFileApprovalEligibility(argsJSON string) (bool, string) {
+	editedPath := extractStringArg(argsJSON, "path")
+	if tools.IsSensitiveEditPath(editedPath) && editedPath != "" {
+		return true, "edit_file:" + editedPath
+	}
+	return true, "edit_file"
+}
+
+func mcpCallApprovalEligibility(argsJSON string) (bool, string) {
+	if pat := extractScopedMCPPattern(argsJSON); pat != "" {
+		return true, pat
+	}
+	return false, ""
 }
 
 func (m *Manager) shellApprovalEligibility(argsJSON string) (bool, string) {

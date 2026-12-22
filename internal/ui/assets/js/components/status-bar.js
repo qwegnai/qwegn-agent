@@ -113,6 +113,26 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
     " auto (disk)"
   );
 
+  const autoBadgeEl = h("span", {
+    id: "agent-status-auto-badge",
+    className: "agent-auto-badge",
+    dataset: { tone: "muted" },
+    hidden: true,
+    text: "0",
+  });
+
+  const automationsBtn = h(
+    "button",
+    {
+      id: "agent-open-automations-btn",
+      type: "button",
+      className: "btn btn-sm",
+      on: { click: () => callbacks.onOpenAutomations?.("") },
+    },
+    "Automations",
+    autoBadgeEl
+  );
+
   const settingsBtn = h("button", {
     id: "agent-open-settings-btn",
     type: "button",
@@ -164,6 +184,7 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
       h("label", { for: "agent-mode-select", className: "agent-field-label", text: "Mode" }),
       modeSelect,
       autoDiskBadge,
+      automationsBtn,
       settingsBtn,
       switchPlainBtn
     )
@@ -257,6 +278,12 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
     const isBusy = state.modeUpdating || !session;
     modeSelect.disabled = isBusy;
     autoDiskBadge.hidden = mode !== "auto";
+
+    const enabledAutos = Array.from((state.automationsById || new Map()).values()).filter((a) => a.enabled).length;
+    const activeAutoRuns = state.automationSummary?.active_runs || 0;
+    autoBadgeEl.textContent = activeAutoRuns > 0 ? `${enabledAutos}·${activeAutoRuns}▶` : String(enabledAutos);
+    autoBadgeEl.dataset.tone = activeAutoRuns > 0 || enabledAutos > 0 ? "ok" : "muted";
+    autoBadgeEl.hidden = !state.sidebarCollapsed;
   }
 
   function destroy() {

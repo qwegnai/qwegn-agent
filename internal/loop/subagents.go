@@ -227,6 +227,9 @@ type dagNode struct {
 	run          store.AgentRun
 	spec         tools.DelegateTaskSpec
 	allowedTools []string
+	unattended   bool
+	autopilot    bool
+	grants       []store.SessionAllowRule
 }
 
 func (c *subagentCoordinator) createBatchRecords(
@@ -280,7 +283,14 @@ func (c *subagentCoordinator) createBatchRecords(
 			cleanupWorktrees()
 			return nil, nil, err
 		}
-		n := &dagNode{run: agentRun, spec: spec, allowedTools: allowed}
+		n := &dagNode{
+			run:          agentRun,
+			spec:         spec,
+			allowedTools: allowed,
+			unattended:   parentRun != nil && parentRun.unattended,
+			autopilot:    parentRun != nil && parentRun.autopilot,
+			grants:       slices.Clone(grantsOf(parentRun)),
+		}
 		nodes = append(nodes, n)
 		byKey[spec.NodeKey] = n
 	}
@@ -451,6 +461,9 @@ func (c *subagentCoordinator) executeNodeWithSemaphore(
 		allowedTools: node.allowedTools,
 		forkedPrefix: node.spec.Fork,
 		outputSchema: node.spec.OutputSchema,
+		unattended:   node.unattended,
+		autopilot:    node.autopilot,
+		grants:       slices.Clone(node.grants),
 	})
 }
 
@@ -467,7 +480,7 @@ func (c *subagentCoordinator) markCancelledRun(parentSessionID string, run store
 
 func (c *subagentCoordinator) handleContinue(
 	ctx context.Context,
-	_ *activeRun,
+	parentRun *activeRun,
 	parentSess store.Session,
 	req tools.DelegateTaskRequest,
 ) (tools.DelegateTaskResult, error) {
@@ -498,6 +511,9 @@ func (c *subagentCoordinator) handleContinue(
 		maxSteps:     toolsMaxStepsForContinue(req.Tasks),
 		allowedTools: allowed,
 		forkedPrefix: forkedPrefix,
+		unattended:   parentRun != nil && parentRun.unattended,
+		autopilot:    parentRun != nil && parentRun.autopilot,
+		grants:       slices.Clone(grantsOf(parentRun)),
 	})
 	return tools.DelegateTaskResult{
 		Action:  "continue",
@@ -548,6 +564,9 @@ func (c *subagentCoordinator) executeChildTurn(
 		subagentDepth:   agentRun.Depth,
 		forkedPrefix:    opts.forkedPrefix,
 		allowedTools:    slices.Clone(opts.allowedTools),
+		unattended:      opts.unattended,
+		autopilot:       opts.autopilot,
+		grants:          slices.Clone(opts.grants),
 		cancel:          turnCancel,
 		done:            make(chan struct{}),
 		startedAt:       now,

@@ -1,0 +1,210 @@
+/**
+ * View C inside #agent-automations-dialog: Manual Automation Form with
+ * dirty-state guard, Escape -> cancel confirm, and AbortController validation preview.
+ */
+
+import { h, replaceContent } from "../dom.js";
+import { createSegmentedRadios } from "./settings-groups.js";
+
+const TRIGGER_OPTIONS = [
+  ["auto-trig-interval", "interval", "Interval"],
+  ["auto-trig-cron", "cron", "Cron"],
+  ["auto-trig-watch", "fs_watch", "Watch"],
+  ["auto-trig-hook", "webhook", "Webhook"],
+  ["auto-trig-once", "oneshot", "One-shot"],
+];
+
+export function createAutomationsForm({ store, api, bridge, onCancel, onSaved }) {
+  let editingId = "";
+  let dirty = false;
+  let validateAbort = null;
+
+  const dirtyBar = h(
+    "div",
+    { id: "agent-dirty-confirm", className: "agent-auto-dirty-bar", hidden: true },
+    h("span", { text: "Discard unsaved automation changes?" }),
+    h(
+      "div",
+      { className: "agent-row-actions" },
+      h("button", { type: "button", className: "btn btn-sm", text: "Keep Editing", on: { click: () => { dirtyBar.hidden = true; } } }),
+      h("button", { type: "button", className: "btn btn-danger btn-sm", text: "Discard", on: { click: () => { dirty = false; dirtyBar.hidden = true; onCancel?.(); } } })
+    )
+  );
+
+  const nameInput = h("input", { type: "text", className: "input select-sm", placeholder: "e.g. Run Go tests on change" });
+  const wsInput = h("input", { type: "text", className: "input select-sm mono", placeholder: "Workspace directory" });
+  const trigLabel = h("span", { id: "agent-auto-trig-label", className: "agent-field-label", text: "Trigger Type" });
+  const trigSeg = createSegmentedRadios("agent-auto-trig-type", TRIGGER_OPTIONS, "agent-auto-trig-label");
+  const cfgInput = h("textarea", { rows: "3", className: "input mono", placeholder: '{"every":"5m"}' });
+  const preflightInput = h("input", { type: "text", className: "input select-sm mono", placeholder: "Optional preflight command (exit 2 skips)" });
+  const promptInput = h("textarea", { rows: "4", className: "input", placeholder: "Instructions executed inside Seatbelt sandbox…" });
+  const previewOut = h("div", { className: "agent-auto-menu-sub mono" });
+
+  const markDirty = () => { dirty = true; };
+  for (const el of [nameInput, wsInput, cfgInput, preflightInput, promptInput]) el.addEventListener("input", markDirty);
+  for (const inp of trigSeg.inputs) {
+    inp.addEventListener("change", () => {
+      markDirty();
+      const val = inp.value;
+      if (val === "interval" && !cfgInput.value.trim()) cfgInput.value = '{"every":"5m"}';
+      else if (val === "cron" && !cfgInput.value.trim()) cfgInput.value = '{"expr":"0 * * * *","timezone":"UTC"}';
+      else if (val === "fs_watch" && !cfgInput.value.trim()) cfgInput.value = '{"include":["**/*.go"]}';
+      else if (val === "webhook" && !cfgInput.value.trim()) cfgInput.value = '{}';
+    });
+  }
+
+  const pickBtn = h("button", {
+    type: "button",
+    className: "btn btn-sm",
+    text: "Browse…",
+    on: {
+      click: async () => {
+        try {
+          const res = await api.pickWorkspace(wsInput.value.trim(), "Select automation workspace");
+          if (!res?.cancelled && (res?.canonical_path || res?.path)) {
+            wsInput.value = res.canonical_path || res.path;
+            markDirty();
+          }
+        } catch (err) {
+          bridge?.showToast?.(err?.message || "Failed to pick folder.", true);
+        }
+      },
+    },
+  });
+
+  function readDraft() {
+    const trigType = trigSeg.inputs.find((i) => i.checked)?.value || "interval";
+    let triggerConfig = {};
+    try {
+      triggerConfig = JSON.parse(cfgInput.value.trim() || "{}");
+    } catch (_) {
+      triggerConfig = null;
+    }
+    return {
+      name: nameInput.value.trim(),
+      workspace_path: wsInput.value.trim(),
+      trigger_type: trigType,
+      trigger_config: triggerConfig,
+      preflight_script: preflightInput.value.trim(),
+      prompt: promptInput.value,
+    };
+  }
+
+  const validateBtn = h("button", {
+    type: "button",
+    className: "btn btn-sm",
+    text: "Validate & Preview",
+    on: {
+      click: async () => {
+        const draft = readDraft();
+        if (draft.trigger_config === null) {
+          previewOut.textContent = "Invalid trigger_config JSON.";
+          return;
+        }
+        if (validateAbort) validateAbort.abort();
+        validateAbort = new AbortController();
+        previewOut.textContent = "Validating…";
+        try {
+          const res = await api.validateAutomation(draft, validateAbort.signal);
+          if (!res.valid) {
+            previewOut.textContent = (res.errors || ["Invalid"]).join("; ");
+            return;
+          }
+          const parts = ["Valid"];
+          if (Array.isArray(res.next_fire_times) && res.next_fire_times.length > 0) parts.push(`Next: ${res.next_fire_times[0]}`);
+          if (res.watched_dir_count) parts.push(`Dirs: ${res.watched_dir_count}`);
+          previewOut.textContent = parts.join(" · ");
+        } catch (err) {
+          if (err?.name !== "AbortError") previewOut.textContent = err?.message || "Validation failed.";
+        }
+      },
+    },
+  });
+
+  const saveBtn = h("button", {
+    type: "button",
+    className: "btn btn-primary btn-sm",
+    text: "Save Disabled Draft",
+    on: {
+      click: async () => {
+        const draft = readDraft();
+        if (draft.trigger_config === null) {
+          previewOut.textContent = "Invalid trigger_config JSON.";
+          return;
+        }
+        saveBtn.disabled = true;
+        try {
+          let resp;
+          if (editingId) {
+            resp = await api.patchAutomation(editingId, {
+              name: draft.name,
+              workspace_path: draft.workspace_path,
+              trigger_type: draft.trigger_type,
+              trigger_config_json: JSON.stringify(draft.trigger_config),
+              preflight_script: draft.preflight_script,
+              prompt: draft.prompt,
+            });
+          } else {
+            resp = await api.createAutomation(draft);
+          }
+          if (resp?.automation) {
+            dirty = false;
+            dirtyBar.hidden = true;
+            await onSaved?.(resp.automation);
+          }
+        } catch (err) {
+          previewOut.textContent = err?.message || "Failed to save automation.";
+        } finally {
+          saveBtn.disabled = false;
+        }
+      },
+    },
+  });
+
+  const el = h(
+    "section",
+    { className: "agent-auto-view", dataset: { view: "form", active: "false" }, hidden: true },
+    dirtyBar,
+    h(
+      "div",
+      { className: "agent-auto-form-grid" },
+      h("label", null, h("span", { className: "agent-field-label", text: "Name" }), nameInput),
+      h("div", null, h("span", { className: "agent-field-label", text: "Workspace" }), h("div", { className: "agent-copy-wrap" }, wsInput, pickBtn)),
+      h("div", null, trigLabel, trigSeg.groupEl),
+      h("label", null, h("span", { className: "agent-field-label", text: "Trigger Config (JSON)" }), cfgInput),
+      h("label", null, h("span", { className: "agent-field-label", text: "Preflight Script (optional)" }), preflightInput),
+      h("label", null, h("span", { className: "agent-field-label", text: "Prompt" }), promptInput),
+      previewOut,
+      h(
+        "div",
+        { className: "agent-row-actions" },
+        h("button", { type: "button", className: "btn btn-sm", text: "Cancel", on: { click: () => { if (dirty) dirtyBar.hidden = false; else onCancel?.(); } } }),
+        validateBtn,
+        saveBtn
+      )
+    )
+  );
+
+  function load(existing) {
+    dirty = false;
+    dirtyBar.hidden = true;
+    previewOut.textContent = "";
+    editingId = existing?.id || "";
+    nameInput.value = existing?.name || "";
+    wsInput.value = existing?.workspace_path || store.getState().activeSession?.workspace_root || "";
+    const tType = existing?.trigger_type || "interval";
+    for (const inp of trigSeg.inputs) inp.checked = inp.value === tType;
+    cfgInput.value = existing?.trigger_config_json || '{"every":"5m"}';
+    preflightInput.value = existing?.preflight_script || "";
+    promptInput.value = existing?.prompt || "";
+    saveBtn.textContent = editingId ? "Save Changes" : "Save Disabled Draft";
+    replaceContent(previewOut, []);
+  }
+
+  return {
+    el,
+    load,
+    isDirty: () => dirty,
+    requestDiscardConfirm: () => { dirtyBar.hidden = false; },
+  };
+}

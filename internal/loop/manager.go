@@ -131,6 +131,7 @@ type SessionStore interface {
 	ListPendingUserQuestions(ctx context.Context, sessionID string) ([]store.UserQuestion, error)
 	AddSessionAllowRule(ctx context.Context, rule store.SessionAllowRule) error
 	ListSessionAllowRules(ctx context.Context, sessionID string) ([]store.SessionAllowRule, error)
+	ListSessionApprovals(ctx context.Context, sessionID string) ([]store.ApprovalView, error)
 	CommitCompaction(ctx context.Context, sessionID string, summarizedMsgIDs, droppedMsgIDs []string, c store.Compaction) (store.Compaction, error)
 	LatestCompaction(ctx context.Context, sessionID string) (store.Compaction, bool, error)
 	ListCompactions(ctx context.Context, sessionID string) ([]store.Compaction, error)
@@ -224,6 +225,10 @@ type activeRun struct {
 	allowedTools    []string
 	turnSampling    *SamplingParams
 	ap              *autopilotState
+	unattended      bool
+	autopilot       bool
+	grants          []store.SessionAllowRule
+	onActivity      func()
 	cancel          context.CancelFunc
 	done            chan struct{}
 	stopReason      atomic.Value // "user_stop" | "shutdown"
@@ -367,6 +372,7 @@ type Manager struct {
 	tools               ToolExecutor
 	skills              *config.SkillCatalog
 	hub                 *EventHub
+	automationHandler   atomic.Pointer[AutomationToolHandler]
 	dataDir             string
 	agentDataDir        string
 	realHomeDir         string
@@ -489,25 +495,30 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error) {
 
 // StartTurn validates and persists the user message and spawns a decoupled agent turn goroutine.
 func (m *Manager) StartTurn(ctx context.Context, sessionID string, req TurnRequest) (TurnInfo, error) {
+	info, _, err := m.startTurn(ctx, sessionID, req)
+	return info, err
+}
+
+func (m *Manager) startTurn(ctx context.Context, sessionID string, req TurnRequest) (TurnInfo, *activeRun, error) {
 	if err := validateTurnRequest(req); err != nil {
-		return TurnInfo{}, err
+		return TurnInfo{}, nil, err
 	}
 
 	payloadHash := hashTurnRequest(req)
 	if cached, hit, err := m.idem.lookup(sessionID, req.IdempotencyKey, payloadHash); err != nil {
-		return TurnInfo{}, err
+		return TurnInfo{}, nil, err
 	} else if hit {
-		return cached, nil
+		return cached, nil, nil
 	}
 
 	sess, err := m.verifySessionAcceptsTurn(ctx, sessionID)
 	if err != nil {
-		return TurnInfo{}, err
+		return TurnInfo{}, nil, err
 	}
 
 	run, turnCtx, err := m.claimActiveRun(sessionID)
 	if err != nil {
-		return TurnInfo{}, err
+		return TurnInfo{}, nil, err
 	}
 	if req.Sampling != nil {
 		cp := *req.Sampling
@@ -517,7 +528,7 @@ func (m *Manager) StartTurn(ctx context.Context, sessionID string, req TurnReque
 	userMsg, parts, err := m.persistUserTurn(ctx, sessionID, req)
 	if err != nil {
 		m.abortActiveRun(sessionID, run)
-		return TurnInfo{}, err
+		return TurnInfo{}, nil, err
 	}
 
 	maxSteps := 0
@@ -537,7 +548,7 @@ func (m *Manager) StartTurn(ctx context.Context, sessionID string, req TurnReque
 	m.wg.Go(func() {
 		m.executeTurn(turnCtx, run, req.Content, maxSteps)
 	})
-	return info, nil
+	return info, run, nil
 }
 
 func validateTurnRequest(req TurnRequest) error {
@@ -584,6 +595,10 @@ func (m *Manager) persistUserTurn(ctx context.Context, sessionID string, req Tur
 }
 
 func (m *Manager) claimActiveRun(sessionID string) (*activeRun, context.Context, error) {
+	return m.claimActiveRunWith(sessionID, nil)
+}
+
+func (m *Manager) claimActiveRunWith(sessionID string, configure func(*activeRun)) (*activeRun, context.Context, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -604,6 +619,9 @@ func (m *Manager) claimActiveRun(sessionID string) (*activeRun, context.Context,
 		done:      make(chan struct{}),
 		step:      1,
 		startedAt: m.nowFn().UTC(),
+	}
+	if configure != nil {
+		configure(run)
 	}
 	m.activeRuns[sessionID] = run
 	return run, turnCtx, nil
@@ -851,6 +869,16 @@ func (m *Manager) Subscribe(ctx context.Context, sessionID string, afterSeq *uin
 // SnapshotSeq returns the current head sequence number for sessionID.
 func (m *Manager) SnapshotSeq(sessionID string) uint64 {
 	return m.hub.SnapshotSeq(sessionID)
+}
+
+// SubscribeGlobal attaches an SSE subscriber to the daemon-wide EventHub ring.
+func (m *Manager) SubscribeGlobal(ctx context.Context, afterSeq *uint64) (<-chan Event, uint64, bool, func()) {
+	return m.hub.SubscribeGlobal(ctx, afterSeq)
+}
+
+// GlobalSnapshotSeq returns the latest head sequence number for the daemon-wide EventHub ring.
+func (m *Manager) GlobalSnapshotSeq() uint64 {
+	return m.hub.GlobalSnapshotSeq()
 }
 
 func (m *Manager) getLatchedEffort(sessionID, modelID, compID, configured string) string {

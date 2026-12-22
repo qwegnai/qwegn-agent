@@ -71,7 +71,12 @@ func (e *Evaluator) EvaluateBatch(ctx context.Context, reqs []EvalRequest) ([]Ev
 		settings: e.settings.Get(),
 		results:  make([]EvalResult, len(reqs)),
 	}
+	clampedReqs := make([]EvalRequest, len(reqs))
 	for i, req := range reqs {
+		mode := e.resolveEffectiveMode(state.settings, req.Mode)
+		req, mode = clampUnattendedRequest(req, mode)
+		req.Mode = mode
+		clampedReqs[i] = req
 		if err := e.classifyBatchItem(ctx, state, i, req); err != nil {
 			return nil, err
 		}
@@ -89,6 +94,9 @@ func (e *Evaluator) EvaluateBatch(ctx context.Context, reqs []EvalRequest) ([]Ev
 	}
 	resolvePendingExtMCP(e, ctx, state, decisionChecked, decisionLoaded)
 	e.resolvePendingShells(ctx, state, decisionChecked, decisionLoaded)
+	for i := range state.results {
+		state.results[i] = finalizeUnattendedDecision(clampedReqs[i], state.results[i])
+	}
 	return state.results, nil
 }
 
@@ -225,6 +233,10 @@ func (e *Evaluator) resolvePendingReadOnly(ctx context.Context, state *batchEval
 
 func resolvePendingExtMCP(e *Evaluator, ctx context.Context, state *batchEvalState, decisionChecked, decisionLoaded bool) {
 	for _, p := range state.extMCPPending {
+		if p.req.Unattended && p.req.Mutating {
+			state.results[p.index] = evaluateUnattendedExternalMCP(p.req)
+			continue
+		}
 		if decisionChecked && !decisionLoaded {
 			state.results[p.index] = externalMCPDecisionUnloadedResult(p.req.ToolName)
 			continue

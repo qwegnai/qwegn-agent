@@ -9,12 +9,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/qwegnai/qwegn-agent/internal/automation"
 	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/engine"
 	"github.com/qwegnai/qwegn-agent/internal/loop"
@@ -30,31 +33,34 @@ import (
 const (
 	defaultStandaloneListen = "127.0.0.1:8081"
 	handshakeReadTimeout    = 5 * time.Second
-	shutdownGraceTimeout    = 5 * time.Second
+	shutdownGraceTimeout    = 10 * time.Second
+	minSoftNofileLimit      = 4096
 	gcInterval              = time.Hour
 	blobGCGrace             = 60 * time.Second
 )
 
 // Compile-time interface assertions for all wired collaborators.
 var (
-	_ policy.SettingsProvider   = (*config.Manager)(nil)
-	_ policy.GuardClient        = (*engine.Client)(nil)
-	_ tools.BlobStore           = (*store.Store)(nil)
-	_ tools.PlanStore           = (*store.Store)(nil)
-	_ tools.MCPCaller           = (*mcp.Client)(nil)
-	_ tools.MCPSearcher         = (*mcp.Registry)(nil)
-	_ tools.ScreenClient        = (*engine.Client)(nil)
-	_ loop.SessionStore         = (*store.Store)(nil)
-	_ loop.EngineClient         = (*engine.Client)(nil)
-	_ loop.PolicyEvaluator      = (*policy.Evaluator)(nil)
-	_ loop.ToolExecutor         = (*tools.Registry)(nil)
-	_ server.SessionStore       = (*store.Store)(nil)
-	_ server.ProjectStore       = (*store.Store)(nil)
-	_ server.LoopController     = (*loop.Manager)(nil)
-	_ server.SettingsController = (*config.Manager)(nil)
-	_ server.EngineHealthClient = (*engine.Client)(nil)
-	_ server.MCPHealthProbe     = (*mcp.Registry)(nil)
-	_ server.MCPCatalog         = (*mcp.Registry)(nil)
+	_ policy.SettingsProvider     = (*config.Manager)(nil)
+	_ policy.GuardClient          = (*engine.Client)(nil)
+	_ tools.BlobStore             = (*store.Store)(nil)
+	_ tools.PlanStore             = (*store.Store)(nil)
+	_ tools.MCPCaller             = (*mcp.Client)(nil)
+	_ tools.MCPSearcher           = (*mcp.Registry)(nil)
+	_ tools.ScreenClient          = (*engine.Client)(nil)
+	_ loop.SessionStore           = (*store.Store)(nil)
+	_ loop.EngineClient           = (*engine.Client)(nil)
+	_ loop.PolicyEvaluator        = (*policy.Evaluator)(nil)
+	_ loop.ToolExecutor           = (*tools.Registry)(nil)
+	_ server.SessionStore         = (*store.Store)(nil)
+	_ server.ProjectStore         = (*store.Store)(nil)
+	_ server.LoopController       = (*loop.Manager)(nil)
+	_ server.SettingsController   = (*config.Manager)(nil)
+	_ server.EngineHealthClient   = (*engine.Client)(nil)
+	_ server.MCPHealthProbe       = (*mcp.Registry)(nil)
+	_ server.MCPCatalog           = (*mcp.Registry)(nil)
+	_ server.AutomationController = (*automation.Manager)(nil)
+	_ automation.ScreenerClient   = (*engine.Client)(nil)
 )
 
 type serveFlags struct {
@@ -190,6 +196,11 @@ func executeServe(ctx context.Context, opts serveFlags, bootstrap config.Bootstr
 	cancelServe()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), shutdownGraceTimeout)
 	defer shutCancel()
+	if rt.autoMgr != nil {
+		if err := rt.autoMgr.Shutdown(shutCtx); err != nil {
+			logger.Warn("automation shutdown warning", "err", err)
+		}
+	}
 	if err := rt.loopMgr.Shutdown(shutCtx); err != nil {
 		logger.Warn("loop shutdown warning", "err", err)
 	}
@@ -205,6 +216,7 @@ func executeServe(ctx context.Context, opts serveFlags, bootstrap config.Bootstr
 type runtimeHandles struct {
 	srv     *server.Server
 	loopMgr *loop.Manager
+	autoMgr *automation.Manager
 	store   *store.Store
 	cleanup func()
 }
@@ -216,17 +228,18 @@ func wireRuntime(
 	auth runtimeAuth,
 	logger *slog.Logger,
 ) (runtimeHandles, error) {
+	softNofile := ensureMinNofileLimit(minSoftNofileLimit, logger)
 	st, engClient, mcpClient, cleanup, err := openCoreDeps(ctx, opts.dataDir, cfgMgr, auth, logger)
 	if err != nil {
 		return runtimeHandles{}, err
 	}
 
-	srv, loopMgr, err := buildLoopAndServer(opts, cfgMgr, auth, st, engClient, mcpClient, logger)
+	srv, loopMgr, autoMgr, err := buildLoopAndServer(ctx, opts, cfgMgr, auth, st, engClient, mcpClient, softNofile, logger)
 	if err != nil {
 		cleanup()
 		return runtimeHandles{}, err
 	}
-	return runtimeHandles{srv: srv, loopMgr: loopMgr, store: st, cleanup: cleanup}, nil
+	return runtimeHandles{srv: srv, loopMgr: loopMgr, autoMgr: autoMgr, store: st, cleanup: cleanup}, nil
 }
 
 func openCoreDeps(
@@ -240,16 +253,12 @@ func openCoreDeps(
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("open store: %w", err)
 	}
-	if report, err := st.RecoverOnBoot(ctx); err != nil {
+	report, err := st.RecoverOnBoot(ctx)
+	if err != nil {
 		_ = st.Close()
 		return nil, nil, nil, nil, fmt.Errorf("boot recovery: %w", err)
-	} else if report.ResetSessions > 0 || report.CancelledToolRuns > 0 || report.ExpiredApprovals > 0 || report.ExpiredQuestions > 0 {
-		logger.Info("boot crash recovery complete",
-			"sessions_reset", report.ResetSessions,
-			"tool_runs_cancelled", report.CancelledToolRuns,
-			"approvals_expired", report.ExpiredApprovals,
-			"questions_expired", report.ExpiredQuestions)
 	}
+	logBootRecovery(logger, report)
 	_, _ = st.SweepUnreferencedBlobs(ctx, time.Now().UTC().Add(-blobGCGrace))
 	sweepExpiredScratchDirs(ctx, dataDir, cfgMgr.Get().Ergonomic.ScratchTTLDays, st, logger)
 
@@ -295,24 +304,26 @@ func openCoreDeps(
 }
 
 func buildLoopAndServer(
+	ctx context.Context,
 	opts serveFlags,
 	cfgMgr *config.Manager,
 	auth runtimeAuth,
 	st *store.Store,
 	engClient *engine.Client,
 	mcpReg *mcp.Registry,
+	softNofile int,
 	logger *slog.Logger,
-) (*server.Server, *loop.Manager, error) {
+) (*server.Server, *loop.Manager, *automation.Manager, error) {
 	runner, err := sandbox.NewSeatbeltRunner()
 	if err != nil {
-		return nil, nil, fmt.Errorf("seatbelt runner: %w", err)
+		return nil, nil, nil, fmt.Errorf("seatbelt runner: %w", err)
 	}
 	eval, err := policy.NewEvaluator(cfgMgr, engClient, policy.WithDecisionStatus(engClient), policy.WithDecisionClient(engClient))
 	if err != nil {
-		return nil, nil, fmt.Errorf("policy evaluator: %w", err)
+		return nil, nil, nil, fmt.Errorf("policy evaluator: %w", err)
 	}
 	broker := policy.NewApprovalBroker(time.Duration(cfgMgr.Get().Locked.ApprovalTTLSeconds) * time.Second)
-	skillCatalog := config.NewSkillCatalog()
+	skillCatalog := config.NewSkillCatalog(config.WithBuiltinSkills())
 	reg, err := tools.NewRegistry(tools.RegistryDeps{
 		Runner:    runner,
 		Blobs:     st,
@@ -323,10 +334,11 @@ func buildLoopAndServer(
 		Skills:    skillCatalog,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("tools registry: %w", err)
+		return nil, nil, nil, fmt.Errorf("tools registry: %w", err)
 	}
 
 	realHome, _ := os.UserHomeDir()
+	agentDataDir := resolveAgentDataDir(opts.dataDir)
 	procMgr := sandbox.NewProcessManager(runner)
 	hub := loop.NewEventHub(loop.DefaultEventRingCapacity)
 	loopMgr, err := loop.NewManager(loop.Deps{
@@ -340,12 +352,33 @@ func buildLoopAndServer(
 		Skills:       skillCatalog,
 		Hub:          hub,
 		DataDir:      opts.dataDir,
-		AgentDataDir: resolveAgentDataDir(opts.dataDir),
+		AgentDataDir: agentDataDir,
 		RealHomeDir:  realHome,
 		Logger:       logger,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("loop manager: %w", err)
+		return nil, nil, nil, fmt.Errorf("loop manager: %w", err)
+	}
+
+	autoMgr, err := automation.NewManager(automation.Deps{
+		Store:           st,
+		Settings:        cfgMgr,
+		Loop:            loopMgr,
+		Hub:             hub,
+		Runner:          runner,
+		Screener:        engClient,
+		DataDir:         opts.dataDir,
+		AgentDataDir:    agentDataDir,
+		RealHomeDir:     realHome,
+		SoftNofileLimit: softNofile,
+		Logger:          logger,
+	})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("automation manager: %w", err)
+	}
+	loopMgr.SetAutomationHandler(autoMgr.HandleManageAutomation)
+	if err := autoMgr.Start(ctx); err != nil {
+		return nil, nil, nil, fmt.Errorf("automation start: %w", err)
 	}
 
 	srv, err := server.New(server.Deps{
@@ -357,18 +390,21 @@ func buildLoopAndServer(
 		Engine:       engClient,
 		MCPProbe:     mcpReg,
 		MCPCatalog:   mcpReg,
-		MCPConfigDir: resolveAgentDataDir(opts.dataDir),
+		MCPConfigDir: agentDataDir,
 		Skills:       skillCatalog,
 		UI:           ui.Handler(),
 		DataDir:      opts.dataDir,
 		HomeDir:      realHome,
 		Version:      version,
 		Logger:       logger,
-	})
+	}, server.WithAutomations(autoMgr))
 	if err != nil {
-		return nil, nil, fmt.Errorf("http server: %w", err)
+		shutCtx, cancel := context.WithTimeout(context.Background(), shutdownGraceTimeout)
+		defer cancel()
+		_ = autoMgr.Shutdown(shutCtx)
+		return nil, nil, nil, fmt.Errorf("http server: %w", err)
 	}
-	return srv, loopMgr, nil
+	return srv, loopMgr, autoMgr, nil
 }
 
 func resolveRuntimeAuth(opts serveFlags, bootstrap config.BootstrapConfig, settings config.Settings) (runtimeAuth, error) {
@@ -591,6 +627,11 @@ func checkManagedWorkspaceStore(ctx context.Context, id string, cutoff time.Time
 
 	proj, err := st.GetProject(ctx, id)
 	if err == nil {
+		if proj.WorkspacePath != "" {
+			if active, aErr := st.HasActiveAutomationsForWorkspace(ctx, proj.WorkspacePath); aErr == nil && active {
+				return false, true
+			}
+		}
 		return proj.UpdatedAt.Before(cutoff), true
 	}
 	if !errors.Is(err, store.ErrNotFound) {
@@ -618,6 +659,9 @@ func shouldSweepProjectEntry(ctx context.Context, entry os.DirEntry, cutoff time
 
 func shouldSweepScratchEntry(ctx context.Context, entry os.DirEntry, cutoff time.Time, st *store.Store) bool {
 	if st != nil {
+		if reuse, rErr := st.IsAutomationReuseSession(ctx, entry.Name()); rErr == nil && reuse {
+			return false
+		}
 		sess, err := st.GetSession(ctx, entry.Name())
 		if err == nil {
 			if sess.Status == store.SessionRunning || sess.Status == store.SessionAwaitingApproval {
@@ -634,6 +678,49 @@ func shouldSweepScratchEntry(ctx context.Context, entry os.DirEntry, cutoff time
 		return false
 	}
 	return info.ModTime().Before(cutoff)
+}
+
+func ensureMinNofileLimit(minCur uint64, logger *slog.Logger) int {
+	var rlim syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rlim); err != nil {
+		logger.Warn("getrlimit RLIMIT_NOFILE failed", "err", err)
+		return clampUint64ToInt(minCur)
+	}
+	if rlim.Cur < minCur {
+		target := minCur
+		if rlim.Max > 0 && target > rlim.Max {
+			target = rlim.Max
+		}
+		updated := rlim
+		updated.Cur = target
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &updated); err != nil {
+			logger.Warn("setrlimit RLIMIT_NOFILE raise failed", "cur", rlim.Cur, "target", target, "err", err)
+			return clampUint64ToInt(rlim.Cur)
+		}
+		return clampUint64ToInt(target)
+	}
+	return clampUint64ToInt(rlim.Cur)
+}
+
+func clampUint64ToInt(v uint64) int {
+	if v > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(v)
+}
+
+func logBootRecovery(logger *slog.Logger, report store.RecoveryReport) {
+	if report.ResetSessions == 0 && report.CancelledToolRuns == 0 && report.ExpiredApprovals == 0 &&
+		report.ExpiredQuestions == 0 && report.CancelledAutomationRuns == 0 && report.FailedAutomationSteps == 0 {
+		return
+	}
+	logger.Info("boot crash recovery complete",
+		"sessions_reset", report.ResetSessions,
+		"tool_runs_cancelled", report.CancelledToolRuns,
+		"approvals_expired", report.ExpiredApprovals,
+		"questions_expired", report.ExpiredQuestions,
+		"automation_runs_cancelled", report.CancelledAutomationRuns,
+		"automation_steps_failed", report.FailedAutomationSteps)
 }
 
 func resolveAgentDataDir(dataDir string) string {

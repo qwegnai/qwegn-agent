@@ -1,0 +1,55 @@
+# 07 — Background Automations & Triggers
+
+## 1. Overview & Architecture
+
+`qwegn-agent` implements macOS-native background automations in the daemon-owned `internal/automation` (L4.5) package, keeping all scheduling, `fsnotify`/`kqueue` watches, HMAC-authenticated local webhooks, unattended Seatbelt enforcement, and dry-run permission harvesting independent of browser tabs.
+
+### Dependencies (Scoped Strictly to `internal/automation`)
+- `github.com/expr-lang/expr` (`expr`, `expr/ast`, `expr/vm`) — DoS-hardened boolean filter expressions.
+- `github.com/fsnotify/fsnotify` — single shared `kqueue` watcher with directory refcounting.
+- `github.com/robfig/cron/v3` — standard 5-field cron parsing with IANA timezones.
+
+## 2. Schema v6 (`state.db`)
+
+Schema v6 adds:
+- `sessions.origin` (`'interactive' | 'automation'`, default `'interactive'`). `GET /v1/agent/sessions` filters to `origin = 'interactive'` unless `?include_automations=true`.
+- `automations`: definition, trigger config, `policy_mode` (`'read-only' | 'sandbox-auto'`), `execution_scope` (`'sandbox'`), `preflight_script`, `no_agent`, `checkpoint_git`, `allow_unscreened_webhook`, `webhook_slug`, `webhook_secret_gen`, `spec_sha256`, `consecutive_failures`, `auto_paused_reason`, and soft-delete `deleted_at`.
+- `automation_grants`: two-tier permission grants (`status`: `'active' | 'candidate'`, `harvested_from`: `'dry_run_session' | 'dry_run_once' | 'user_manual'`).
+- `scheduler_jobs`: durable next-run scheduling state (`grace_ms`, `misfire_policy`: `'run_once' | 'skip'`, `state`: `'active' | 'paused' | 'completed' | 'expired'`).
+- `automation_runs`: queued/running/terminal run ledger with `UNIQUE` duplicate-trigger protection and hourly event rate limits.
+- `automation_steps`: 4-step pipeline records (`git_checkpoint`, `preflight`, `agent_turn`, `notify`) with `output_blob_sha256` protected from blob GC.
+
+## 3. Guided Authoring & Post-Prefix Tool
+
+- Built-in skill `builtin://automation/SKILL.md` (`config.WithBuiltinSkills()`) guides users via `ask_user` cards.
+- Post-prefix tool `manage_automation` (registered outside the frozen 8-tool Radix KV prefix) exposes `validate`, `create`, `update_draft`, `list`, and `get` only. It never exposes `enable` or synchronous `dry_run`, is disabled in unattended runs, and blocks `update_draft` when an automation is enabled.
+- All created/edited automations save **disabled**. Editing executable fields auto-disables the automation and recomputes `spec_sha256`.
+
+## 4. Dry-Run Permission Harvesting & Human Enable
+
+- `POST /v1/agent/automations/{id}/dry-run` opens an interactive `ModeAsk` session (`origin = 'automation'`).
+- On completion, `HarvestDryRunGrants` persists:
+  - `approved_session` (`session_allow_rules`) -> `active` grants.
+  - `approved_once` approvals -> `candidate` grants (1-click promotion via `/grants/{grant_id}/promote`).
+  - Blank patterns, wildcards, bare `call_mcp_tool`, and persistence vectors are rejected by `policy.SanitizeHarvestedPattern`.
+- `POST /v1/agent/automations/{id}/enable` requires TOCTOU `expected_spec_sha256` matching the persisted hash (`409 CONFLICT` on mismatch).
+
+## 5. Unattended Sandbox Seal & Concurrency
+
+- `EvalRequest.Unattended = true` forces `ExecutionScope = sandbox`, clamps mode to `ModeReadOnly` or `ModeSandboxAuto`, ignores global `sandbox_enabled: false`, denies outside-workspace file access (`UNATTENDED_HOST_ACCESS_DENIED`), requires explicit per-tool `call_mcp_tool:<server>/<tool>` grants for mutating external MCP calls, and converts every `DecisionAsk` to `DecisionDeny` (`UNATTENDED_PERMISSION_REQUIRED`) in both `Evaluate` and `EvaluateBatch`.
+- Subagents inherit parent `unattended`, `autopilot`, and `grants`.
+- `ask_user` fast-fails with `UNATTENDED_NO_USER_PRESENT`.
+- Ergonomic setting `max_concurrent_automations` defaults to `1` (`1..8`). Background workers yield while any interactive session turn is active (`HasInteractiveActiveRun()`) and auto-pause an automation after 3 consecutive failures.
+
+## 6. Triggers, Webhooks & Security
+
+- **Scheduler:** 20s wall-clock ticker + `POST /v1/agent/system/wake` (`low_power` flag updates battery-aware scheduling).
+- **`fs_watch`:** `os.Lstat` walk (never follows directory symlinks), mandatory auto-ignores (`.git`, `.qwg`, `node_modules`, `out`, `vendor`, `dist`, `.DS_Store`, `*.tmp`, `*.swp`, `*~`), max `128` dirs/automation, global cap `min(256, max(64, softNofile/4))`, `750ms` debounce, active run suppression + `5s` post-run cooldown.
+- **Safe `expr`:** `len <= 512`, `..` range operator banned, `expr.DisableAllBuiltins()`, `expr.MaxNodes(64)`, `expr.AsBool()`, registered O(N) scalar helpers (`hasPrefix`, `hasSuffix`, `contains`, `lower`, `upper`, `trim`, `strLen`, `matchesGlob`).
+- **Webhooks (`POST /v1/agent/webhooks/{slug}`):** strict pre-mux route check (`p == path.Clean(p)`, single segment) preserves loopback Host checks, exempts Bearer/Origin/strict-JSON CT, verifies HMAC-SHA256 derived from `0o600` `<dataDir>/webhook_master.key` + `(automation_id, webhook_secret_gen)` (`±300s` skew), charges replay cache and `10 req/min` rate limit **only after** HMAC succeeds, screens `12_000`-rune chunks fail-closed via `RerankScreen` (unless `allow_unscreened_webhook = true`), and escapes `</untrusted_trigger_payload`.
+
+## 7. Global SSE (`/v1/agent/events`) & WebUI
+
+- `EventHub` maintains a dedicated `globalRing` (`SubscribeGlobal` / `GlobalSnapshotSeq`), omitting `session_id` when empty so payload `session_id` fields are preserved.
+- Separate quota `defaultMaxGlobalSSEConns = 8` with `429 Retry-After`.
+- Embedded WebUI opens `/v1/agent/events` on-demand (while the Automations drawer is open or a run is active) and piggybacks summary refreshes onto the 15s health poll.

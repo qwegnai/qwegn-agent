@@ -26,6 +26,9 @@ const HostModeScopeDecisionLabel = "host_scope_check"
 // both the per-session execution_scope param and the deprecated global
 // ergonomic.sandbox_enabled=false alias.
 func hostScopeRequested(req EvalRequest, settings config.Settings) bool {
+	if req.Unattended {
+		return false
+	}
 	if req.ExecutionScope.IsHost() {
 		return true
 	}
@@ -74,6 +77,7 @@ type EvalRequest struct {
 	TargetURL          string // Target URL for web_fetch / download_file.
 	SessionWebEnabled  bool   // True when active session has web tools enabled.
 	Autopilot          bool   // True when Autopilot/Goal execution posture is active.
+	Unattended         bool   // True for background automation runs (Seatbelt-only, fail-closed on ask).
 	PlanMode           bool   // True when read-only Plan Mode is active.
 	VaultWorkspacePath string // Target workspace path for qwg_vault_mount.
 	SessionAllowRules  []string
@@ -159,6 +163,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 		mode = settings.Ergonomic.DefaultApprovalMode
 	}
 	mode = resolveModeWithLocks(mode, settings)
+	req, mode = clampUnattendedRequest(req, mode)
 
 	// Host Mode boundary crossings are screened before the read-only-tool fast path so
 	// outside-workspace reads and writes always pass the Decision Sidecar. Plan/Read-Only
@@ -166,29 +171,31 @@ func (e *Evaluator) Evaluate(ctx context.Context, req EvalRequest) (EvalResult, 
 	// remain its floor.
 	if mode != config.ModeReadOnly {
 		if res, handled := e.screenExternalFileTool(ctx, settings, req); handled {
-			return res, nil
+			return finalizeUnattendedDecision(req, res), nil
 		}
 	}
 
 	if res, handled := evaluatePreModeReadOnly(mode, settings, req); handled {
-		return res, nil
+		return finalizeUnattendedDecision(req, res), nil
 	}
 
 	if mode == config.ModeReadOnly {
-		return e.evaluateReadOnlyMode(ctx, settings, req, false, false)
+		res, err := e.evaluateReadOnlyMode(ctx, settings, req, false, false)
+		return finalizeUnattendedDecision(req, res), err
 	}
 
 	switch req.ToolName {
 	case "edit_file":
-		return e.evaluateEditFile(mode, settings, req), nil
+		return finalizeUnattendedDecision(req, e.evaluateEditFile(mode, settings, req)), nil
 	case "download_file":
-		return evaluateDownloadFile(mode, settings, req), nil
+		return finalizeUnattendedDecision(req, evaluateDownloadFile(mode, settings, req)), nil
 	case "qwg_vault_mount":
-		return e.evaluateVaultMount(mode, settings, req), nil
+		return finalizeUnattendedDecision(req, e.evaluateVaultMount(mode, settings, req)), nil
 	case "run_shell":
-		return e.evaluateRunShell(ctx, mode, settings, req)
+		res, err := e.evaluateRunShell(ctx, mode, settings, req)
+		return finalizeUnattendedDecision(req, res), err
 	default:
-		return e.evaluateOtherTool(ctx, mode, settings, req), nil
+		return finalizeUnattendedDecision(req, e.evaluateOtherTool(ctx, mode, settings, req)), nil
 	}
 }
 
@@ -212,6 +219,14 @@ func (e *Evaluator) screenExternalFileTool(ctx context.Context, settings config.
 	}
 	if classifyFileTargetScope(req) != fileTargetExternal {
 		return EvalResult{}, false
+	}
+	if req.Unattended {
+		return EvalResult{
+			Decision:     DecisionDeny,
+			Reason:       "outside-workspace file access is denied inside unattended automation runs",
+			ErrorCode:    ErrCodeUnattendedHostDenied,
+			GuardVerdict: "deny",
+		}, true
 	}
 	if hostDiskBlocked(req, settings) {
 		return EvalResult{
@@ -248,6 +263,9 @@ func (e *Evaluator) hostScreenRailFor(actionKind string, sensitive bool) float64
 }
 
 func evaluatePreModeReadOnly(mode config.ApprovalMode, settings config.Settings, req EvalRequest) (EvalResult, bool) {
+	if req.ToolName == "manage_automation" {
+		return evaluateManageAutomation(mode, settings, req), true
+	}
 	if req.ToolName == "manage_process" {
 		if mode != config.ModeReadOnly || isManageProcessReadOnly(req.ArgsJSON) {
 			return EvalResult{
@@ -413,6 +431,9 @@ func (e *Evaluator) evaluateOtherTool(ctx context.Context, mode config.ApprovalM
 		return res
 	}
 	if isExternalMCPTool(req.ToolName) {
+		if req.Unattended && req.Mutating {
+			return evaluateUnattendedExternalMCP(req)
+		}
 		if e.decisionStatus != nil && !e.isDecisionLoaded(ctx) {
 			return externalMCPDecisionUnloadedResult(req.ToolName)
 		}
@@ -421,6 +442,24 @@ func (e *Evaluator) evaluateOtherTool(ctx context.Context, mode config.ApprovalM
 		}
 	}
 	return finishOtherMutatingTool(mode, req)
+}
+
+func evaluateUnattendedExternalMCP(req EvalRequest) EvalResult {
+	pattern := scopedMCPAllowPattern(req.ToolName, req.ArgsJSON)
+	if pattern != "" && matchesAnyPattern(pattern, req.SessionAllowRules) {
+		return EvalResult{
+			Decision:     DecisionAllow,
+			Reason:       fmt.Sprintf("matched explicit automation grant %q", pattern),
+			GuardVerdict: "skipped",
+		}
+	}
+	return EvalResult{
+		Decision:          DecisionAsk,
+		Reason:            fmt.Sprintf("mutating external MCP tool %q requires an explicit per-tool grant", req.ToolName),
+		CanApproveSession: pattern != "",
+		AllowPattern:      pattern,
+		GuardVerdict:      "skipped",
+	}
 }
 
 // screenExternalMCPCall sends a mutating external MCP invocation through the Decision
@@ -490,14 +529,15 @@ func finishOtherMutatingTool(mode config.ApprovalMode, req EvalRequest) EvalResu
 	if mode == config.ModeAuto {
 		return EvalResult{Decision: DecisionAllow, Reason: "auto mode", GuardVerdict: "skipped"}
 	}
-	if matchesAnyPattern(req.ToolName, req.SessionAllowRules) {
+	pattern := scopedMCPAllowPattern(req.ToolName, req.ArgsJSON)
+	if pattern != "" && matchesAnyPattern(pattern, req.SessionAllowRules) {
 		return EvalResult{Decision: DecisionAllow, Reason: "matched session allow rule", GuardVerdict: "skipped"}
 	}
 	return EvalResult{
 		Decision:          DecisionAsk,
 		Reason:            fmt.Sprintf("mutating tool %q requires user approval", req.ToolName),
-		CanApproveSession: true,
-		AllowPattern:      req.ToolName,
+		CanApproveSession: pattern != "",
+		AllowPattern:      pattern,
 		GuardVerdict:      "skipped",
 	}
 }

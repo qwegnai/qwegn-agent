@@ -26,6 +26,9 @@ const (
 	DefaultCompactionThresholdRatio       = 0.75
 	DefaultToolTimeoutSeconds             = 60
 	DefaultScratchTTLDays                 = 7
+	DefaultMaxConcurrentAutomations       = 1
+	MinConcurrentAutomations              = 1
+	MaxAllowedConcurrentAutomations       = 8
 	DefaultReasoningEffort                = "inherit"
 	DefaultEngineURL                      = "http://127.0.0.1:8080"
 	DefaultApprovalTTLSeconds             = 300
@@ -90,6 +93,7 @@ type ErgonomicSettings struct {
 	CompactionThresholdRatio float64           `json:"compaction_threshold_ratio"`
 	ToolTimeoutSeconds       int               `json:"tool_timeout_seconds"`
 	ScratchTTLDays           int               `json:"scratch_ttl_days"`
+	MaxConcurrentAutomations int               `json:"max_concurrent_automations"`
 	DefaultSystemPrompt      string            `json:"default_system_prompt"`
 	DefaultReasoningEffort   string            `json:"default_reasoning_effort"`
 	DefaultTemperature       *float64          `json:"default_temperature"`
@@ -205,6 +209,7 @@ type SettingsPatch struct {
 	CompactionThresholdRatio *float64          `json:"compaction_threshold_ratio,omitempty"`
 	ToolTimeoutSeconds       *int              `json:"tool_timeout_seconds,omitempty"`
 	ScratchTTLDays           *int              `json:"scratch_ttl_days,omitempty"`
+	MaxConcurrentAutomations *int              `json:"max_concurrent_automations,omitempty"`
 	DefaultSystemPrompt      *string           `json:"default_system_prompt,omitempty"`
 	DefaultReasoningEffort   *string           `json:"default_reasoning_effort,omitempty"`
 	DefaultTemperature       Optional[float64] `json:"default_temperature"`
@@ -256,6 +261,7 @@ func DefaultSettings(settingsPath string) Settings {
 			CompactionThresholdRatio: DefaultCompactionThresholdRatio,
 			ToolTimeoutSeconds:       DefaultToolTimeoutSeconds,
 			ScratchTTLDays:           DefaultScratchTTLDays,
+			MaxConcurrentAutomations: DefaultMaxConcurrentAutomations,
 			DefaultSystemPrompt:      "",
 			DefaultReasoningEffort:   DefaultReasoningEffort,
 			DefaultTemperature:       nil,
@@ -401,11 +407,18 @@ func validateErgonomicLimits(e ErgonomicSettings) error {
 	if math.IsNaN(e.CompactionThresholdRatio) || e.CompactionThresholdRatio < 0.50 || e.CompactionThresholdRatio > 0.90 {
 		return fmt.Errorf("%w: compaction_threshold_ratio must be 0.50..0.90", ErrInvalidSetting)
 	}
+	return validateErgonomicRuntimeLimits(e)
+}
+
+func validateErgonomicRuntimeLimits(e ErgonomicSettings) error {
 	if e.ToolTimeoutSeconds < 5 || e.ToolTimeoutSeconds > 600 {
 		return fmt.Errorf("%w: tool_timeout_seconds must be 5..600", ErrInvalidSetting)
 	}
 	if e.ScratchTTLDays < 1 || e.ScratchTTLDays > 90 {
 		return fmt.Errorf("%w: scratch_ttl_days must be 1..90", ErrInvalidSetting)
+	}
+	if e.MaxConcurrentAutomations < MinConcurrentAutomations || e.MaxConcurrentAutomations > MaxAllowedConcurrentAutomations {
+		return fmt.Errorf("%w: max_concurrent_automations must be %d..%d", ErrInvalidSetting, MinConcurrentAutomations, MaxAllowedConcurrentAutomations)
 	}
 	return nil
 }

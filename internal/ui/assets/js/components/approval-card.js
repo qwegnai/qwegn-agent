@@ -50,6 +50,13 @@ export function renderApprovalCard(approval, ctx) {
     isPending ? " Approval Required · " : " Approval · ",
     h("code", { className: "mono", text: approval.tool_name || "tool" })
   );
+  const isAutoDryRun = ctx?.store?.getState?.().activeSession?.origin === "automation";
+  const dryRunNoteEl = isAutoDryRun && isPending
+    ? h("p", {
+        className: "agent-auto-menu-sub",
+        text: "Dry-run: Approve Session saves an active automation grant; Approve Once records a 1-click candidate grant.",
+      })
+    : null;
 
   const verdict = approval.guard_verdict || "skipped";
   const hasConf = typeof approval.guard_confidence === "number" && Number.isFinite(approval.guard_confidence);
@@ -239,6 +246,7 @@ export function renderApprovalCard(approval, ctx) {
       dataset: { approvalId: approval.id, toolRunId: approval.tool_run_id || "" },
     },
     h("div", { className: "agent-approval-head" }, headingEl, timerEl),
+    dryRunNoteEl,
     riskEl,
     h("div", { className: "agent-guard-row" }, guardBadges),
     payloadEl,

@@ -27,7 +27,7 @@
 - Keep agent settings independent in `~/.qwg/agent/settings.json` (`0o600`, ergonomic vs disk-locked split). Never couple agent knobs into `qwegine`'s `QWKnobRegistry`.
 - Keep Qwegn Vault strictly via stateless `POST /mcp` (`405`-safe on `GET`/`DELETE`) with the frozen 8-tool prefix (4 built-in Go tools + 4 curated Qwegn MCP tools) so Qwegn Radix KV prefixes never invalidate mid-session.
 - Store sessions in daemon-owned zero-CGO SQLite (`state.db`, `umask 0077`, single writer) with global `sha256` `blobs` (protected by `blobMu` across `PutBlob` and GC) rather than browser `localStorage`.
-- Pin Go `1.27` (`CGO_ENABLED=0`) and keep `go.mod` limited to the 4 allowlisted direct dependencies enforced by `./scripts/check_dag.sh`.
+- Pin Go `1.27` (`CGO_ENABLED=0`) and keep `go.mod` limited to the 7 allowlisted direct dependencies enforced by `./scripts/check_dag.sh` (3 automation deps — `expr`, `fsnotify`, `robfig/cron/v3` — scoped strictly to `internal/automation`).
 
 ## Live `qwegine` Wire Parity Invariants
 - Send explicit `Content-Length` (`[]byte` + `bytes.NewReader`, zero `Transfer-Encoding: chunked`) on every Go request to `qwg serve`; `QWHttpIncrementalParser` rejects chunked requests with `501`.
@@ -59,3 +59,8 @@
 ## External Stdio MCP & Workspace Path Invariants
 - Enrich `PATH` lookup and child `cmd.Env` strictly inside `internal/mcp/stdio.go` for user-configured external stdio MCPs (never weakening Seatbelt `sandboxPATH` or `baselineSBPLHeader`). Decouple stdio startup (`45s` single-flight async probe, `1.5s` short sync wait returning `connecting`) from 15s UI polls so slow `npx`/`uvx`/`go run` servers are never SIGKILLed mid-startup; use `os.Pipe()` + a single `cmd.Wait()` goroutine for `IsAlive()` (never racing `cmd.Wait()` against `StdoutPipe()`) and retain a bounded `stderr` tail for diagnostics.
 - Scope `.qwg` shell red-lines to home directories (`~/.qwg`, `$HOME/.qwg`, `/users/<user>/.qwg`, `<realHomeDir>/.qwg`) rather than bare `.qwg/` so workspace-local `./.qwg/` exclusions succeed. Normalize workspace-confined absolute paths via `sandbox.NormalizeWorkspacePath` before `os.Root` checks, default `""`/`"."`/`"/"` Vault `workspace_path` to `WorkspaceRoot`, and retry confined `root.RemoveAll` after `os.Root`-scoped `Chmod` (skipping symlinks) on `ErrPermission` (e.g., `gomodcache`).
+
+## Background Automations Invariants (Spec 07)
+- Keep `internal/automation` (L4.5) owning scheduling, `.git`-safe `os.Lstat` `fs_watch` (`<= 128` dirs/auto, global cap `min(256, max(64, softNofile/4))`, `750ms` debounce, active suppression + `5s` cooldown), DoS-hardened `expr` filters (`len <= 512`, no `..`, builtins disabled, `MaxNodes(64)`), derived webhook HMAC verification (charging replay/rate limit **only after** HMAC succeeds), fail-closed multi-chunk `RerankScreen`, and dynamic `1..8` concurrency yielding to interactive turns.
+- Keep `manage_automation` post-prefix (`validate|create|update_draft|list|get` only; always saved disabled; disabled in unattended runs; blocks `update_draft` when enabled) and require TOCTOU `expected_spec_sha256` on human-only `/enable`.
+- Keep `EvalRequest.Unattended = true` sealed to Seatbelt (`sandbox_enabled: false` ignored, external files denied, mutating external MCP requires per-tool `call_mcp_tool:<server>/<tool>` grant, every `DecisionAsk` -> `DecisionDeny` in both `Evaluate` and `EvaluateBatch`, inherited by subagents).

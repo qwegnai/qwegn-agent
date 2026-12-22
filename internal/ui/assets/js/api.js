@@ -4,6 +4,7 @@
  * X-Request-ID / X-Session-ID headers are handled explicitly.
  */
 
+import { createAutomationApiMethods } from "./api-automations.js";
 import { createCatalogApiMethods } from "./api-catalog.js";
 import { isValidSha256, makeClientId } from "./dom.js";
 
@@ -113,6 +114,7 @@ export function createAgentApi(bridge = null) {
     qs.set("limit", String(params.limit || 50));
     if (params.cursor) qs.set("cursor", params.cursor);
     if (params.q) qs.set("q", params.q);
+    if (params.includeAutomations) qs.set("include_automations", "true");
     return requestJson("GET", `/v1/agent/sessions?${qs.toString()}`);
   }
 
@@ -454,6 +456,7 @@ export function createAgentApi(bridge = null) {
     patchSettings,
     validateWorkspace,
     ...createCatalogApiMethods(requestJson),
+    ...createAutomationApiMethods(requestJson, urlFor),
     listSessions,
     createSession,
     importSessions,

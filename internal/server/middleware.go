@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 
@@ -85,6 +86,14 @@ func (s *Server) wrapMiddleware(next http.Handler) http.Handler {
 		}()
 
 		if !s.checkLoopbackPeer(w, r) {
+			return
+		}
+		webhook := isWebhookRoute(r)
+		if webhook {
+			if !s.checkWebhookHostAndContentType(w, r) {
+				return
+			}
+			next.ServeHTTP(w, r)
 			return
 		}
 		if !s.checkOriginAndFetchSite(w, r) {
@@ -225,11 +234,59 @@ func checkMutationContentType(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+func isWebhookRoute(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	p := r.URL.Path
+	if p != path.Clean(p) {
+		return false
+	}
+	slug, ok := strings.CutPrefix(p, "/v1/agent/webhooks/")
+	return ok && slug != "" && !strings.Contains(slug, "/")
+}
+
+func (s *Server) checkWebhookHostAndContentType(w http.ResponseWriter, r *http.Request) bool {
+	if s.listen.Mode == ListenLoopbackTCP && r.Host != "" && !isLoopbackHostHeader(r.Host) {
+		writeAPIError(w, r, http.StatusForbidden, "permission_error", "ORIGIN_FORBIDDEN", "Host header must target a loopback interface.", nil)
+		return false
+	}
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		if r.ContentLength == 0 {
+			return true
+		}
+		writeAPIError(w, r, http.StatusUnsupportedMediaType, "invalid_request_error", "UNSUPPORTED_MEDIA_TYPE", "Unsupported webhook Content-Type.", nil)
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		writeAPIError(w, r, http.StatusUnsupportedMediaType, "invalid_request_error", "UNSUPPORTED_MEDIA_TYPE", "Invalid webhook Content-Type.", nil)
+		return false
+	}
+	mt := strings.ToLower(mediaType)
+	if mt == "application/json" ||
+		(strings.HasPrefix(mt, "application/") && strings.HasSuffix(mt, "+json")) ||
+		mt == "text/plain" ||
+		mt == "application/x-www-form-urlencoded" {
+		return true
+	}
+	writeAPIError(w, r, http.StatusUnsupportedMediaType, "invalid_request_error", "UNSUPPORTED_MEDIA_TYPE", "Unsupported webhook Content-Type.", nil)
+	return false
+}
+
 func isBodyOptionalRoute(p string) bool {
 	return strings.HasSuffix(p, "/stop") ||
 		strings.HasSuffix(p, "/continue") ||
 		strings.HasSuffix(p, "/compact") ||
-		strings.HasSuffix(p, "/undo")
+		strings.HasSuffix(p, "/undo") ||
+		strings.HasSuffix(p, "/system/wake") ||
+		strings.HasSuffix(p, "/enable") ||
+		strings.HasSuffix(p, "/disable") ||
+		strings.HasSuffix(p, "/dry-run") ||
+		strings.HasSuffix(p, "/run-now") ||
+		strings.HasSuffix(p, "/cancel") ||
+		strings.HasSuffix(p, "/rotate-secret")
 }
 
 func constantTimeEqualString(a, b string) bool {

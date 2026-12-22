@@ -177,6 +177,7 @@ WHERE created_at < ?
   AND NOT EXISTS (SELECT 1 FROM tool_runs WHERE output_blob_id = blobs.sha256)
   AND NOT EXISTS (SELECT 1 FROM tool_runs WHERE before_blob_id = blobs.sha256)
   AND NOT EXISTS (SELECT 1 FROM tool_runs WHERE after_blob_id = blobs.sha256)
+  AND NOT EXISTS (SELECT 1 FROM automation_steps WHERE output_blob_sha256 = blobs.sha256)
 RETURNING sha256`, cutoffMS)
 		if err != nil {
 			return fmt.Errorf("store: sweep blobs sql: %w", err)

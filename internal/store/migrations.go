@@ -337,40 +337,185 @@ func (s *Store) migrate(ctx context.Context) error {
 }
 
 func (s *Store) applyPendingMigrationsTx(ctx context.Context, tx *sql.Tx, version int) error {
-	if version == 0 {
-		if _, err := tx.ExecContext(ctx, schemaV1DDL); err != nil {
-			return fmt.Errorf("store: apply v1 schema: %w", err)
-		}
-		version = 1
+	steps := []struct {
+		from int
+		fn   func(context.Context, *sql.Tx) error
+	}{
+		{0, func(c context.Context, t *sql.Tx) error { return execMigrationDDL(c, t, "v1", schemaV1DDL) }},
+		{1, func(c context.Context, t *sql.Tx) error {
+			if err := execMigrationDDL(c, t, "v2", schemaV2DDL); err != nil {
+				return err
+			}
+			return s.migrateSessionsToProjectsTx(c, t)
+		}},
+		{2, func(c context.Context, t *sql.Tx) error { return execMigrationDDL(c, t, "v3", schemaV3DDL) }},
+		{3, func(c context.Context, t *sql.Tx) error {
+			if err := execMigrationDDL(c, t, "v4", schemaV4DDL); err != nil {
+				return err
+			}
+			return execMigrationDDL(c, t, "user_version=4", "PRAGMA user_version = 4")
+		}},
+		{4, applySchemaV5Tx},
+		{5, applySchemaV6Tx},
 	}
-	if version == 1 {
-		if _, err := tx.ExecContext(ctx, schemaV2DDL); err != nil {
-			return fmt.Errorf("store: apply v2 schema: %w", err)
+	for _, st := range steps {
+		if version == st.from {
+			if err := st.fn(ctx, tx); err != nil {
+				return err
+			}
+			version = st.from + 1
 		}
-		if err := s.migrateSessionsToProjectsTx(ctx, tx); err != nil {
-			return err
-		}
-		version = 2
 	}
-	if version == 2 {
-		if _, err := tx.ExecContext(ctx, schemaV3DDL); err != nil {
-			return fmt.Errorf("store: apply v3 schema: %w", err)
-		}
-		version = 3
+	return nil
+}
+
+func execMigrationDDL(ctx context.Context, tx *sql.Tx, label, ddl string) error {
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("store: apply %s schema: %w", label, err)
 	}
-	if version == 3 {
-		if _, err := tx.ExecContext(ctx, schemaV4DDL); err != nil {
-			return fmt.Errorf("store: apply v4 schema: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 4"); err != nil {
-			return fmt.Errorf("store: set user_version: %w", err)
-		}
-		version = 4
+	return nil
+}
+
+const schemaV6DDL = `
+ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'interactive' CHECK (origin IN ('interactive','automation'));
+
+CREATE TABLE automations (
+  id                       TEXT PRIMARY KEY,
+  name                     TEXT NOT NULL,
+  description              TEXT NOT NULL DEFAULT '',
+  enabled                  INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  project_id               TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  workspace_path           TEXT NOT NULL,
+  trigger_type             TEXT NOT NULL CHECK (trigger_type IN ('cron','interval','oneshot','fs_watch','webhook')),
+  trigger_config_json      TEXT NOT NULL CHECK (json_valid(trigger_config_json)),
+  prompt                   TEXT NOT NULL,
+  session_mode             TEXT NOT NULL DEFAULT 'ephemeral' CHECK (session_mode IN ('ephemeral','reuse')),
+  reuse_session_id         TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+  policy_mode              TEXT NOT NULL DEFAULT 'sandbox-auto' CHECK (policy_mode IN ('read-only','sandbox-auto')),
+  execution_scope          TEXT NOT NULL DEFAULT 'sandbox' CHECK (execution_scope IN ('sandbox')),
+  model_id                 TEXT,
+  reasoning_effort         TEXT,
+  preflight_script         TEXT NOT NULL DEFAULT '',
+  no_agent                 INTEGER NOT NULL DEFAULT 0 CHECK (no_agent IN (0, 1)),
+  checkpoint_git           INTEGER NOT NULL DEFAULT 0 CHECK (checkpoint_git IN (0, 1)),
+  allow_unscreened_webhook INTEGER NOT NULL DEFAULT 0 CHECK (allow_unscreened_webhook IN (0, 1)),
+  idle_timeout_sec         INTEGER NOT NULL DEFAULT 600 CHECK (idle_timeout_sec >= 0),
+  retention_runs           INTEGER NOT NULL DEFAULT 20 CHECK (retention_runs BETWEEN 1 AND 200),
+  max_runs_per_hour        INTEGER NOT NULL DEFAULT 12 CHECK (max_runs_per_hour BETWEEN 1 AND 120),
+  notify_policy            TEXT NOT NULL DEFAULT 'always' CHECK (notify_policy IN ('always','on_error','never')),
+  allow_on_battery         INTEGER NOT NULL DEFAULT 1 CHECK (allow_on_battery IN (0, 1)),
+  webhook_slug             TEXT,
+  webhook_secret_gen       INTEGER NOT NULL DEFAULT 0 CHECK (webhook_secret_gen >= 0),
+  spec_sha256              TEXT NOT NULL,
+  consecutive_failures     INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+  auto_paused_reason       TEXT,
+  revision                 INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+  created_at               INTEGER NOT NULL,
+  updated_at               INTEGER NOT NULL,
+  deleted_at               INTEGER
+);
+
+CREATE UNIQUE INDEX idx_automations_active_name
+  ON automations(name) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX idx_automations_webhook_slug
+  ON automations(webhook_slug) WHERE webhook_slug IS NOT NULL AND deleted_at IS NULL;
+CREATE INDEX idx_automations_workspace
+  ON automations(workspace_path) WHERE deleted_at IS NULL;
+
+CREATE TABLE automation_grants (
+  id             TEXT PRIMARY KEY,
+  automation_id  TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+  pattern        TEXT NOT NULL,
+  tool_name      TEXT NOT NULL,
+  blast_radius   TEXT NOT NULL,
+  status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','candidate')),
+  harvested_from TEXT NOT NULL CHECK (harvested_from IN ('dry_run_session','dry_run_once','user_manual')),
+  created_at     INTEGER NOT NULL,
+  UNIQUE(automation_id, pattern)
+);
+
+CREATE TABLE scheduler_jobs (
+  automation_id       TEXT PRIMARY KEY REFERENCES automations(id) ON DELETE CASCADE,
+  timezone            TEXT NOT NULL DEFAULT 'UTC',
+  schedule_spec       TEXT NOT NULL,
+  grace_ms            INTEGER NOT NULL DEFAULT 900000 CHECK (grace_ms >= 0),
+  misfire_policy      TEXT NOT NULL DEFAULT 'run_once' CHECK (misfire_policy IN ('skip','run_once')),
+  state               TEXT NOT NULL CHECK (state IN ('active','paused','completed','expired')),
+  next_run_at_ms      INTEGER,
+  last_scheduled_ms   INTEGER,
+  schedule_generation INTEGER NOT NULL DEFAULT 0,
+  CHECK (
+    (state = 'active' AND next_run_at_ms IS NOT NULL)
+    OR (state IN ('paused','completed','expired') AND next_run_at_ms IS NULL)
+  )
+);
+
+CREATE INDEX idx_scheduler_jobs_due
+  ON scheduler_jobs(next_run_at_ms) WHERE state = 'active';
+
+CREATE TABLE automation_runs (
+  id                   TEXT PRIMARY KEY,
+  automation_id        TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+  trigger_source       TEXT NOT NULL CHECK (trigger_source IN ('scheduled','fs_watch','webhook','manual','dry_run')),
+  scheduled_at_ms      INTEGER,
+  manual_request_id    TEXT,
+  trigger_payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(trigger_payload_json)),
+  status               TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled','skipped')),
+  attempt              INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+  session_id           TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+  checkpoint_ref       TEXT,
+  summary              TEXT NOT NULL DEFAULT '',
+  error_code           TEXT,
+  error_text           TEXT,
+  created_at           INTEGER NOT NULL,
+  started_at           INTEGER,
+  finished_at          INTEGER,
+  CHECK (
+    (status = 'queued' AND finished_at IS NULL)
+    OR (status = 'running' AND started_at IS NOT NULL AND finished_at IS NULL)
+    OR (status IN ('completed','failed','cancelled','skipped') AND finished_at IS NOT NULL)
+  )
+);
+
+CREATE UNIQUE INDEX idx_automation_runs_occurrence
+  ON automation_runs(automation_id, scheduled_at_ms) WHERE scheduled_at_ms IS NOT NULL;
+CREATE UNIQUE INDEX idx_automation_runs_manual_idemp
+  ON automation_runs(automation_id, manual_request_id) WHERE manual_request_id IS NOT NULL;
+CREATE INDEX idx_automation_runs_claimable
+  ON automation_runs(status, created_at, id) WHERE status = 'queued';
+CREATE INDEX idx_automation_runs_history
+  ON automation_runs(automation_id, created_at DESC, id DESC);
+
+CREATE TABLE automation_steps (
+  run_id             TEXT NOT NULL REFERENCES automation_runs(id) ON DELETE CASCADE,
+  step_key           TEXT NOT NULL,
+  status             TEXT NOT NULL CHECK (status IN ('running','completed','failed','skipped')),
+  output_json        TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(output_json)),
+  output_blob_sha256 TEXT REFERENCES blobs(sha256) ON DELETE SET NULL,
+  error_text         TEXT,
+  started_at         INTEGER NOT NULL,
+  finished_at        INTEGER,
+  PRIMARY KEY (run_id, step_key)
+);
+`
+
+func applySchemaV6Tx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV6DDL); err != nil {
+		return fmt.Errorf("store: apply v6 schema: %w", err)
 	}
-	if version == 4 {
-		if err := applySchemaV5Tx(ctx, tx); err != nil {
-			return err
-		}
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("store: v6 foreign key check: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.Next() {
+		return errors.New("store: v6 migration produced foreign key violations")
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store: v6 foreign key check: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 6"); err != nil {
+		return fmt.Errorf("store: set user_version: %w", err)
 	}
 	return nil
 }

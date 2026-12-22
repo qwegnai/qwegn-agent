@@ -98,7 +98,7 @@ func (m *Manager) prepareStepWave(ctx context.Context, run *activeRun, sess stor
 			p.tool = tool
 			p.known = known
 			if known {
-				req := m.buildPolicyEvalRequestWithRules(sess, tool, tc, rules, userGoal)
+				req := m.buildPolicyEvalRequestWithRules(run, sess, tool, tc, rules, userGoal)
 				p.evalReq = req
 				evalIndices = append(evalIndices, i)
 				evalReqs = append(evalReqs, req)

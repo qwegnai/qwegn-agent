@@ -179,6 +179,31 @@ func (s *Store) ListPendingApprovals(ctx context.Context, sessionID string) ([]A
 	return out, nil
 }
 
+// ListSessionApprovals returns all approval views for sessionID ordered by creation time.
+func (s *Store) ListSessionApprovals(ctx context.Context, sessionID string) ([]ApprovalView, error) {
+	rows, err := s.db.QueryContext(ctx,
+		approvalViewSelectSQL+" WHERE a.session_id = ? ORDER BY a.created_at ASC",
+		sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: list session approvals: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]ApprovalView, 0)
+	for rows.Next() {
+		view, err := scanApprovalView(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan approval view: %w", err)
+		}
+		out = append(out, view)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate session approvals: %w", err)
+	}
+	return out, nil
+}
+
 // AddSessionAllowRule inserts a session-scoped allow rule, ignoring exact duplicates.
 func (s *Store) AddSessionAllowRule(ctx context.Context, rule SessionAllowRule) error {
 	if rule.ID == "" {

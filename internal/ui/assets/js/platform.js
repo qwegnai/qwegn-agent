@@ -212,7 +212,8 @@ function postWalkSanitizedTree(root) {
  */
 export function announce(rootEl, message, urgency = "polite") {
   if (!message) return;
-  const openModal = document.querySelector("dialog:modal");
+  const modals = document.querySelectorAll("dialog:modal");
+  const openModal = modals.length ? modals[modals.length - 1] : null;
   let target = null;
   if (openModal) {
     target = openModal.querySelector(".agent-dialog-live");

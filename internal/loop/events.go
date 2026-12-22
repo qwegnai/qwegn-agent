@@ -31,7 +31,9 @@ func (e Event) MarshalWireData() ([]byte, error) {
 		_ = json.Unmarshal(e.Payload, &fields)
 	}
 	fields["seq"] = e.Seq
-	fields["session_id"] = e.SessionID
+	if e.SessionID != "" {
+		fields["session_id"] = e.SessionID
+	}
 	ts := e.Timestamp
 	if ts.IsZero() {
 		ts = time.Now().UTC()
@@ -100,12 +102,13 @@ func (r *sessionRing) eventsAfter(afterSeq uint64) []Event {
 	return out
 }
 
-// EventHub maintains per-session 1,024-event circular buffers and live fan-out subscribers.
+// EventHub maintains per-session 1,024-event circular buffers, a global ring, and live fan-out subscribers.
 type EventHub struct {
-	mu       sync.Mutex
-	capacity int
-	nextSub  uint64
-	sessions map[string]*sessionRing
+	mu         sync.Mutex
+	capacity   int
+	nextSub    uint64
+	sessions   map[string]*sessionRing
+	globalRing *sessionRing
 }
 
 // NewEventHub constructs an EventHub with ringCapacity (defaults to 1,024 when <= 0).
@@ -114,8 +117,9 @@ func NewEventHub(ringCapacity int) *EventHub {
 		ringCapacity = DefaultEventRingCapacity
 	}
 	return &EventHub{
-		capacity: ringCapacity,
-		sessions: make(map[string]*sessionRing),
+		capacity:   ringCapacity,
+		sessions:   make(map[string]*sessionRing),
+		globalRing: newSessionRing(ringCapacity),
 	}
 }
 
@@ -131,6 +135,10 @@ func (h *EventHub) Publish(sessionID string, ev Event) uint64 {
 	defer h.mu.Unlock()
 
 	ring := h.getOrCreateRingLocked(sessionID)
+	return h.publishToRingLocked(ring, ev)
+}
+
+func (h *EventHub) publishToRingLocked(ring *sessionRing, ev Event) uint64 {
 	ring.headSeq++
 	ev.Seq = ring.headSeq
 	ring.push(ev)
@@ -149,6 +157,89 @@ func (h *EventHub) Publish(sessionID string, ev Event) uint64 {
 		}
 	}
 	return ev.Seq
+}
+
+// PublishGlobal publishes a daemon-wide event (such as automation.* or notification.*)
+// to the global EventHub ring without clobbering any payload session_id field.
+func (h *EventHub) PublishGlobal(ev Event) uint64 {
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now().UTC()
+	}
+	ev.SessionID = ""
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.publishToRingLocked(h.globalRing, ev)
+}
+
+// GlobalSnapshotSeq returns the latest published seq for the global ring (0 if none yet).
+func (h *EventHub) GlobalSnapshotSeq() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.globalRing.headSeq
+}
+
+// SubscribeGlobal attaches a live event listener to the global EventHub ring.
+func (h *EventHub) SubscribeGlobal(
+	ctx context.Context,
+	afterSeq *uint64,
+) (ch <-chan Event, ringOldestSeq uint64, overflowed bool, unsubscribe func()) {
+	h.mu.Lock()
+	ch, ringOldestSeq, overflowed, subID := h.subscribeRingLocked(h.globalRing, afterSeq)
+	h.mu.Unlock()
+	return ch, ringOldestSeq, overflowed, h.makeGlobalUnsub(ctx, subID)
+}
+
+func (h *EventHub) subscribeRingLocked(ring *sessionRing, afterSeq *uint64) (chan Event, uint64, bool, uint64) {
+	ringOldestSeq := ring.oldestSeq()
+	var replay []Event
+	overflowed := false
+	if afterSeq != nil {
+		cursor := *afterSeq
+		switch {
+		case cursor > ring.headSeq:
+			overflowed = true
+		case ringOldestSeq > 1 && cursor < ringOldestSeq-1:
+			overflowed = true
+		default:
+			replay = ring.eventsAfter(cursor)
+		}
+	}
+	bufSize := subscriberLiveBuffer + len(replay)
+	subCh := make(chan Event, bufSize)
+	for _, ev := range replay {
+		subCh <- ev
+	}
+	h.nextSub++
+	subID := h.nextSub
+	ring.subs[subID] = &subscriber{id: subID, ch: subCh}
+	return subCh, ringOldestSeq, overflowed, subID
+}
+
+func (h *EventHub) makeGlobalUnsub(ctx context.Context, subID uint64) func() {
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			h.mu.Lock()
+			if s, exists := h.globalRing.subs[subID]; exists {
+				delete(h.globalRing.subs, subID)
+				if !s.closed {
+					s.closed = true
+					close(s.ch)
+				}
+			}
+			h.mu.Unlock()
+		})
+	}
+	if ctx != nil && ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, unsub)
+		origUnsub := unsub
+		unsub = func() {
+			stop()
+			origUnsub()
+		}
+	}
+	return unsub
 }
 
 // SnapshotSeq returns the latest published seq for sessionID (0 if none yet).

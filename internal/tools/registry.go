@@ -157,6 +157,7 @@ func NewRegistry(deps RegistryDeps) (*Registry, error) {
 	r.byName["search_mcp_tools"] = newSearchMCPTool(searcher)
 	r.byName["delegate_task"] = newDelegateTaskTool()
 	r.byName["manage_process"] = newManageProcessTool()
+	r.byName[ManageAutomationToolName] = newManageAutomationTool()
 	for _, wt := range buildWebTools(newWebRuntime(deps.WebHTTPClient)) {
 		r.byName[wt.Name()] = wt
 	}
@@ -201,6 +202,11 @@ func WebToolDefs() []engine.ToolDef {
 		webFetchToolDef(),
 		downloadFileToolDef(),
 	}
+}
+
+// UpdatePlanToolDef returns the structured planning tool definition without ask_user.
+func UpdatePlanToolDef() engine.ToolDef {
+	return updatePlanToolDef()
 }
 
 // PlanningToolDefs returns the structured planning and human-in-the-loop tool definitions

@@ -71,6 +71,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/compact", s.handleCompactSession)
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/undo-last-turn", s.handleUndoLastTurn)
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/events", s.handleSessionEvents)
+	mux.HandleFunc("GET /v1/agent/events", s.handleGlobalEvents)
+	s.registerAutomationRoutes(mux)
 
 	mux.HandleFunc("POST /v1/agent/approvals/{id}", s.handleResolveApproval)
 	mux.HandleFunc("POST /v1/agent/questions/{id}/answer", s.handleAnswerQuestion)
@@ -288,6 +290,7 @@ func (s *Server) handleValidateWorkspace(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	includeArchived := strings.EqualFold(q.Get("include_archived"), "true") || q.Get("include_archived") == "1"
+	includeAutomations := strings.EqualFold(q.Get("include_automations"), "true") || q.Get("include_automations") == "1"
 	limit := 50
 	if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
 		n, err := strconv.Atoi(rawLim)
@@ -299,10 +302,11 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	page, err := s.store.ListSessions(r.Context(), store.SessionListFilter{
-		IncludeArchived: includeArchived,
-		Limit:           limit,
-		Cursor:          q.Get("cursor"),
-		Query:           q.Get("q"),
+		IncludeArchived:    includeArchived,
+		IncludeAutomations: includeAutomations,
+		Limit:              limit,
+		Cursor:             q.Get("cursor"),
+		Query:              q.Get("q"),
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "cursor") {
@@ -799,6 +803,7 @@ type ergonomicSettingsDTO struct {
 	DefaultQueueMode         string                     `json:"default_queue_mode"`
 	ComposerSendKey          string                     `json:"composer_send_key"`
 	SandboxEnabled           bool                       `json:"sandbox_enabled"`
+	MaxConcurrentAutomations int                        `json:"max_concurrent_automations"`
 	ShellEnvVarsMasked       []config.MaskedShellEnvVar `json:"shell_env_vars_masked"`
 }
 
@@ -820,6 +825,7 @@ func formatSettingsDTO(cfg config.Settings, capState loop.SandboxCapability) map
 		DefaultQueueMode:         e.DefaultQueueMode,
 		ComposerSendKey:          e.ComposerSendKey,
 		SandboxEnabled:           e.SandboxEnabled,
+		MaxConcurrentAutomations: e.MaxConcurrentAutomations,
 		ShellEnvVarsMasked:       e.MaskedShellEnvVars(),
 	}
 	return map[string]any{
@@ -857,8 +863,13 @@ func buildSessionSummaryDTO(
 			branchPath = activeWorktreePath
 		}
 	}
+	origin := string(sess.Origin)
+	if origin == "" {
+		origin = string(store.SessionOriginInteractive)
+	}
 	return map[string]any{
 		"id":                         sess.ID,
+		"origin":                     origin,
 		"project_id":                 sess.ProjectID,
 		"preset_id":                  sess.PresetID,
 		"title":                      sess.Title,

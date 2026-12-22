@@ -1,0 +1,401 @@
+/* Automations Dock, Inline Draft Card, Session Banner, and Slide-Over Drawer. */
+
+.agent-auto-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border-subtle, var(--agent-border, rgba(255, 255, 255, 0.1)));
+  max-block-size: 176px;
+  overflow-y: auto;
+}
+
+.agent-auto-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.agent-auto-dock-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted, var(--agent-muted));
+}
+
+.agent-auto-dock-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.agent-auto-dock-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-auto-dock-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+}
+
+.agent-auto-dock-row:hover {
+  background: var(--surface-hover, rgba(255, 255, 255, 0.05));
+  border-color: var(--border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.agent-auto-dock-row-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  background: none;
+  border: 0;
+  padding: 2px;
+  text-align: start;
+  color: inherit;
+  cursor: pointer;
+}
+
+.agent-auto-dock-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.agent-auto-create-menu {
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.16));
+  background: var(--surface-elevated, var(--agent-surface, #1b1d22));
+  color: inherit;
+  min-inline-size: 210px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+}
+
+@supports (position-area: block-end) {
+  .agent-auto-create-menu[popover] {
+    inset: auto;
+    margin: 0;
+    position-area: block-end span-inline-start;
+  }
+}
+
+.agent-auto-menu-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  inline-size: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: start;
+  gap: 2px;
+}
+
+.agent-auto-menu-item:hover,
+.agent-auto-menu-item:focus-visible {
+  background: var(--surface-hover, rgba(255, 255, 255, 0.08));
+  outline: 2px solid var(--accent, #5e9cff);
+  outline-offset: -2px;
+}
+
+.agent-auto-menu-sub {
+  font-size: 11px;
+  color: var(--text-muted, var(--agent-muted));
+}
+
+.agent-auto-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid currentColor;
+}
+
+.agent-auto-badge[data-tone="ok"] {
+  color: var(--ok, #34d399);
+}
+
+.agent-auto-badge[data-tone="warn"] {
+  color: var(--warn, #fbbf24);
+}
+
+.agent-auto-badge[data-tone="error"] {
+  color: var(--error, #f87171);
+}
+
+.agent-auto-badge[data-tone="muted"] {
+  color: var(--text-muted, var(--agent-muted));
+}
+
+.agent-auto-inline-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
+  background: var(--surface-elevated, rgba(255, 255, 255, 0.03));
+}
+
+.agent-auto-inline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agent-auto-inline-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agent-auto-inline-actions button {
+  min-inline-size: 96px;
+  min-block-size: var(--agent-target-min, 28px);
+}
+
+.agent-auto-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--warn, rgba(251, 191, 36, 0.45));
+  background: rgba(251, 191, 36, 0.08);
+  font-size: 12px;
+  margin-block-end: 8px;
+}
+
+.agent-auto-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.agent-auto-view[hidden] {
+  display: none;
+}
+
+dialog#agent-automations-dialog[open] .agent-auto-view[data-active="true"] {
+  view-transition-name: agent-automations-panel;
+}
+
+dialog#agent-automations-dialog .agent-auto-view {
+  view-transition-name: none;
+}
+
+.agent-auto-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agent-auto-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#agent-root .agent-auto-filter-chip {
+  min-block-size: 24px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+#agent-root .agent-auto-filter-chip[aria-pressed="true"] {
+  border-color: var(--accent, #5e9cff);
+  background: rgba(94, 156, 255, 0.16);
+}
+
+@media (pointer: coarse) {
+  #agent-root .agent-auto-filter-chip {
+    min-block-size: 36px;
+    padding: 4px 12px;
+  }
+}
+
+.agent-auto-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-auto-card {
+  container: automation-card / inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  background: var(--surface-card, rgba(255, 255, 255, 0.02));
+}
+
+.agent-auto-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.agent-auto-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-muted, var(--agent-muted));
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-auto-section {
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.agent-auto-section > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-auto-section > summary::before {
+  content: "▸";
+  display: inline-block;
+}
+
+.agent-auto-section[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .agent-auto-section > summary::before {
+    transition: transform 140ms ease;
+  }
+}
+
+.agent-auto-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agent-auto-form-grid input[type="text"],
+.agent-auto-form-grid input[type="number"],
+.agent-auto-form-grid select,
+.agent-auto-form-grid textarea {
+  inline-size: 100%;
+  max-inline-size: 420px;
+}
+
+.agent-auto-pipeline {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 6px;
+  margin-block-start: 6px;
+}
+
+.agent-auto-step {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  font-size: 11px;
+}
+
+.agent-auto-pause-banner {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--error, #f87171);
+  background: rgba(248, 113, 113, 0.1);
+  font-size: 12px;
+}
+
+.agent-auto-dirty-bar {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--warn, #fbbf24);
+  background: var(--surface-elevated, #22252b);
+}
+
+.agent-auto-row-focus:focus-visible,
+#agent-root .agent-auto-filter-chip:focus-visible,
+.agent-auto-dock-row-btn:focus-visible {
+  outline: 2px solid var(--accent, #5e9cff);
+  outline-offset: 2px;
+}
+
+.agent-copy-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-auto-meta-kv {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 10px;
+  font-size: 12px;
+}
+
+@media (forced-colors: active) {
+  .agent-auto-card,
+  .agent-auto-inline-card,
+  .agent-auto-section,
+  .agent-auto-badge,
+  .agent-auto-banner,
+  .agent-auto-pause-banner {
+    border: 1px solid CanvasText;
+  }
+  #agent-root .agent-auto-filter-chip[aria-pressed="true"] {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+  }
+}

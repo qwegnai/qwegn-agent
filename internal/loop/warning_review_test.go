@@ -129,7 +129,7 @@ func TestLoopEmitsFilteredChunksOnInjectionScreened(t *testing.T) {
 	if err := st.AddSessionAllowRule(t.Context(), store.SessionAllowRule{
 		SessionID: sess.ID,
 		ToolName:  "call_mcp_tool",
-		Pattern:   "call_mcp_tool",
+		Pattern:   "call_mcp_tool:ext_docs/read_doc",
 	}); err != nil {
 		t.Fatalf("AddSessionAllowRule: %v", err)
 	}

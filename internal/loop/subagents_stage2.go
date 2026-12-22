@@ -46,6 +46,9 @@ type childTurnOpts struct {
 	allowedTools []string
 	forkedPrefix bool
 	outputSchema json.RawMessage
+	unattended   bool
+	autopilot    bool
+	grants       []store.SessionAllowRule
 }
 
 func (c *subagentCoordinator) prepareChildWorkspaceAndSession(
@@ -136,6 +139,9 @@ func (c *subagentCoordinator) enforceOutputSchema(
 		subagentDepth:   agentRun.Depth,
 		forkedPrefix:    opts.forkedPrefix,
 		allowedTools:    slices.Clone(opts.allowedTools),
+		unattended:      opts.unattended,
+		autopilot:       opts.autopilot,
+		grants:          slices.Clone(opts.grants),
 		cancel:          turnCancel,
 		done:            make(chan struct{}),
 		startedAt:       c.mgr.nowFn().UTC(),

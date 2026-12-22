@@ -294,4 +294,22 @@ func TestNewSettingsFieldsAndEnvMasking(t *testing.T) {
 	if err := ValidateLocked(l); !errors.Is(err, ErrInvalidSetting) {
 		t.Fatalf("expected invalid browser URL scheme to fail, got %v", err)
 	}
+
+	if def.Ergonomic.MaxConcurrentAutomations != DefaultMaxConcurrentAutomations {
+		t.Fatalf("default max_concurrent_automations = %d, want %d", def.Ergonomic.MaxConcurrentAutomations, DefaultMaxConcurrentAutomations)
+	}
+	for _, valid := range []int{1, 4, 8} {
+		ea := def.Ergonomic
+		ea.MaxConcurrentAutomations = valid
+		if err := ValidateErgonomic(ea, LockedSettings{}); err != nil {
+			t.Errorf("ValidateErgonomic max_concurrent_automations=%d unexpected err: %v", valid, err)
+		}
+	}
+	for _, invalid := range []int{0, -1, 9} {
+		ea := def.Ergonomic
+		ea.MaxConcurrentAutomations = invalid
+		if err := ValidateErgonomic(ea, LockedSettings{}); !errors.Is(err, ErrInvalidSetting) {
+			t.Errorf("ValidateErgonomic max_concurrent_automations=%d err=%v, want ErrInvalidSetting", invalid, err)
+		}
+	}
 }

@@ -76,7 +76,7 @@ export function createComposerDock(ctx) {
       if (renderedKey !== "") clearApprovals();
       return;
     }
-    const nextKey = pending.map((a) => `${a.id}:${a.decision}:${a.expires_at}`).join("|");
+    const nextKey = `${state.activeSessionId || ""}:` + pending.map((a) => `${a.id}:${a.decision}:${a.expires_at}`).join("|");
     if (nextKey === renderedKey) return;
     renderedKey = nextKey;
 

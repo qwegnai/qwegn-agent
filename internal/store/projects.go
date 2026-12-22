@@ -80,7 +80,7 @@ func (s *Store) ListProjects(ctx context.Context) ([]ProjectSummary, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT p.id, p.name, p.workspace_path, p.default_preset_id, p.default_system_prompt,
        p.default_approval_mode, p.collapsed, p.created_at, p.updated_at,
-       COUNT(CASE WHEN s.id IS NOT NULL AND s.status != 'archived' THEN 1 END) AS session_count
+       COUNT(CASE WHEN s.id IS NOT NULL AND s.status != 'archived' AND s.origin = 'interactive' THEN 1 END) AS session_count
 FROM projects p
 LEFT JOIN sessions s ON s.project_id = p.id
 GROUP BY p.id
@@ -295,8 +295,9 @@ func isWorkspaceUnreferencedTx(ctx context.Context, tx *sql.Tx, workspacePath st
 	var count int
 	err := tx.QueryRowContext(ctx, `
 SELECT (SELECT COUNT(*) FROM projects WHERE workspace_path = ?)
-     + (SELECT COUNT(*) FROM sessions WHERE workspace_path = ?)`,
-		workspacePath, workspacePath,
+     + (SELECT COUNT(*) FROM sessions WHERE workspace_path = ?)
+     + (SELECT COUNT(*) FROM automations WHERE workspace_path = ? AND deleted_at IS NULL)`,
+		workspacePath, workspacePath, workspacePath,
 	).Scan(&count)
 	if err != nil {
 		return false, fmt.Errorf("store: count workspace references: %w", err)

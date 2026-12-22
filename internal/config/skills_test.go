@@ -196,3 +196,53 @@ func TestSkillCatalogSymlinkCanonicalScope(t *testing.T) {
 		t.Fatalf("Get(linkWS) after Reload(ws) = (%d, rev=%d), want (2, rev=%d)", len(got2), rev2, sum.Revision)
 	}
 }
+
+func TestBuiltinAutomationSkillAndOverride(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "ws")
+	home := filepath.Join(tmp, "home")
+
+	// Hermetic default catalog excludes built-ins so baseline tests stay unchanged.
+	plainCat := NewSkillCatalog()
+	if got, _ := plainCat.Get(ws, home); len(got) != 0 {
+		t.Fatalf("default SkillCatalog should omit builtins, got %d entries", len(got))
+	}
+
+	cat := NewSkillCatalog(WithBuiltinSkills())
+	entries, _ := cat.Get(ws, home)
+	var found *SkillEntry
+	for i := range entries {
+		if entries[i].Name == "automation" {
+			found = &entries[i]
+			break
+		}
+	}
+	if found == nil || found.Source != SkillSourceBuiltin || found.Path != "builtin://automation/SKILL.md" {
+		t.Fatalf("expected builtin automation skill, got %+v", entries)
+	}
+
+	_, body, err := cat.ReadBody(ws, home, "automation")
+	if err != nil || !strings.Contains(body, "manage_automation") {
+		t.Fatalf("SkillCatalog.ReadBody(automation) err=%v bodyLen=%d", err, len(body))
+	}
+	_, body2, err := ReadSkillBody(ws, home, "automation")
+	if err != nil || body2 != body {
+		t.Fatalf("ReadSkillBody(automation) err=%v match=%v", err, body2 == body)
+	}
+
+	// User skill in ~/.qwg/skills overrides built-in.
+	overrideDir := filepath.Join(home, ".qwg", "skills", "automation")
+	if err := os.MkdirAll(overrideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	overrideContent := "---\nname: automation\ndescription: Custom override\n---\ncustom-override-body\n"
+	if err := os.WriteFile(filepath.Join(overrideDir, "SKILL.md"), []byte(overrideContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := cat.Reload(ws, home)
+	entry, overrideBody, err := cat.ReadBody(ws, home, "automation")
+	if err != nil || entry.Source != SkillSourceQwg || !strings.Contains(overrideBody, "custom-override-body") || len(reloaded.Skills) != 1 {
+		t.Fatalf("override failed: entry=%+v err=%v count=%d", entry, err, len(reloaded.Skills))
+	}
+}

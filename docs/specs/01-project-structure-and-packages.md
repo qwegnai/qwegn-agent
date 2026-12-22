@@ -2,7 +2,7 @@
 
 * **Status:** Specification (v1.0 MVP) | **Module:** `github.com/qwegnai/qwegn-agent` | **Binary:** `qwg-agent`
 * **Toolchain:** Go `1.27` (`go1.27.5 darwin/arm64`), `CGO_ENABLED=0`, macOS 26+ (Apple Silicon)
-* **Companion Specs:** [02-protocols-storage-and-security.md](./02-protocols-storage-and-security.md), [03-web-ui-and-reusable-components.md](./03-web-ui-and-reusable-components.md)
+* **Companion Specs:** [02-protocols-storage-and-security.md](./02-protocols-storage-and-security.md), [03-web-ui-and-reusable-components.md](./03-web-ui-and-reusable-components.md), [07-automations-and-triggers.md](./07-automations-and-triggers.md)
 * **Governing ADRs:** `ADR-001`–`ADR-006` (`qwegn-agent`), `ADR-023` / `qwegine` `ADR-026` (bounded Swift proxy)
 
 This specification defines the Go module layout, dependency rules, acyclic package graph, exported Go interfaces, CLI contract, build/CI gates, and `qwegine` packaging touchpoints for `qwg-agent`.

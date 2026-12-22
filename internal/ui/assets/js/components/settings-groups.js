@@ -35,6 +35,7 @@ const RUNTIME_SPECS = [
   { key: "compaction_threshold_ratio", id: "agent-set-compact-pct", errId: "agent-err-compact-pct", label: "Compaction Threshold (% 50–90)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "50", max: "90", step: "1" }, def: 75, min: 50, max: 90, int: true, ratio: true },
   { key: "tool_timeout_seconds", id: "agent-set-timeout", errId: "agent-err-timeout", label: "Tool Timeout (seconds 5–600)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "5", max: "600", step: "1" }, def: 60, min: 5, max: 600, int: true },
   { key: "scratch_ttl_days", id: "agent-set-scratch-ttl", errId: "agent-err-scratch-ttl", label: "Scratch TTL (days 1–90)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "1", max: "90", step: "1" }, def: 7, min: 1, max: 90, int: true },
+  { key: "max_concurrent_automations", id: "agent-set-max-autos", errId: "agent-err-max-autos", label: "Max Concurrent Automations (1–8)", tag: "input", inline: true, attrs: { type: "number", className: "input mono select-sm", min: "1", max: "8", step: "1" }, def: 1, min: 1, max: 8, int: true },
 ];
 
 const MODEL_SPECS = [
@@ -43,7 +44,7 @@ const MODEL_SPECS = [
   { key: "default_system_prompt", id: "agent-set-prompt", errId: "agent-err-prompt", label: "Default System Prompt (<= 32 KiB)", tag: "textarea", attrs: { rows: "4", className: "input agent-textarea", placeholder: "Optional default system prompt for new Agent sessions…" }, def: "", maxBytes: MAX_PROMPT_BYTES },
 ];
 
-function createSwitchInput(id, describedBy = null) {
+export function createSwitchInput(id, describedBy = null) {
   const attrs = { id, type: "checkbox", switch: true };
   if (describedBy) attrs["aria-describedby"] = describedBy;
   const input = h("input", attrs);
@@ -54,7 +55,7 @@ function createSwitchInput(id, describedBy = null) {
   return input;
 }
 
-function createSegmentedRadios(name, options, labelledById) {
+export function createSegmentedRadios(name, options, labelledById) {
   const inputs = options.map(([id, value, label]) => {
     const input = h("input", { id, type: "radio", name, value, className: "agent-sr-radio" });
     return { input, labelEl: h("label", { for: id, className: "agent-segmented-opt" }, input, h("span", { text: label })) };
@@ -425,7 +426,7 @@ export function buildMainSettingsGroups({ onOpenSubview, onLoadDecisionModel, on
         if (Number.isFinite(next) && Math.abs(next - Number(orig[key])) > 0.001) patch[key] = next;
       } else if (spec.int) {
         const next = Number(input.value.trim());
-        if (Number.isInteger(next) && next !== orig[key]) patch[key] = next;
+        if (Number.isInteger(next) && next !== (orig[key] ?? spec.def)) patch[key] = next;
       } else if (spec.nullableFloat) {
         const raw = input.value.trim();
         const next = raw === "" ? null : Number(raw);
