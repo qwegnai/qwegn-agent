@@ -12,6 +12,7 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/loop"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
+	"github.com/qwegnai/qwegn-agent/internal/vault"
 )
 
 const (
@@ -118,6 +119,7 @@ type DraftInput struct {
 	NoAgent                bool            `json:"no_agent,omitempty"`
 	CheckpointGit          bool            `json:"checkpoint_git,omitempty"`
 	AllowUnscreenedWebhook bool            `json:"allow_unscreened_webhook,omitempty"`
+	SecretBindings         []string        `json:"secret_bindings,omitempty"`
 	IdleTimeoutSec         int             `json:"idle_timeout_sec,omitempty"`
 	RetentionRuns          int             `json:"retention_runs,omitempty"`
 	MaxRunsPerHour         int             `json:"max_runs_per_hour,omitempty"`
@@ -202,6 +204,7 @@ type Deps struct {
 	Hub             *loop.EventHub
 	Runner          sandbox.Runner
 	Screener        ScreenerClient
+	Vault           *vault.Manager
 	DataDir         string
 	AgentDataDir    string
 	RealHomeDir     string

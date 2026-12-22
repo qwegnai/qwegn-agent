@@ -275,9 +275,11 @@ func (m *Manager) stepAgentTurn(ctx context.Context, run store.AutomationRun, au
 	defer idleTimer.Stop()
 
 	resCh, err := m.loop.StartAutomationTurn(turnCtx, loop.AutomationTurnRequest{
-		SessionID: sess.ID,
-		Prompt:    prompt,
-		Grants:    grants,
+		SessionID:    sess.ID,
+		AutomationID: auto.ID,
+		Prompt:       prompt,
+		Grants:       grants,
+		BoundSecrets: parseBoundSecretsJSON(auto.SecretBindingsJSON),
 		OnActivity: func() {
 			timerMu.Lock()
 			if !timedOut {

@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net"
@@ -74,13 +75,16 @@ func (s *Server) wrapMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Request-ID", reqID)
 		w.Header().Set("Vary", "Origin, Sec-Fetch-Site")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if isNoStoreSecretRoute(r.URL.Path) {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		if sid := strings.TrimSpace(r.Header.Get("X-Session-ID")); sid != "" && len(sid) <= 128 && isSafeCorrelationToken(sid) {
 			w.Header().Set("X-Session-ID", sid)
 		}
 
 		defer func() {
 			if rec := recover(); rec != nil {
-				s.logger.Error("http handler panic recovered", "request_id", reqID, "panic", rec)
+				s.logger.Error("http handler panic recovered", "request_id", reqID, "panic_type", fmt.Sprintf("%T", rec))
 				writeAPIError(w, r, http.StatusInternalServerError, "server_error", "INTERNAL_ERROR", "Internal server error.", nil)
 			}
 		}()
@@ -107,6 +111,10 @@ func (s *Server) wrapMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isNoStoreSecretRoute(p string) bool {
+	return strings.HasPrefix(p, "/v1/agent/secrets") || strings.Contains(p, "/secret-requests/")
 }
 
 func (s *Server) checkLoopbackPeer(w http.ResponseWriter, r *http.Request) bool {

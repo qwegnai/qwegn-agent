@@ -17,6 +17,7 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/loop"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
+	"github.com/qwegnai/qwegn-agent/internal/vault"
 )
 
 // Manager orchestrates macOS-native background automations, watchers, webhooks, and dry-runs.
@@ -27,6 +28,7 @@ type Manager struct {
 	hub          *loop.EventHub
 	runner       sandbox.Runner
 	screener     ScreenerClient
+	vault        *vault.Manager
 	dataDir      string
 	agentDataDir string
 	realHomeDir  string
@@ -82,6 +84,7 @@ func NewManager(deps Deps) (*Manager, error) {
 		hub:           deps.Hub,
 		runner:        deps.Runner,
 		screener:      deps.Screener,
+		vault:         deps.Vault,
 		dataDir:       filepath.Clean(deps.DataDir),
 		agentDataDir:  filepath.Clean(agentDataDir),
 		realHomeDir:   deps.RealHomeDir,
@@ -242,6 +245,9 @@ func (m *Manager) Create(ctx context.Context, draft DraftInput) (store.Automatio
 	if !res.Valid {
 		return store.Automation{}, fmt.Errorf("%w: %s", ErrInvalidAutomation, strings.Join(res.Errors, "; "))
 	}
+	if err := m.validateSecretBindingsPolicy(ctx, draft.SecretBindings, draft.AllowUnscreenedWebhook, false); err != nil {
+		return store.Automation{}, err
+	}
 	a := draftToAutomation(draft)
 	if a.TriggerType == store.TriggerWebhook && a.WebhookSlug == nil {
 		slug := "hook-" + strings.ToLower(store.NewID()[:12])
@@ -257,6 +263,9 @@ func (m *Manager) Create(ctx context.Context, draft DraftInput) (store.Automatio
 
 // Update applies a partial patch to an automation (auto-disabling when executable fields change).
 func (m *Manager) Update(ctx context.Context, id string, patch store.AutomationPatch) (store.Automation, bool, error) {
+	if err := m.validatePatchSecretPolicy(ctx, id, &patch); err != nil {
+		return store.Automation{}, false, err
+	}
 	updated, disabled, err := m.store.UpdateAutomation(ctx, id, patch, nil)
 	if err != nil {
 		return store.Automation{}, false, err
@@ -276,6 +285,9 @@ func (m *Manager) Enable(ctx context.Context, id, expectedSpecSHA256 string) (st
 	}
 	if a.SpecSHA256 != expectedSpecSHA256 {
 		return store.Automation{}, store.ErrAutomationSpecChanged
+	}
+	if err := m.validateSecretBindingsPolicy(ctx, parseBoundSecretsJSON(a.SecretBindingsJSON), a.AllowUnscreenedWebhook, true); err != nil {
+		return store.Automation{}, err
 	}
 	if a.TriggerType == store.TriggerFSWatch {
 		if err := m.watcher.register(a); err != nil {
@@ -499,8 +511,10 @@ func (m *Manager) StartDryRun(ctx context.Context, id string) (DryRunStartResult
 		for _, g := range harvested {
 			status := "candidate"
 			from := "dry_run_once"
-			if g.Source == "approved_session" {
+			if g.Source == "approved_session" && !isSecretGrantCandidate(g.ToolName, g.Pattern) {
 				status = "active"
+				from = "dry_run_session"
+			} else if g.Source == "approved_session" {
 				from = "dry_run_session"
 			}
 			_, _ = m.store.UpsertAutomationGrant(bgCtx, store.AutomationGrant{
@@ -636,6 +650,10 @@ func draftToPatch(d DraftInput) store.AutomationPatch {
 	if d.PreflightScript != "" {
 		v := d.PreflightScript
 		p.PreflightScript = &v
+	}
+	if d.SecretBindings != nil {
+		v := marshalSecretBindings(d.SecretBindings)
+		p.SecretBindingsJSON = &v
 	}
 	return p
 }

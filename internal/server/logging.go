@@ -85,7 +85,9 @@ func NewRedactedLogger(w io.Writer, level slog.Level, secrets []string) *slog.Lo
 
 func isSensitiveAttrKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "authorization", "x-api-key", "agent_token", "engine_api_key", "api_key", "token", "data_base64":
+	case "authorization", "x-api-key", "agent_token", "engine_api_key", "api_key", "token", "data_base64",
+		"secret", "password", "value", "totp_uri", "credential", "private_key", "header_value",
+		"nonce", "ciphertext", "master_key", "external_ref":
 		return true
 	default:
 		return false

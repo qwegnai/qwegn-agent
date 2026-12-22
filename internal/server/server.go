@@ -19,6 +19,7 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/loop"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/ui"
+	"github.com/qwegnai/qwegn-agent/internal/vault"
 )
 
 const (
@@ -50,6 +51,7 @@ type LoopController interface {
 	CompactNow(ctx context.Context, sessionID string, keepTailCount int) (store.Compaction, bool, error)
 	ResolveApproval(ctx context.Context, approvalID string, decision store.ApprovalStatus) (store.ApprovalView, error)
 	AnswerQuestion(ctx context.Context, questionID, answer, selectedOption string) (store.UserQuestion, error)
+	ResolveSecretRequest(ctx context.Context, sessionID, reqID string, res loop.SecretRequestResolution) (store.SecretRequest, error)
 	StopSubagent(ctx context.Context, runID string) (store.AgentRun, error)
 	MergeSubagent(ctx context.Context, runID string, force bool) (store.AgentRun, loop.SubagentMergeDTO, error)
 	DiscardSubagent(ctx context.Context, runID string) (store.AgentRun, error)
@@ -127,6 +129,7 @@ type Deps struct {
 	Listen       ListenConfig
 	Loop         LoopController
 	Store        SessionStore
+	Vault        *vault.Manager
 	Projects     ProjectStore
 	Settings     SettingsController
 	Engine       EngineHealthClient
@@ -206,6 +209,7 @@ type Server struct {
 	loop         LoopController
 	automations  AutomationController
 	store        SessionStore
+	vault        *vault.Manager
 	projects     ProjectStore
 	settings     SettingsController
 	engine       EngineHealthClient
@@ -277,6 +281,7 @@ func New(deps Deps, opts ...Option) (*Server, error) {
 		listen:       deps.Listen,
 		loop:         deps.Loop,
 		store:        deps.Store,
+		vault:        deps.Vault,
 		projects:     projStore,
 		settings:     deps.Settings,
 		engine:       deps.Engine,

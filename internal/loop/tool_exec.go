@@ -17,6 +17,7 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
+	"github.com/qwegnai/qwegn-agent/internal/vault"
 )
 
 func (m *Manager) executeOneToolCall(
@@ -155,27 +156,41 @@ func (m *Manager) buildPolicyEvalRequestWithRules(run *activeRun, sess store.Ses
 	sessionWeb := ResolveSessionWebEnabled(sess.ParamsJSON, settings)
 	unattended := run != nil && run.unattended
 	autopilot := resolveEvalAutopilot(run, sess)
+	grantSessionID, boundSecrets := resolveRunSecretContext(run, sess.ID)
 	return policy.EvalRequest{
-		SessionID:          sess.ID,
-		Mode:               sess.ApprovalMode,
-		ExecutionScope:     ResolveSessionExecutionScope(sess.ParamsJSON, settings),
-		UserGoal:           userGoal,
-		AdditionalRoots:    ResolveSessionAdditionalRoots(sess.ParamsJSON),
-		WorkspaceRoot:      sess.WorkspacePath,
-		RealHomeDir:        m.realHomeDir,
-		ToolName:           tc.Function.Name,
-		Mutating:           tool.Mutating(),
-		ArgsJSON:           tc.Function.Arguments,
-		Command:            extractStringArg(tc.Function.Arguments, "command"),
-		EditedPath:         editedPath,
-		TargetURL:          extractStringArg(tc.Function.Arguments, "url"),
-		SessionWebEnabled:  sessionWeb,
-		Autopilot:          autopilot,
-		Unattended:         unattended,
-		PlanMode:           ResolveSessionPlanMode(sess.ParamsJSON),
-		VaultWorkspacePath: extractStringArg(tc.Function.Arguments, "workspace_path"),
-		SessionAllowRules:  allowPatterns,
+		SessionID:           sess.ID,
+		Mode:                sess.ApprovalMode,
+		ExecutionScope:      ResolveSessionExecutionScope(sess.ParamsJSON, settings),
+		UserGoal:            userGoal,
+		AdditionalRoots:     ResolveSessionAdditionalRoots(sess.ParamsJSON),
+		WorkspaceRoot:       sess.WorkspacePath,
+		RealHomeDir:         m.realHomeDir,
+		ToolName:            tc.Function.Name,
+		Mutating:            tool.Mutating(),
+		ArgsJSON:            tc.Function.Arguments,
+		Command:             extractStringArg(tc.Function.Arguments, "command"),
+		EditedPath:          editedPath,
+		TargetURL:           extractStringArg(tc.Function.Arguments, "url"),
+		SessionWebEnabled:   sessionWeb,
+		Autopilot:           autopilot,
+		Unattended:          unattended,
+		PlanMode:            ResolveSessionPlanMode(sess.ParamsJSON),
+		VaultWorkspacePath:  extractStringArg(tc.Function.Arguments, "workspace_path"),
+		SessionAllowRules:   allowPatterns,
+		SecretsMeta:         m.snapshotSecretsMeta(context.Background()),
+		BoundSecrets:        boundSecrets,
+		SessionSecretGrants: m.snapshotSessionSecretGrants(grantSessionID),
 	}
+}
+
+func resolveRunSecretContext(run *activeRun, sessID string) (grantSessionID string, boundSecrets []string) {
+	if run == nil {
+		return sessID, nil
+	}
+	if run.parentSessionID != "" {
+		return run.parentSessionID, run.boundSecrets
+	}
+	return sessID, run.boundSecrets
 }
 
 func (m *Manager) handlePendingToolApproval(
@@ -268,10 +283,12 @@ func (m *Manager) awaitToolApproval(
 
 	if view, gErr := m.store.GetApprovalView(ctx, ap.ID); gErr == nil {
 		view.CanApproveSession = evalRes.CanApproveSession
-		view.RiskSummary = risk
+		view.RiskSummary = vault.SanitizeApprovalDisplay(risk)
+		dto := ToApprovalDTO(view)
+		dto.ArgsPreview = vault.SanitizeApprovalDisplay(dto.ArgsPreview)
 		payload, _ := json.Marshal(map[string]any{
 			"turn_id":  run.turnID,
-			"approval": ToApprovalDTO(view),
+			"approval": dto,
 		})
 		m.hub.Publish(sess.ID, Event{
 			TurnID:    run.turnID,
@@ -397,16 +414,8 @@ func (m *Manager) buildToolExecEnv(
 	throttler *outputThrottler,
 ) tools.ExecEnv {
 	jail := bundle.Jail
-	onOutput := throttler.Push
-	if run != nil && run.onActivity != nil {
-		act := run.onActivity
-		onOutput = func(stream string, chunk []byte) {
-			if len(chunk) > 0 {
-				act()
-			}
-			throttler.Push(stream, chunk)
-		}
-	}
+	redactor, actorKind, actorID := resolveRunVaultActor(run, sess.ID)
+	onOutput := wrapRedactedOutputCallback(run, redactor, throttler.Push)
 	return tools.ExecEnv{
 		SessionID:               sess.ID,
 		QwgSessionIDs:           EpisodicShardIDs(sess.ID, sess.QwgSessionID),
@@ -454,6 +463,12 @@ func (m *Manager) buildToolExecEnv(
 		AskUser: func(callCtx context.Context, req tools.AskUserRequest) (tools.AskUserResponse, error) {
 			return m.awaitUserQuestion(callCtx, run, sess, toolRun, maxSteps, budget, req)
 		},
+		RequestSecret: func(callCtx context.Context, req tools.SecretRequestPayload) (tools.SecretRequestResult, error) {
+			return m.awaitSecretRequest(callCtx, run, sess, toolRun, maxSteps, budget, req)
+		},
+		Redactor:  redactor,
+		ActorKind: actorKind,
+		ActorID:   actorID,
 		DelegateTask: func(callCtx context.Context, req tools.DelegateTaskRequest) (tools.DelegateTaskResult, error) {
 			return m.subagents.handleDelegateTask(callCtx, run, sess, req)
 		},
@@ -484,6 +499,13 @@ func (m *Manager) applyToolExecutionResult(
 ) bool {
 	finishedAt := m.nowFn().UTC()
 	toolRun.FinishedAt = &finishedAt
+	if run != nil && run.redactor != nil {
+		budgeted.OutputInline = run.redactor.RedactString(budgeted.OutputInline)
+		budgeted.LLMExcerpt = run.redactor.RedactString(budgeted.LLMExcerpt)
+		if execErr != nil {
+			execErr = errors.New(run.redactor.RedactString(execErr.Error()))
+		}
+	}
 	applyBudgetedFieldsToToolRun(&toolRun, budgeted)
 	m.emitToolWarnings(sess, toolRun, budgeted)
 

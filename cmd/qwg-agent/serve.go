@@ -28,6 +28,7 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
 	"github.com/qwegnai/qwegn-agent/internal/ui"
+	"github.com/qwegnai/qwegn-agent/internal/vault"
 )
 
 const (
@@ -229,12 +230,12 @@ func wireRuntime(
 	logger *slog.Logger,
 ) (runtimeHandles, error) {
 	softNofile := ensureMinNofileLimit(minSoftNofileLimit, logger)
-	st, engClient, mcpClient, cleanup, err := openCoreDeps(ctx, opts.dataDir, cfgMgr, auth, logger)
+	st, engClient, mcpClient, vaultMgr, cleanup, err := openCoreDeps(ctx, opts.dataDir, cfgMgr, auth, logger)
 	if err != nil {
 		return runtimeHandles{}, err
 	}
 
-	srv, loopMgr, autoMgr, err := buildLoopAndServer(ctx, opts, cfgMgr, auth, st, engClient, mcpClient, softNofile, logger)
+	srv, loopMgr, autoMgr, err := buildLoopAndServer(ctx, opts, cfgMgr, auth, st, engClient, mcpClient, vaultMgr, softNofile, logger)
 	if err != nil {
 		cleanup()
 		return runtimeHandles{}, err
@@ -248,15 +249,15 @@ func openCoreDeps(
 	cfgMgr *config.Manager,
 	auth runtimeAuth,
 	logger *slog.Logger,
-) (*store.Store, *engine.Client, *mcp.Registry, func(), error) {
+) (*store.Store, *engine.Client, *mcp.Registry, *vault.Manager, func(), error) {
 	st, err := store.Open(ctx, dataDir)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("open store: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("open store: %w", err)
 	}
 	report, err := st.RecoverOnBoot(ctx)
 	if err != nil {
 		_ = st.Close()
-		return nil, nil, nil, nil, fmt.Errorf("boot recovery: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("boot recovery: %w", err)
 	}
 	logBootRecovery(logger, report)
 	_, _ = st.SweepUnreferencedBlobs(ctx, time.Now().UTC().Add(-blobGCGrace))
@@ -265,22 +266,32 @@ func openCoreDeps(
 	engClient, err := engine.NewClient(auth.engineURL, auth.engineAPIKey)
 	if err != nil {
 		_ = st.Close()
-		return nil, nil, nil, nil, fmt.Errorf("engine client: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("engine client: %w", err)
 	}
 
 	mcpTransport, err := mcp.NewHTTPTransport(strings.TrimRight(auth.engineURL, "/")+"/mcp", auth.engineAPIKey)
 	if err != nil {
 		_ = engClient.Close()
 		_ = st.Close()
-		return nil, nil, nil, nil, fmt.Errorf("mcp transport: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("mcp transport: %w", err)
 	}
 	mcpClient, err := mcp.NewClient(mcpTransport, mcp.CuratedQwegnTools())
 	if err != nil {
 		_ = mcpTransport.Close()
 		_ = engClient.Close()
 		_ = st.Close()
-		return nil, nil, nil, nil, fmt.Errorf("mcp client: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("mcp client: %w", err)
 	}
+	var kpOpts []vault.KeyProviderOption
+	if os.Getenv("QWG_AGENT_VAULT_FILE_ONLY") == "1" {
+		kpOpts = append(kpOpts, vault.WithFileKeyOnly(true))
+	}
+	vaultMgr, err := vault.NewManager(ctx, st, vault.NewKeyProvider(dataDir, kpOpts...))
+	if err != nil {
+		logger.Warn("secrets vault init warning", "err", err)
+	}
+	mcpRedactor := vault.NewSessionRedactor()
+
 	qwgHome := resolveAgentDataDir(dataDir)
 	extMCPs, mcpCfgErr := config.LoadExternalMCPConfig(qwgHome)
 	if mcpCfgErr != nil {
@@ -288,19 +299,26 @@ func openCoreDeps(
 	}
 	mcpReg, err := mcp.NewRegistry(mcpClient, extMCPs)
 	if err != nil {
+		mcpRedactor.Clear()
+		_ = vaultMgr.Close()
 		_ = mcpClient.Close()
 		_ = engClient.Close()
 		_ = st.Close()
-		return nil, nil, nil, nil, fmt.Errorf("mcp registry: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("mcp registry: %w", err)
+	}
+	if vaultMgr != nil {
+		mcpReg.SetSecretSecurity(vaultMgr, mcpRedactor)
 	}
 	mcpReg.WarmExternalServers()
 
 	cleanup := func() {
 		_ = mcpReg.Close()
+		mcpRedactor.Clear()
+		_ = vaultMgr.Close()
 		_ = engClient.Close()
 		_ = st.Close()
 	}
-	return st, engClient, mcpReg, cleanup, nil
+	return st, engClient, mcpReg, vaultMgr, cleanup, nil
 }
 
 func buildLoopAndServer(
@@ -311,6 +329,7 @@ func buildLoopAndServer(
 	st *store.Store,
 	engClient *engine.Client,
 	mcpReg *mcp.Registry,
+	vaultMgr *vault.Manager,
 	softNofile int,
 	logger *slog.Logger,
 ) (*server.Server, *loop.Manager, *automation.Manager, error) {
@@ -332,6 +351,7 @@ func buildLoopAndServer(
 		MCPSearch: mcpReg,
 		Screener:  engClient,
 		Skills:    skillCatalog,
+		Vault:     vaultMgr,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("tools registry: %w", err)
@@ -349,6 +369,7 @@ func buildLoopAndServer(
 		Broker:       broker,
 		Processes:    procMgr,
 		Tools:        reg,
+		Vault:        vaultMgr,
 		Skills:       skillCatalog,
 		Hub:          hub,
 		DataDir:      opts.dataDir,
@@ -367,6 +388,7 @@ func buildLoopAndServer(
 		Hub:             hub,
 		Runner:          runner,
 		Screener:        engClient,
+		Vault:           vaultMgr,
 		DataDir:         opts.dataDir,
 		AgentDataDir:    agentDataDir,
 		RealHomeDir:     realHome,
@@ -385,6 +407,7 @@ func buildLoopAndServer(
 		Listen:       auth.listenCfg,
 		Loop:         loopMgr,
 		Store:        st,
+		Vault:        vaultMgr,
 		Projects:     st,
 		Settings:     cfgMgr,
 		Engine:       engClient,

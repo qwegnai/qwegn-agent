@@ -14,6 +14,7 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
+	"github.com/qwegnai/qwegn-agent/internal/vault"
 )
 
 const (
@@ -567,10 +568,12 @@ func (c *subagentCoordinator) executeChildTurn(
 		unattended:      opts.unattended,
 		autopilot:       opts.autopilot,
 		grants:          slices.Clone(opts.grants),
+		redactor:        vault.NewSessionRedactor(),
 		cancel:          turnCancel,
 		done:            make(chan struct{}),
 		startedAt:       now,
 	}
+	defer run.redactor.Clear()
 	c.mgr.mu.Lock()
 	c.mgr.activeRuns[agentRun.ChildSessionID] = run
 	c.mgr.mu.Unlock()

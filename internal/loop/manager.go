@@ -20,6 +20,7 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
+	"github.com/qwegnai/qwegn-agent/internal/vault"
 )
 
 const defaultContextBudget = 32768
@@ -74,23 +75,24 @@ type LiveTurnSnapshot struct {
 
 // SessionSnapshot captures the complete session state for GET /v1/agent/sessions/:id.
 type SessionSnapshot struct {
-	Session            store.Session
-	ActiveWorktreePath string // Linked-worktree path the session most recently ran run_shell inside ("" when none).
-	Messages           []store.Message
-	PartsByMessage     map[string][]store.MessagePart
-	ToolRuns           []store.ToolRun
-	PendingApprovals   []store.ApprovalView
-	PendingQuestions   []store.UserQuestion
-	Plan               *store.SessionPlan
-	Processes          []ProcessDTO
-	Subagents          []store.AgentRun
-	AgentEdges         []store.AgentEdge
-	Compactions        []store.Compaction
-	LiveTurn           *LiveTurnSnapshot
-	SnapshotSeq        uint64
-	RingOldestSeq      uint64
-	ContextTokens      int
-	ContextBudget      int
+	Session               store.Session
+	ActiveWorktreePath    string // Linked-worktree path the session most recently ran run_shell inside ("" when none).
+	Messages              []store.Message
+	PartsByMessage        map[string][]store.MessagePart
+	ToolRuns              []store.ToolRun
+	PendingApprovals      []store.ApprovalView
+	PendingQuestions      []store.UserQuestion
+	PendingSecretRequests []store.SecretRequest
+	Plan                  *store.SessionPlan
+	Processes             []ProcessDTO
+	Subagents             []store.AgentRun
+	AgentEdges            []store.AgentEdge
+	Compactions           []store.Compaction
+	LiveTurn              *LiveTurnSnapshot
+	SnapshotSeq           uint64
+	RingOldestSeq         uint64
+	ContextTokens         int
+	ContextBudget         int
 }
 
 // SessionStore is the narrow store contract consumed by Manager.
@@ -168,6 +170,7 @@ type Deps struct {
 	Broker       *policy.ApprovalBroker
 	Processes    *sandbox.ProcessManager
 	Tools        ToolExecutor
+	Vault        *vault.Manager
 	Skills       *config.SkillCatalog
 	Hub          *EventHub
 	DataDir      string
@@ -228,6 +231,9 @@ type activeRun struct {
 	unattended      bool
 	autopilot       bool
 	grants          []store.SessionAllowRule
+	boundSecrets    []string
+	automationID    string
+	redactor        *vault.SessionRedactor
 	onActivity      func()
 	cancel          context.CancelFunc
 	done            chan struct{}
@@ -361,24 +367,27 @@ func (r *activeRun) consumeSkillNotice(seq uint64) bool {
 
 // Manager orchestrates decoupled session turns, approvals, compaction, undo, and live SSE streaming.
 type Manager struct {
-	store               SessionStore
-	settings            policy.SettingsProvider
-	engine              EngineClient
-	policy              PolicyEvaluator
-	broker              *policy.ApprovalBroker
-	qBroker             *questionBroker
-	processes           *sandbox.ProcessManager
-	subagents           *subagentCoordinator
-	tools               ToolExecutor
-	skills              *config.SkillCatalog
-	hub                 *EventHub
-	automationHandler   atomic.Pointer[AutomationToolHandler]
-	dataDir             string
-	agentDataDir        string
-	realHomeDir         string
-	logger              *slog.Logger
-	nowFn               func() time.Time
-	questionTTLOverride time.Duration
+	store                SessionStore
+	settings             policy.SettingsProvider
+	engine               EngineClient
+	policy               PolicyEvaluator
+	broker               *policy.ApprovalBroker
+	qBroker              *questionBroker
+	sBroker              *secretRequestBroker
+	processes            *sandbox.ProcessManager
+	subagents            *subagentCoordinator
+	tools                ToolExecutor
+	vault                *vault.Manager
+	skills               *config.SkillCatalog
+	hub                  *EventHub
+	automationHandler    atomic.Pointer[AutomationToolHandler]
+	dataDir              string
+	agentDataDir         string
+	realHomeDir          string
+	logger               *slog.Logger
+	nowFn                func() time.Time
+	questionTTLOverride  time.Duration
+	secretReqTTLOverride time.Duration
 
 	wg sync.WaitGroup
 
@@ -396,6 +405,7 @@ type Manager struct {
 	skillSessions       map[string]*sessionSkillState
 	instructionSessions map[string]*sessionInstructionState
 	latchedEfforts      map[string]latchedEffortEntry
+	sessionSecretGrants map[string]map[string]struct{}
 	wsLocks             map[string]*sync.RWMutex
 	idem                *idempotencyCache
 	worktreeMu          sync.Mutex
@@ -463,8 +473,10 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error) {
 		policy:              deps.Policy,
 		broker:              broker,
 		qBroker:             newQuestionBroker(),
+		sBroker:             newSecretRequestBroker(),
 		processes:           deps.Processes,
 		tools:               deps.Tools,
+		vault:               deps.Vault,
 		skills:              skills,
 		hub:                 hub,
 		dataDir:             filepath.Clean(deps.DataDir),
@@ -478,6 +490,7 @@ func NewManager(deps Deps, opts ...Option) (*Manager, error) {
 		skillSessions:       make(map[string]*sessionSkillState),
 		instructionSessions: make(map[string]*sessionInstructionState),
 		latchedEfforts:      make(map[string]latchedEffortEntry),
+		sessionSecretGrants: make(map[string]map[string]struct{}),
 		wsLocks:             make(map[string]*sync.RWMutex),
 		activeWorktrees:     make(map[string]string),
 		queues:              make(map[string][]*QueuedMessage),
@@ -615,6 +628,7 @@ func (m *Manager) claimActiveRunWith(sessionID string, configure func(*activeRun
 	run := &activeRun{
 		turnID:    turnID,
 		sessionID: sessionID,
+		redactor:  vault.NewSessionRedactor(),
 		cancel:    cancel,
 		done:      make(chan struct{}),
 		step:      1,
@@ -920,7 +934,9 @@ func (m *Manager) DropSession(sessionID string) {
 	delete(m.skillSessions, sessionID)
 	delete(m.instructionSessions, sessionID)
 	delete(m.latchedEfforts, sessionID)
+	delete(m.sessionSecretGrants, sessionID)
 	m.mu.Unlock()
+	m.sBroker.CancelSession(sessionID)
 	m.hub.DropSession(sessionID)
 	m.idem.dropSession(sessionID)
 	m.dropQueue(sessionID)
@@ -939,6 +955,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		run.cancel()
 		m.broker.CancelSession(id)
 		m.qBroker.CancelSession(id)
+		m.sBroker.CancelSession(id)
 		m.subagents.CancelParent(id)
 	}
 	m.mu.Unlock()

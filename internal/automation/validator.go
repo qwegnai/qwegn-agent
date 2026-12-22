@@ -547,6 +547,7 @@ func draftToAutomation(d DraftInput) store.Automation {
 		NoAgent:                d.NoAgent,
 		CheckpointGit:          d.CheckpointGit,
 		AllowUnscreenedWebhook: d.AllowUnscreenedWebhook,
+		SecretBindingsJSON:     marshalSecretBindings(d.SecretBindings),
 		IdleTimeoutSec:         d.IdleTimeoutSec,
 		RetentionRuns:          d.RetentionRuns,
 		MaxRunsPerHour:         d.MaxRunsPerHour,

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -114,23 +115,24 @@ func (s *Server) handlePatchAutomation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name                   *string `json:"name"`
-		Description            *string `json:"description"`
-		WorkspacePath          *string `json:"workspace_path"`
-		TriggerType            *string `json:"trigger_type"`
-		TriggerConfigJSON      *string `json:"trigger_config_json"`
-		Prompt                 *string `json:"prompt"`
-		SessionMode            *string `json:"session_mode"`
-		PolicyMode             *string `json:"policy_mode"`
-		PreflightScript        *string `json:"preflight_script"`
-		NoAgent                *bool   `json:"no_agent"`
-		CheckpointGit          *bool   `json:"checkpoint_git"`
-		AllowUnscreenedWebhook *bool   `json:"allow_unscreened_webhook"`
-		IdleTimeoutSec         *int    `json:"idle_timeout_sec"`
-		RetentionRuns          *int    `json:"retention_runs"`
-		MaxRunsPerHour         *int    `json:"max_runs_per_hour"`
-		NotifyPolicy           *string `json:"notify_policy"`
-		AllowOnBattery         *bool   `json:"allow_on_battery"`
+		Name                   *string  `json:"name"`
+		Description            *string  `json:"description"`
+		WorkspacePath          *string  `json:"workspace_path"`
+		TriggerType            *string  `json:"trigger_type"`
+		TriggerConfigJSON      *string  `json:"trigger_config_json"`
+		Prompt                 *string  `json:"prompt"`
+		SessionMode            *string  `json:"session_mode"`
+		PolicyMode             *string  `json:"policy_mode"`
+		PreflightScript        *string  `json:"preflight_script"`
+		NoAgent                *bool    `json:"no_agent"`
+		CheckpointGit          *bool    `json:"checkpoint_git"`
+		AllowUnscreenedWebhook *bool    `json:"allow_unscreened_webhook"`
+		SecretBindings         []string `json:"secret_bindings"`
+		IdleTimeoutSec         *int     `json:"idle_timeout_sec"`
+		RetentionRuns          *int     `json:"retention_runs"`
+		MaxRunsPerHour         *int     `json:"max_runs_per_hour"`
+		NotifyPolicy           *string  `json:"notify_policy"`
+		AllowOnBattery         *bool    `json:"allow_on_battery"`
 	}
 	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &req) {
 		return
@@ -163,6 +165,15 @@ func (s *Server) handlePatchAutomation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		patch.PolicyMode = &pm
+	}
+	if req.SecretBindings != nil {
+		raw, err := json.Marshal(req.SecretBindings)
+		if err != nil {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "invalid secret_bindings.", nil)
+			return
+		}
+		s := string(raw)
+		patch.SecretBindingsJSON = &s
 	}
 	updated, autoDisabled, err := s.automations.Update(r.Context(), r.PathValue("id"), patch)
 	if err != nil {

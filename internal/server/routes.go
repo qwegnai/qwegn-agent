@@ -73,6 +73,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/events", s.handleSessionEvents)
 	mux.HandleFunc("GET /v1/agent/events", s.handleGlobalEvents)
 	s.registerAutomationRoutes(mux)
+	s.registerSecretRoutes(mux)
 
 	mux.HandleFunc("POST /v1/agent/approvals/{id}", s.handleResolveApproval)
 	mux.HandleFunc("POST /v1/agent/questions/{id}/answer", s.handleAnswerQuestion)
@@ -600,6 +601,10 @@ func buildSessionSnapshotDTO(snap loop.SessionSnapshot, settings config.Settings
 	for _, q := range snap.PendingQuestions {
 		questions = append(questions, loop.ToQuestionDTO(q))
 	}
+	secretReqs := make([]loop.SecretRequestDTO, 0, len(snap.PendingSecretRequests))
+	for _, sr := range snap.PendingSecretRequests {
+		secretReqs = append(secretReqs, loop.ToSecretRequestDTO(sr))
+	}
 	subagents := make([]loop.AgentRunDTO, 0, len(snap.Subagents))
 	for _, sub := range snap.Subagents {
 		subagents = append(subagents, loop.ToAgentRunDTO(sub))
@@ -614,19 +619,20 @@ func buildSessionSnapshotDTO(snap loop.SessionSnapshot, settings config.Settings
 	}
 
 	return map[string]any{
-		"session":           buildSessionSummaryDTO(snap.Session, settings, snap.ContextBudget, stepCount, vaultOK, snap.ActiveWorktreePath),
-		"messages":          msgs,
-		"tool_runs":         runs,
-		"pending_approvals": approvals,
-		"pending_questions": questions,
-		"plan":              loop.ToPlanDTO(snap.Plan),
-		"processes":         nonNilProcessesDTO(snap.Processes),
-		"subagents":         subagents,
-		"agent_edges":       agentEdges,
-		"compactions":       compactions,
-		"live_turn":         loop.ToLiveTurnDTO(snap.LiveTurn),
-		"snapshot_seq":      snap.SnapshotSeq,
-		"ring_oldest_seq":   snap.RingOldestSeq,
+		"session":                 buildSessionSummaryDTO(snap.Session, settings, snap.ContextBudget, stepCount, vaultOK, snap.ActiveWorktreePath),
+		"messages":                msgs,
+		"tool_runs":               runs,
+		"pending_approvals":       approvals,
+		"pending_questions":       questions,
+		"pending_secret_requests": secretReqs,
+		"plan":                    loop.ToPlanDTO(snap.Plan),
+		"processes":               nonNilProcessesDTO(snap.Processes),
+		"subagents":               subagents,
+		"agent_edges":             agentEdges,
+		"compactions":             compactions,
+		"live_turn":               loop.ToLiveTurnDTO(snap.LiveTurn),
+		"snapshot_seq":            snap.SnapshotSeq,
+		"ring_oldest_seq":         snap.RingOldestSeq,
 	}
 }
 

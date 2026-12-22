@@ -147,26 +147,41 @@ func (m *Manager) SessionSnapshot(ctx context.Context, sessionID string) (Sessio
 	}
 	m.mu.Unlock()
 
+	pendingSecrets := m.loadPendingSecretRequests(ctx, sessionID)
+
 	budget := m.probeContextBudget(ctx)
 	return SessionSnapshot{
-		Session:            sess,
-		ActiveWorktreePath: m.ActiveWorktree(sessionID),
-		Messages:           msgs,
-		PartsByMessage:     partsByMsg,
-		ToolRuns:           runs,
-		PendingApprovals:   approvals,
-		PendingQuestions:   questions,
-		Plan:               planPtr,
-		Processes:          m.ListSessionProcesses(sessionID),
-		Subagents:          subagents,
-		AgentEdges:         agentEdges,
-		Compactions:        compactions,
-		LiveTurn:           live,
-		SnapshotSeq:        snapshotSeq,
-		RingOldestSeq:      ringOldestSeq,
-		ContextTokens:      sess.LastPromptTokens,
-		ContextBudget:      budget,
+		Session:               sess,
+		ActiveWorktreePath:    m.ActiveWorktree(sessionID),
+		Messages:              msgs,
+		PartsByMessage:        partsByMsg,
+		ToolRuns:              runs,
+		PendingApprovals:      approvals,
+		PendingQuestions:      questions,
+		PendingSecretRequests: pendingSecrets,
+		Plan:                  planPtr,
+		Processes:             m.ListSessionProcesses(sessionID),
+		Subagents:             subagents,
+		AgentEdges:            agentEdges,
+		Compactions:           compactions,
+		LiveTurn:              live,
+		SnapshotSeq:           snapshotSeq,
+		RingOldestSeq:         ringOldestSeq,
+		ContextTokens:         sess.LastPromptTokens,
+		ContextBudget:         budget,
 	}, nil
+}
+
+func (m *Manager) loadPendingSecretRequests(ctx context.Context, sessionID string) []store.SecretRequest {
+	srStore, ok := m.store.(secretRequestStore)
+	if !ok {
+		return nil
+	}
+	items, err := srStore.ListPendingSecretRequests(ctx, sessionID)
+	if err != nil {
+		return nil
+	}
+	return items
 }
 
 func (m *Manager) workspaceLock(workspacePath string) *sync.RWMutex {

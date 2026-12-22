@@ -498,6 +498,10 @@ func (m *Manager) appendOptionalTurnTools(
 	if m.shouldExposeManageAutomation(run, unattended) {
 		turnTools = append(turnTools, tools.ManageAutomationToolDef())
 	}
+	if m.vault != nil {
+		includeReq := !unattended && (run == nil || run.subagentDepth == 0)
+		turnTools = append(turnTools, tools.VaultToolDefs(includeReq)...)
+	}
 	return turnTools
 }
 

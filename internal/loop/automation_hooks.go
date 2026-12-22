@@ -17,11 +17,13 @@ type AutomationToolHandler func(ctx context.Context, sessionID, workspacePath st
 
 // AutomationTurnRequest configures one unattended background automation turn.
 type AutomationTurnRequest struct {
-	SessionID  string
-	Prompt     string
-	MaxSteps   int
-	Grants     []store.SessionAllowRule
-	OnActivity func()
+	SessionID    string
+	AutomationID string
+	Prompt       string
+	MaxSteps     int
+	Grants       []store.SessionAllowRule
+	BoundSecrets []string
+	OnActivity   func()
 }
 
 // AutomationTurnResult reports the terminal outcome of an unattended automation turn.
@@ -102,6 +104,8 @@ func (m *Manager) StartAutomationTurn(ctx context.Context, req AutomationTurnReq
 		r.unattended = true
 		r.autopilot = true
 		r.grants = slices.Clone(req.Grants)
+		r.boundSecrets = slices.Clone(req.BoundSecrets)
+		r.automationID = req.AutomationID
 		r.onActivity = req.OnActivity
 	})
 	if err != nil {
@@ -137,7 +141,16 @@ func (m *Manager) StartAutomationTurn(ctx context.Context, req AutomationTurnReq
 		if m.processes != nil {
 			m.processes.KillSession(req.SessionID)
 		}
-		resCh <- m.collectAutomationOutcome(req.SessionID, ctx.Err())
+		out := m.collectAutomationOutcome(req.SessionID, ctx.Err())
+		if run.redactor != nil {
+			out.AssistantText = run.redactor.RedactString(out.AssistantText)
+			out.ErrorText = run.redactor.RedactString(out.ErrorText)
+			for i := range out.PermissionHits {
+				out.PermissionHits[i] = run.redactor.RedactString(out.PermissionHits[i])
+			}
+			run.redactor.Clear()
+		}
+		resCh <- out
 		close(resCh)
 	})
 	return resCh, nil
