@@ -53,3 +53,11 @@ Schema v6 adds:
 - `EventHub` maintains a dedicated `globalRing` (`SubscribeGlobal` / `GlobalSnapshotSeq`), omitting `session_id` when empty so payload `session_id` fields are preserved.
 - Separate quota `defaultMaxGlobalSSEConns = 8` with `429 Retry-After`.
 - Embedded WebUI opens `/v1/agent/events` on-demand (while the Automations drawer is open or a run is active) and piggybacks summary refreshes onto the 15s health poll.
+
+## Secrets Vault Integration (Spec 08)
+- `automations.secret_bindings_json` binds named Vault secrets and is hashed canonically into `spec_sha256` (`SecretBindingsSnapshot`: `{name, secret_id, exposure_mode, allowed_hosts, allowed_bins}`).
+- Deleting a referenced secret or widening its `exposure_mode`, `allowed_hosts`, or `allowed_bins` transactionally auto-disables referencing automations, revokes stale secret grants, and recomputes `spec_sha256` so stale `/enable` requests fail with `409 Conflict`.
+- Dry-run grant harvesting forces `status = "candidate"` for all `vault_http`, `run_shell_with_secrets`, `use_secret`, and `secret:*` patterns — even when approved for the dry-run session (`approved_session`).
+- `allow_unscreened_webhook = true` is rejected when `secret_bindings` is non-empty.
+- `env`-mode secrets are rejected on unattended enable/execution unless disk-locked `locked.allow_unattended_env_secrets = true`.
+- `preflight_script` receives **zero** Vault secrets; `agent_turn` outcomes, permission hits, and summaries are scrubbed through the run's isolated `vault.SessionRedactor`.

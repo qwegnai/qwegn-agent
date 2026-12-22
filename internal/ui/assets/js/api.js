@@ -6,6 +6,7 @@
 
 import { createAutomationApiMethods } from "./api-automations.js";
 import { createCatalogApiMethods } from "./api-catalog.js";
+import { createSecretApiMethods } from "./api-secrets.js";
 import { isValidSha256, makeClientId } from "./dom.js";
 
 const RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000];
@@ -457,6 +458,7 @@ export function createAgentApi(bridge = null) {
     validateWorkspace,
     ...createCatalogApiMethods(requestJson),
     ...createAutomationApiMethods(requestJson, urlFor),
+    ...createSecretApiMethods(requestJson),
     listSessions,
     createSession,
     importSessions,

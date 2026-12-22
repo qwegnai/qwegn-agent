@@ -4,21 +4,23 @@
  */
 
 import { h, replaceContent } from "../dom.js";
+import { createVaultSubview } from "./settings-vault.js";
 
 const FORBIDDEN_ENV_KEYS = new Set([
-  "QWG_API_KEY", "QWG_AGENT_TOKEN", "BASH_ENV", "ENV", "ZDOTDIR", "IFS",
+  "QWG_API_KEY", "QWG_AGENT_TOKEN", "QWEN_API_KEY", "BASH_ENV", "ENV", "ZDOTDIR", "IFS", "SHELLOPTS",
+  "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONDONTWRITEBYTECODE", "RUBYOPT", "PERL5OPT",
   "HOME", "PATH", "TMPDIR", "GOCACHE", "GOPATH", "GOMODCACHE",
   "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-  "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT",
-  "PYTHONDONTWRITEBYTECODE", "NO_COLOR", "TERM", "LC_ALL", "LANG",
+  "GIT_SSH_COMMAND", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT",
+  "NO_COLOR", "TERM", "LC_ALL", "LANG",
   "GOFLAGS", "DEVELOPER_DIR", "SDKROOT",
   "EXA_API_KEY", "TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY", "SEARXNG_URL",
 ]);
 
 function validateEnvKey(key) {
-  if (!key) return "Enter an uppercase variable name (e.g. MY_API_TOKEN).";
+  if (!key) return "Enter an uppercase variable name (e.g. MY_CONFIG_FLAG).";
   if (!/^[A-Z0-9_]+$/.test(key)) return "Use only A–Z, 0–9, and underscores.";
-  if (key.startsWith("DYLD_") || key.startsWith("LD_") || FORBIDDEN_ENV_KEYS.has(key)) {
+  if (key.startsWith("QWG_") || key.startsWith("DYLD_") || key.startsWith("LD_") || key.startsWith("BASH_FUNC_") || FORBIDDEN_ENV_KEYS.has(key)) {
     return `${key} is reserved or blocked by sandbox policy.`;
   }
   return "";
@@ -66,11 +68,12 @@ function copySnippetButton(id, label, getText, onCopied) {
   return h("span", { className: "agent-copy-wrap" }, btn, codeEl);
 }
 
-export function createSettingsSubviews({ api, store, onBack, onEnvDeltaChange, onAnnounce }) {
+export function createSettingsSubviews({ api, store, onBack, onOpenVault, onVaultSummaryChange, onEnvDeltaChange, onAnnounce }) {
   const toolsView = createSubviewShell("tools", "Tool Permissions", onBack);
   const netView = createSubviewShell("network", "Network Access Rules", onBack);
   const browserView = createSubviewShell("browser", "Browser Actuation Permissions", onBack);
-  const envView = createSubviewShell("env", "Environment Variables", onBack);
+  const envView = createSubviewShell("env", "Plain Environment Variables (Non-Secret)", onBack);
+  const vaultView = createVaultSubview({ api, onBack, onAnnounce, onSummaryChange: onVaultSummaryChange });
 
   let envSnapshot = [];
   let pendingSet = new Map();
@@ -96,7 +99,7 @@ export function createSettingsSubviews({ api, store, onBack, onEnvDeltaChange, o
     const rows = [];
     for (const entry of envSnapshot) {
       if (pendingDelete.has(entry.key)) continue;
-      const valLabel = pendingSet.has(entry.key) ? "Modified (will save)" : `Saved (${entry.length} bytes)`;
+      const valLabel = pendingSet.has(entry.key) ? "Modified (will save)" : "Saved (masked)";
       rows.push(
         h(
           "li",
@@ -156,21 +159,6 @@ export function createSettingsSubviews({ api, store, onBack, onEnvDeltaChange, o
         keyInput.setAttribute("aria-invalid", "true");
         keyInput.setAttribute("aria-describedby", errId);
       }
-      const revealBtn = h("button", {
-        type: "button",
-        className: "btn btn-sm",
-        "aria-pressed": draft.reveal ? "true" : "false",
-        "aria-label": draft.reveal ? `Hide value for ${draft.key || "variable"}` : `Reveal value for ${draft.key || "variable"}`,
-        text: draft.reveal ? "Hide" : "Show",
-        on: {
-          click: () => {
-            draft.reveal = !draft.reveal;
-            valInput.type = draft.reveal ? "text" : "password";
-            revealBtn.setAttribute("aria-pressed", draft.reveal ? "true" : "false");
-            revealBtn.textContent = draft.reveal ? "Hide" : "Show";
-          },
-        },
-      });
       const delBtn = h("button", {
         type: "button",
         className: "btn btn-danger btn-sm",
@@ -224,12 +212,17 @@ export function createSettingsSubviews({ api, store, onBack, onEnvDeltaChange, o
       valInput.addEventListener("input", () => syncDraft(false));
       valInput.addEventListener("blur", () => syncDraft(true));
 
-      rows.push(h("li", { className: "agent-env-item" }, h("div", { className: "agent-env-item-row" }, keyInput, valInput, revealBtn, delBtn), errEl));
+      rows.push(h("li", { className: "agent-env-item" }, h("div", { className: "agent-env-item-row" }, keyInput, valInput, delBtn), errEl));
     }
 
+    const vaultCallout = h("div", { className: "agent-vault-callout" },
+      h("span", { text: "Need to store API keys or tokens safely? Use the write-only Secrets Vault instead." }),
+      h("button", { type: "button", className: "btn btn-sm", text: "Open Secrets Vault →", on: { click: () => onOpenVault?.() } })
+    );
     if (rows.length === 0) {
       replaceContent(envView.body, [
-        h("p", { className: "agent-env-empty", text: "No global environment variables saved yet." }),
+        vaultCallout,
+        h("p", { className: "agent-env-empty", text: "No plain environment variables saved yet." }),
         h("button", { type: "button", className: "btn btn-primary btn-sm", text: "+ Add variable", on: { click: () => addNewEnvRow(settings) } }),
         h("p", { className: "agent-setting-row-desc", text: `Pass-through host keys (disk-locked): ${allowlist.length ? allowlist.join(", ") : "(none)"}` }),
       ]);
@@ -238,6 +231,7 @@ export function createSettingsSubviews({ api, store, onBack, onEnvDeltaChange, o
 
     replaceContent(listEl, rows);
     replaceContent(envView.body, [
+      vaultCallout,
       h("p", { className: "agent-setting-row-desc", text: "Values are stored in ~/.qwg/agent/settings.json (0600) and masked on read. Sandbox-managed keys (HOME, PATH, TMPDIR, etc.) are blocked." }),
       listEl,
       h("button", { type: "button", className: "btn btn-sm", text: "+ Add variable", on: { click: () => addNewEnvRow(settings) } }),
@@ -337,7 +331,7 @@ export function createSettingsSubviews({ api, store, onBack, onEnvDeltaChange, o
   }
 
   return {
-    views: { tools: toolsView, network: netView, browser: browserView, env: envView },
+    views: { tools: toolsView, network: netView, browser: browserView, env: envView, vault: vaultView },
     resetEnvDrafts(settings) {
       envSnapshot = Array.isArray(settings?.ergonomic?.shell_env_vars_masked) ? settings.ergonomic.shell_env_vars_masked : [];
       pendingSet = new Map();
@@ -350,7 +344,11 @@ export function createSettingsSubviews({ api, store, onBack, onEnvDeltaChange, o
       if (name === "tools") renderToolsSubview(settings);
       else if (name === "network") renderNetworkSubview(settings);
       else if (name === "browser") renderBrowserSubview(settings);
-      else if (name === "env") {
+      else if (name === "vault") {
+        vaultView.reset();
+        vaultView.refresh();
+        if (opts.addNew) vaultView.openAdd();
+      } else if (name === "env") {
         if (opts.addNew) addNewEnvRow(settings);
         else renderEnvSubview(settings);
       }

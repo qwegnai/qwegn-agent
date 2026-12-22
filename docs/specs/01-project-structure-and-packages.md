@@ -1346,3 +1346,11 @@ func NewRedactedLogger(w io.Writer, level slog.Level, secrets []string) *slog.Lo
 **Total Swift Delta Budget:** `~461 LOC` (`<= 500 LOC` cap; `39 LOC` headroom).
 
 **Final `qwegine` Verification Gate:** `make lint` (`lint_style.py`, `lint_package_dag.py`, `lint_dead_code.py --check-webui --strict`) + `make test` (`QWServerTests` including `QWModernWebPlatformParityTests` and cross-port CSRF `403` tests for `localhost:3000` -> `:8080/v1/agent/*`).
+
+---
+
+## L1.5 Secrets Vault Addendum (Spec 08)
+- Added `internal/vault` (L1.5), importing only `internal/config`, `internal/store`, and `golang.org/x/sys/unix` (zero new `go.mod` dependencies).
+- Allowed internal consumers of `internal/vault`: `internal/tools`, `internal/loop`, `internal/automation`, `internal/server`, and `cmd/qwg-agent`.
+- `internal/config` (L0), `internal/ui` (L0), `internal/sandbox` (L1), `internal/store` (L1), `internal/engine` (L1), `internal/mcp` (L1), and `internal/policy` (L2) remain strictly free of `internal/vault` imports.
+- See [08-secrets-vault.md](08-secrets-vault.md) for the full design and threat model.

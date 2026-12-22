@@ -25,6 +25,7 @@ import {
   splitQuestionsByAnchor,
 } from "./transcript-render.js";
 import { handleSlashCommand } from "./slash-commands.js";
+import { createSecretPasteHint, mountSecretCards } from "./secret-entry-mount.js";
 
 const SCROLL_LATCH_PX = 48;
 
@@ -106,9 +107,10 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     },
   });
 
+  const secretPasteHint = createSecretPasteHint({ composerInput, onOpenVault: callbacks.onOpenVault });
   const composerForm = h(
     "form", { id: "agent-composer-form", className: "agent-composer", "aria-label": "Agent message composer" },
-    queueTray.el, contextChipsEl, attachmentsStripEl, visionWarnEl,
+    queueTray.el, contextChipsEl, attachmentsStripEl, visionWarnEl, secretPasteHint.el,
     h("label", { for: "agent-composer-input", className: "sr-only", text: "Message Agent" }), composerInput,
     h("div", { className: "chat-composer-bar" },
       h("div", { className: "chat-composer-left" }, toolbar.el, fileInput),
@@ -381,6 +383,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     for (const w of state.warnings) nodes.push(renderInlineWarning(w, warningOpenKeys, () => store.dismissWarning(w)));
     if (state.turnError) nodes.push(h("div", { className: "agent-inline-error", role: "alert" }, h("span", { "aria-hidden": "true", text: "✕" }), ` ${state.turnError.code}: ${state.turnError.message}`));
     replaceContent(historyHostEl, nodes);
+    approvalCardCleanups.push(...mountSecretCards(historyHostEl, state, api, bridge));
   }
 
   function patchLiveTurnInPlace(state) {

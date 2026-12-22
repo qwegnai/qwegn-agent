@@ -30,7 +30,8 @@
 .agent-drill-row .btn { flex-shrink: 0; white-space: nowrap; }
 
 .agent-settings-dialog-stack { display: grid; grid-template-columns: minmax(0, 1fr); }
-.agent-settings-view { grid-area: 1 / 1; display: flex; flex-direction: column; gap: 12px; min-inline-size: 0; view-transition-name: agent-settings-panel; }
+.agent-settings-view { grid-area: 1 / 1; display: flex; flex-direction: column; gap: 12px; min-inline-size: 0; }
+.agent-settings-view[data-active="true"] { view-transition-name: agent-settings-panel; }
 .agent-settings-view[data-active="false"] { content-visibility: hidden; pointer-events: none; }
 @supports not (content-visibility: hidden) { .agent-settings-view[data-active="false"] { display: none; } }
 

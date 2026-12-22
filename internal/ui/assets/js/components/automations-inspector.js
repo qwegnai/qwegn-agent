@@ -152,10 +152,16 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
     pauseBanner.hidden = !current.auto_paused_reason;
     pauseBanner.textContent = current.auto_paused_reason || "";
 
+    let boundSecrets = [];
+    try {
+      const parsed = JSON.parse(current.secret_bindings_json || "[]");
+      if (Array.isArray(parsed)) boundSecrets = parsed;
+    } catch (_) {}
     replaceContent(headerMeta, [
       h("span", { text: "Name" }), h("strong", { text: current.name }),
       h("span", { text: "Trigger" }), h("span", { className: "mono", text: current.trigger_type }),
       h("span", { text: "Policy" }), h("span", { className: "mono", text: `${current.policy_mode} (sandbox)` }),
+      h("span", { text: "Secrets" }), h("span", { className: "mono", text: boundSecrets.length ? boundSecrets.join(", ") : "(none)" }),
       h("span", { text: "Workspace" }), h("span", { className: "mono agent-auto-path", title: current.workspace_path || "", text: current.workspace_path || "(none)" }),
     ]);
 
@@ -215,10 +221,12 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
           text: "Remove",
           on: { click: async () => { await api.deleteAutomationGrant(current.id, g.id); await load(current.id); } },
         }));
-        return h(
-          "div",
-          { className: "agent-auto-card" },
-          h("div", { className: "agent-auto-card-head" }, h("code", { className: "mono", title: g.pattern || "", text: g.pattern }), h("span", { className: "agent-auto-badge", dataset: { tone: g.status === "active" ? "ok" : "warn" }, text: g.status })),
+          const isSecretGrant = String(g.pattern || "").startsWith("secret:") || g.tool_name === "vault_http" || g.tool_name === "run_shell_with_secrets";
+          const statusLabel = isSecretGrant ? `Secret · ${g.status}` : g.status;
+          return h(
+            "div",
+            { className: "agent-auto-card" },
+            h("div", { className: "agent-auto-card-head" }, h("code", { className: "mono", title: g.pattern || "", text: g.pattern }), h("span", { className: "agent-auto-badge", dataset: { tone: g.status === "active" ? "ok" : "warn" }, text: statusLabel })),
           h("div", { className: "agent-auto-card-meta" }, h("span", { text: g.blast_radius || g.tool_name }), h("span", { text: g.harvested_from })),
           h("div", { className: "agent-row-actions" }, actions)
         );

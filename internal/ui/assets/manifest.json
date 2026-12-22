@@ -10,6 +10,7 @@
     "/ui/agent/css/agent-plan.css",
     "/ui/agent/css/agent-settings.css",
     "/ui/agent/css/agent-subagents.css",
-    "/ui/agent/css/agent-automations.css"
+    "/ui/agent/css/agent-automations.css",
+    "/ui/agent/css/agent-vault.css"
   ]
 }

@@ -1,0 +1,377 @@
+/* Secrets Vault, Blind Entry Cards, Composer Paste Hint, and Automation Bindings (Spec 08 §7.2). */
+
+.agent-vault-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.agent-vault-top-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem;
+}
+
+.agent-vault-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 1 1 220px;
+  min-width: 0;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface, var(--bg));
+}
+
+.agent-vault-status[data-tone="error"] {
+  border-color: var(--danger, #e05252);
+}
+
+.agent-vault-status[data-tone="warn"] {
+  border-color: var(--warn, #d9a036);
+}
+
+.agent-vault-status-note {
+  font-size: 0.78rem;
+  color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.agent-vault-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.14rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.agent-vault-badge[data-tone="ok"] {
+  color: var(--ok, #3fb950);
+  border-color: var(--ok, #3fb950);
+}
+
+.agent-vault-badge[data-tone="warn"] {
+  color: var(--warn, #d9a036);
+  border-color: var(--warn, #d9a036);
+}
+
+.agent-vault-badge[data-tone="error"] {
+  color: var(--danger, #f85149);
+  border-color: var(--danger, #f85149);
+}
+
+.agent-vault-badge[data-tone="muted"] {
+  color: var(--muted);
+}
+
+.agent-vault-feedback {
+  margin: 0;
+  padding: 0.45rem 0.65rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  font-size: 0.8rem;
+}
+
+.agent-vault-feedback[data-tone="ok"] {
+  border-color: var(--ok, #3fb950);
+  color: var(--text);
+}
+
+.agent-vault-feedback[data-tone="error"] {
+  border-color: var(--danger, #f85149);
+  color: var(--danger, #f85149);
+}
+
+.agent-vault-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface, var(--bg));
+  min-width: 0;
+}
+
+.agent-vault-card.is-danger {
+  border-color: var(--danger, #f85149);
+}
+
+.agent-vault-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.agent-vault-card-title {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.agent-vault-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.6rem;
+}
+
+.agent-vault-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.agent-vault-field input:user-invalid,
+.agent-vault-field input[aria-invalid="true"] {
+  border-color: var(--danger, #f85149);
+}
+
+.agent-vault-field input:focus-visible,
+.agent-vault-field select:focus-visible,
+.agent-vault-row button:focus-visible,
+.agent-secret-card button:focus-visible,
+.agent-secret-paste-hint button:focus-visible {
+  outline: 2px solid var(--accent, #58a6ff);
+  outline-offset: 2px;
+}
+
+.agent-vault-fieldset {
+  margin: 0;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.agent-vault-fieldset legend {
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0 0.25rem;
+}
+
+.agent-vault-radio-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: center;
+}
+
+.agent-vault-radio-opt {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.8rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.agent-vault-radio-opt input[type="checkbox"],
+.agent-vault-radio-opt input[type="radio"],
+.agent-auto-secret-chip input[type="checkbox"] {
+  margin: 0;
+  flex-shrink: 0;
+  inline-size: auto;
+}
+
+.agent-vault-hint {
+  margin: 0;
+  font-size: 0.74rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.agent-vault-desc {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.agent-vault-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.agent-vault-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-width: 0;
+}
+
+.agent-vault-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.agent-vault-row-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.agent-vault-name {
+  font-weight: 600;
+  font-size: 0.84rem;
+}
+
+.agent-vault-ver {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.agent-vault-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  font-size: 0.73rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.agent-vault-audit-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.agent-vault-audit-row {
+  display: grid;
+  grid-template-columns: auto auto auto minmax(0, 1fr);
+  gap: 0.5rem;
+  align-items: center;
+  font-size: 0.72rem;
+  padding: 0.25rem 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.agent-vault-audit-target {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+.agent-vault-callout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.agent-secret-cards-host {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin: 0.5rem 0;
+}
+
+.agent-secret-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border: 1px solid var(--warn, #d9a036);
+  border-radius: 8px;
+  background: var(--surface, var(--bg));
+}
+
+.agent-secret-card.is-resolved {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  border-color: var(--border);
+  padding: 0.45rem 0.65rem;
+}
+
+.agent-secret-paste-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.65rem;
+  margin-bottom: 0.4rem;
+  border: 1px solid var(--warn, #d9a036);
+  border-radius: 8px;
+  background: var(--surface, var(--bg));
+  font-size: 0.78rem;
+}
+
+.agent-auto-secret-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.agent-auto-secret-chip {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.25rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.76rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+@media (forced-colors: active) {
+  .agent-vault-status,
+  .agent-vault-card,
+  .agent-vault-row,
+  .agent-vault-badge,
+  .agent-secret-card,
+  .agent-secret-paste-hint {
+    border-color: CanvasText;
+  }
+
+  .agent-vault-field input:focus-visible,
+  .agent-vault-row button:focus-visible {
+    outline-color: Highlight;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-vault-card,
+  .agent-secret-card,
+  .agent-secret-paste-hint {
+    transition: none;
+  }
+}

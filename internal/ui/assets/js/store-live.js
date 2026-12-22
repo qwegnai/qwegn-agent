@@ -66,6 +66,8 @@ export function hydratePlanAndQuestions(state, detail) {
   state.queue = Array.isArray(detail?.queue) ? detail.queue.map((q) => ({ ...q })) : [];
   const qs = Array.isArray(detail?.pending_questions) ? detail.pending_questions : [];
   state.questionsById = new Map(qs.map((q) => [q.id, { ...q }]));
+  const srs = Array.isArray(detail?.pending_secret_requests) ? detail.pending_secret_requests : [];
+  state.secretRequestsById = new Map(srs.map((r) => [r.id, { ...r }]));
   state.subagents = Array.isArray(detail?.subagents) ? detail.subagents.map((r) => ({ ...r })) : [];
   state.agentEdges = Array.isArray(detail?.agent_edges) ? detail.agent_edges.map((e) => ({ ...e })) : [];
   state.processes = Array.isArray(detail?.processes) ? detail.processes.map((p) => ({ ...p })) : [];
@@ -77,6 +79,29 @@ export function applyPlanSse(state, data) {
 }
 
 export function applyQuestionSse(state, eventName, data, upsertSessionSummary) {
+  if (eventName === "tool.secret_request" && data?.secret_request?.id) {
+    if (!(state.secretRequestsById instanceof Map)) state.secretRequestsById = new Map();
+    state.secretRequestsById.set(data.secret_request.id, { ...data.secret_request });
+    if (state.activeSession) {
+      state.activeSession = { ...state.activeSession, status: "awaiting_approval" };
+      upsertSessionSummary(state.activeSession, true);
+    }
+    return;
+  }
+  if (eventName === "secret_request.resolved" && data?.secret_request?.id) {
+    if (!(state.secretRequestsById instanceof Map)) state.secretRequestsById = new Map();
+    state.secretRequestsById.set(data.secret_request.id, { ...data.secret_request });
+    if (state.activeSession?.status === "awaiting_approval" && state.liveTurn) {
+      const pendingQ = Array.from(state.questionsById.values()).some((q) => (q.status || "pending") === "pending");
+      const pendingA = Array.from(state.approvalsById.values()).some((a) => (a.decision || "pending") === "pending");
+      const pendingS = Array.from(state.secretRequestsById.values()).some((r) => (r.status || "pending") === "pending");
+      if (!pendingQ && !pendingA && !pendingS) {
+        state.activeSession = { ...state.activeSession, status: "running" };
+        upsertSessionSummary(state.activeSession, true);
+      }
+    }
+    return;
+  }
   if (eventName === "question.requested" && data?.question?.id) {
     state.questionsById.set(data.question.id, { ...data.question });
     if (state.activeSession) {

@@ -326,6 +326,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
     onCreateSession: (projectId = "") => createNewSession(projectId ? { project_id: projectId } : {}),
     onSyncSession: (id) => hydrateAndSubscribe(id || store.getState().activeSessionId),
     onOpenAutomations: (id) => automationsDrawer.open(id),
+    onOpenVault: () => settingsDrawer.open("vault"),
     onDryRunAutomation: (a) => automationsController.startDryRun(a, (sid) => hydrateAndSubscribe(sid)),
     onEnableAutomation: (a) => automationsController.enableWithTOCTOU(a),
     onDisableAutomation: (a) => automationsController.disableAutomation(a),

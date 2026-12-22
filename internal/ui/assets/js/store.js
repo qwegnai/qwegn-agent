@@ -30,7 +30,7 @@ export function createAgentStore() {
     messages: [],
     toolRunsById: new Map(),
     approvalsById: new Map(),
-    questionsById: new Map(),
+    questionsById: new Map(), secretRequestsById: new Map(),
     plan: null, queue: [], processes: [], subagents: [], agentEdges: [],
     compactions: [],
     liveTurn: null,
@@ -73,7 +73,7 @@ export function createAgentStore() {
   function clearActiveSession() {
     Object.assign(state, {
       activeSessionId: null, activeSession: null, messages: [],
-      toolRunsById: new Map(), approvalsById: new Map(), questionsById: new Map(), plan: null, queue: [], subagents: [], agentEdges: [], compactions: [],
+      toolRunsById: new Map(), approvalsById: new Map(), questionsById: new Map(), secretRequestsById: new Map(), plan: null, queue: [], subagents: [], agentEdges: [], compactions: [],
       liveTurn: null, liveToolOutputs: new Map(), watermarkSeq: 0, ringOldestSeq: 0,
       compacting: false, restartBannerDismissed: false, warnings: [], turnError: null, lastTurnCompletedAt: "",
     });
@@ -334,7 +334,7 @@ export function createAgentStore() {
         return "applied";
       case "message.created": applyMessageCreatedSse(state, data); emit("transcript"); return "applied";
       case "subagent.started": case "subagent.progress": case "subagent.completed": applySubagentSse(state, eventName, data); emit("subagent"); return "applied";
-      case "question.requested": case "question.resolved": applyQuestionSse(state, eventName, data, upsertSessionSummary); emit("question"); return "applied";
+      case "question.requested": case "question.resolved": case "tool.secret_request": case "secret_request.resolved": applyQuestionSse(state, eventName, data, upsertSessionSummary); emit("question"); return "applied";
       case "compaction.started":
         state.compacting = true;
         emit("context");

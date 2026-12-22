@@ -22,7 +22,24 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
   const focusReturnMap = new WeakMap();
 
   const liveEl = h("p", { id: "agent-settings-live", className: "sr-only agent-dialog-live", role: "status", "aria-live": "polite", "aria-atomic": "true" });
-  const closeBtn = h("button", { id: "agent-settings-close-btn", type: "button", className: "btn btn-sm", command: "request-close", commandfor: "agent-settings-dialog", autofocus: true, text: "Close" });
+  const closeBtn = h("button", {
+    id: "agent-settings-close-btn",
+    type: "button",
+    className: "btn btn-sm",
+    autofocus: true,
+    text: "Close",
+    on: {
+      click: () => {
+        if (isDirty) {
+          setDirtyBarVisible(true);
+          keepBtn.focus();
+          return;
+        }
+        setActiveViewInstant("main");
+        if (dialogEl.open) dialogEl.close();
+      },
+    },
+  });
   const pathCodeEl = h("code", { id: "agent-settings-path", className: "mono", text: "~/.qwg/agent/settings.json" });
   const formErrorEl = h("p", { id: "agent-settings-form-error", className: "agent-field-error", role: "alert", hidden: true });
   const dirtyMsgEl = h("span", { id: "agent-settings-dirty-msg", text: "Unsaved changes will be lost." });
@@ -44,18 +61,21 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
     return settings?.sandbox_capability || null;
   }
 
+  function setActiveViewInstant(nextView, focusFn) {
+    mainViewEl.dataset.active = nextView === "main" ? "true" : "false";
+    mainViewEl.inert = nextView !== "main";
+    for (const [key, v] of Object.entries(subviews.views)) {
+      const isAct = key === nextView;
+      v.root.dataset.active = isAct ? "true" : "false";
+      v.root.inert = !isAct;
+    }
+    activeView = nextView;
+    saveBtn.hidden = nextView === "vault";
+    focusFn?.();
+  }
+
   function runViewSwitch(nextView, dir, focusFn) {
-    const apply = () => {
-      mainViewEl.dataset.active = nextView === "main" ? "true" : "false";
-      mainViewEl.inert = nextView !== "main";
-      for (const [key, v] of Object.entries(subviews.views)) {
-        const isAct = key === nextView;
-        v.root.dataset.active = isAct ? "true" : "false";
-        v.root.inert = !isAct;
-      }
-      activeView = nextView;
-      focusFn?.();
-    };
+    const apply = () => setActiveViewInstant(nextView, focusFn);
     const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     if (!reduced && typeof document.startViewTransition === "function") {
       try {
@@ -83,6 +103,12 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
       envDelta = delta;
       recomputeDirty();
     },
+    onOpenVault: () => {
+      subviews.open("vault", snapshot);
+      runViewSwitch("vault", "forward", () => subviews.views.vault?.heading.focus({ preventScroll: true }));
+      announceLocal("Opened Secrets Vault.");
+    },
+    onVaultSummaryChange: (vs) => mainGroups.setVaultSummary(vs),
     onAnnounce: announceLocal,
   });
 
@@ -264,6 +290,7 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
     } catch (err) {
       announceLocal(err?.message || "Could not load Agent settings.", "assertive");
     }
+    api.listSecrets?.().then((vs) => mainGroups.setVaultSummary(vs)).catch(() => {});
   }
 
   for (const [key, { input }] of mainGroups.fields.entries()) {
@@ -358,6 +385,15 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
   observer.observe(dialogEl, { attributes: true, attributeFilter: ["open"] });
 
   return {
+    open(viewName = "main", opts = {}) {
+      if (!dialogEl.open) dialogEl.showModal();
+      refreshOnOpen().then(() => {
+        if (viewName && viewName !== "main" && subviews.views[viewName]) {
+          subviews.open(viewName, snapshot, opts);
+          runViewSwitch(viewName, "forward", () => subviews.views[viewName].heading.focus({ preventScroll: true }));
+        }
+      });
+    },
     update(state) {
       if (state.settings && (!snapshot || (!isDirty && state.settings.updated_at !== snapshot.updated_at))) {
         populateFromSettings(state.settings);

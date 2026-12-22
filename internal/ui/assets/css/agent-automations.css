@@ -326,7 +326,7 @@ dialog#agent-automations-dialog .agent-drawer-foot > .agent-row-actions { justif
 .agent-auto-form-grid input[type="number"],
 .agent-auto-form-grid select,
 .agent-auto-form-grid textarea { inline-size: 100%; box-sizing: border-box; }
-.agent-auto-form-grid label { display: flex; flex-direction: column; gap: 4px; }
+.agent-auto-form-grid > label { display: flex; flex-direction: column; gap: 4px; }
 .agent-auto-form-grid .agent-segmented { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); inline-size: 100%; box-sizing: border-box; }
 .agent-auto-form-grid .agent-segmented-opt { min-inline-size: 0; padding: 3px 4px; font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
 

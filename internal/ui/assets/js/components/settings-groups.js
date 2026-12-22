@@ -181,9 +181,12 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
     )
   );
 
+  const vaultCountBadge = h("span", { id: "agent-vault-count", className: "agent-count-badge mono", text: "0" });
+  const vaultStatusPill = h("span", { id: "agent-vault-status-pill", className: "agent-vault-badge", dataset: { tone: "muted" }, text: "Vault" });
+  const manageVaultBtn = h("button", { id: "agent-open-vault-btn", type: "button", className: "btn btn-primary btn-sm", text: "Manage Vault", on: { click: (ev) => onOpenSubview("vault", ev.currentTarget) } });
   const envCountBadge = h("span", { id: "agent-env-count", className: "agent-count-badge mono", text: "0" });
-  const envSummaryEl = h("div", { id: "agent-env-summary", className: "agent-env-empty", text: "No global environment variables saved yet." });
-  const addEnvBtn = h("button", { id: "agent-add-env-btn", type: "button", className: "btn btn-primary btn-sm", text: "+ Add variable", on: { click: (ev) => onOpenSubview("env", ev.currentTarget, { addNew: true }) } });
+  const envSummaryEl = h("div", { id: "agent-env-summary", className: "agent-env-empty", text: "No plain environment variables saved yet." });
+  const addEnvBtn = h("button", { id: "agent-add-env-btn", type: "button", className: "btn btn-sm", text: "+ Add variable", on: { click: (ev) => onOpenSubview("env", ev.currentTarget, { addNew: true }) } });
   const manageEnvBtn = h("button", { id: "agent-manage-env-btn", type: "button", className: "btn btn-sm", hidden: true, text: "Manage", on: { click: (ev) => onOpenSubview("env", ev.currentTarget) } });
 
   const defaultWebInput = createSwitchInput("agent-set-default-web");
@@ -248,7 +251,8 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
       "fieldset",
       { className: "agent-settings-group" },
       h("legend", { className: "agent-legend-inline" }, "Environment & Runtime"),
-      h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title" }, "Environment variables ", envCountBadge), h("span", { className: "agent-setting-row-desc", text: "Global values injected into commands (masked on read)." })), h("div", { className: "agent-row-actions" }, manageEnvBtn, addEnvBtn)),
+      h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title" }, "Secrets Vault ", vaultCountBadge, " ", vaultStatusPill), h("span", { className: "agent-setting-row-desc", text: "Encrypted write-only API keys & tokens (never visible to agent or UI)." })), manageVaultBtn),
+      h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title" }, "Plain environment variables (non-secret) ", envCountBadge), h("span", { className: "agent-setting-row-desc", text: "Non-secret config injected into commands (masked on read)." })), h("div", { className: "agent-row-actions" }, manageEnvBtn, addEnvBtn)),
       envSummaryEl,
       ...runtimeRows
     ),
@@ -391,7 +395,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
     envCountBadge.textContent = String(envMasked.length);
     manageEnvBtn.hidden = envMasked.length === 0;
     envSummaryEl.textContent = envMasked.length === 0
-      ? "No global environment variables saved yet."
+      ? "No plain environment variables saved yet."
       : `Saved keys: ${envMasked.map((e) => e.key).join(", ")}`;
 
     const keys = Array.isArray(settings.locked_keys) ? settings.locked_keys : Object.keys(locked);
@@ -447,6 +451,13 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
     updateSandboxCapability(capState) {
       syncSandboxBannerText(capState, capState?.override_allowed ? sandboxSwitch.checked : true);
       if (!capState?.override_allowed) sandboxSwitch.checked = true;
+    },
+    setVaultSummary(vs) {
+      if (!vs) return;
+      vaultCountBadge.textContent = String(Array.isArray(vs.secrets) ? vs.secrets.length : 0);
+      if (vs.locked) { vaultStatusPill.dataset.tone = "error"; vaultStatusPill.textContent = "🔒 Locked"; }
+      else if (vs.backend === "keychain") { vaultStatusPill.dataset.tone = "ok"; vaultStatusPill.textContent = "Keychain"; }
+      else { vaultStatusPill.dataset.tone = "warn"; vaultStatusPill.textContent = "File Key"; }
     },
   };
 }

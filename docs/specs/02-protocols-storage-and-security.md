@@ -1035,3 +1035,12 @@ Verified against `QWHttpServer+Cognitive.swift:21-34,160-171` and `QWCognitiveRa
   * `locked.engine_url`: loopback `http://` URL only (`127.0.0.1`, `localhost`, `[::1]`).
   * `locked.approval_ttl_seconds`: `30..1800` (default `300`).
 * **Atomic write:** On `PATCH /v1/agent/settings`, hold an in-process mutex, re-read `locked` from disk (so manual disk edits to `locked` are never clobbered), validate merged `ergonomic`, write `settings.json.tmp.<rand>` (`0o600`), `fsync` file, `os.Rename` over `settings.json`, and `fsync` `~/.qwg/agent/`.
+
+---
+
+## Schema v7 & Secrets Vault Addendum (Spec 08)
+- `CurrentSchemaVersion = 7`: adds `vault_secrets`, `secret_requests`, `vault_audit_log`, and `automations.secret_bindings_json`; boot recovery expires any `pending` `secret_requests` rows.
+- Unified case-folded env firewall in `internal/config/env_firewall.go`: `IsAlwaysScrubbedHostEnvKey` (for Host Mode, Full Access, and external stdio MCP `os.Environ()` filtering) and `IsForbiddenSecretEnvKey` (superset also blocking sandbox-managed vars for Vault and `ShellEnvVars`).
+- Preserves the frozen 8-tool Radix KV prefix byte-for-byte; appends 4 post-prefix Vault tools (`vault_list_secrets`, `request_secret`, `vault_http`, `run_shell_with_secrets`, omitting `request_secret` in subagents and unattended runs).
+- Adds 7 write-only HTTP endpoints under `/v1/agent/secrets*` and `/v1/agent/sessions/{id}/secret-requests/{reqId}` with mandatory `Cache-Control: no-store`, type-only panic recovery logging, and expanded `isSensitiveAttrKey` scrubbing.
+- Removes `Length` from `MaskedShellEnvVar`. See [08-secrets-vault.md](08-secrets-vault.md) for full details.

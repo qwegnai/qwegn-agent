@@ -38,6 +38,36 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
   const cfgInput = h("textarea", { rows: "3", className: "input mono", placeholder: '{"every":"5m"}' });
   const preflightInput = h("input", { type: "text", className: "input select-sm mono", placeholder: "Optional preflight command (exit 2 skips)" });
   const promptInput = h("textarea", { rows: "4", className: "input", placeholder: "Instructions executed inside Seatbelt sandbox…" });
+  const secretsListEl = h("div", { id: "agent-auto-secrets-list", className: "agent-auto-secret-list" });
+  const unscreenedHookCb = h("input", { id: "agent-auto-unscreened-hook", type: "checkbox" });
+  const unscreenedHookNote = h("span", { className: "agent-vault-hint", text: "Unavailable while secrets are bound." });
+  const selectedSecrets = new Set();
+  let availableSecrets = [];
+
+  function syncUnscreenedHookGuard() {
+    const hasSecrets = selectedSecrets.size > 0;
+    unscreenedHookCb.disabled = hasSecrets;
+    if (hasSecrets) unscreenedHookCb.checked = false;
+    unscreenedHookNote.hidden = !hasSecrets;
+  }
+
+  function renderSecretCheckboxes() {
+    if (availableSecrets.length === 0) {
+      secretsListEl.replaceChildren(h("span", { className: "agent-vault-hint", text: "No Secrets Vault entries yet. Add secrets in Settings → Secrets Vault." }));
+      return;
+    }
+    const nodes = availableSecrets.map((s) => {
+      const cb = h("input", { type: "checkbox", value: s.name, checked: selectedSecrets.has(s.name) });
+      cb.addEventListener("change", () => {
+        if (cb.checked) selectedSecrets.add(s.name);
+        else selectedSecrets.delete(s.name);
+        syncUnscreenedHookGuard();
+        markDirty();
+      });
+      return h("label", { className: "agent-auto-secret-chip" }, cb, h("code", { className: "mono", text: s.name }), h("span", { className: "agent-vault-badge", dataset: { tone: "muted" }, text: s.exposure_mode }));
+    });
+    secretsListEl.replaceChildren(...nodes);
+  }
   const previewOut = h("p", { className: "agent-auto-menu-sub mono", hidden: true });
   const errorBox = h("p", { className: "agent-auto-error-box", role: "alert", hidden: true });
 
@@ -101,6 +131,8 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
       trigger_config: triggerConfig,
       preflight_script: preflightInput.value.trim(),
       prompt: promptInput.value,
+      secret_bindings: Array.from(selectedSecrets).sort(),
+      allow_unscreened_webhook: selectedSecrets.size === 0 && Boolean(unscreenedHookCb.checked),
     };
   }
 
@@ -157,6 +189,8 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
               trigger_config_json: JSON.stringify(draft.trigger_config),
               preflight_script: draft.preflight_script,
               prompt: draft.prompt,
+              secret_bindings: draft.secret_bindings,
+              allow_unscreened_webhook: draft.allow_unscreened_webhook,
             });
           } else {
             resp = await api.createAutomation(draft);
@@ -188,6 +222,11 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
       h("label", null, h("span", { className: "agent-field-label", text: "Trigger Config (JSON)" }), cfgInput),
       h("label", null, h("span", { className: "agent-field-label", text: "Preflight Script (optional)" }), preflightInput),
       h("label", null, h("span", { className: "agent-field-label", text: "Prompt" }), promptInput),
+      h("fieldset", { className: "agent-vault-fieldset" }, h("legend", { text: "Secret Bindings (optional)" }), secretsListEl),
+      h("div", { className: "agent-auto-field-stack" },
+        h("label", { for: "agent-auto-unscreened-hook", className: "agent-vault-radio-opt" }, unscreenedHookCb, h("span", { text: "Allow unscreened webhook payloads" })),
+        unscreenedHookNote
+      ),
       errorBox,
       previewOut
     ),
@@ -218,6 +257,18 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
     cfgInput.value = existing?.trigger_config_json || '{"every":"5m"}';
     preflightInput.value = existing?.preflight_script || "";
     promptInput.value = existing?.prompt || "";
+    selectedSecrets.clear();
+    try {
+      const parsed = JSON.parse(existing?.secret_bindings_json || "[]");
+      if (Array.isArray(parsed)) for (const n of parsed) selectedSecrets.add(String(n));
+    } catch (_) {}
+    unscreenedHookCb.checked = Boolean(existing?.allow_unscreened_webhook);
+    syncUnscreenedHookGuard();
+    renderSecretCheckboxes();
+    api.listSecrets?.().then((res) => {
+      availableSecrets = Array.isArray(res?.secrets) ? res.secrets : [];
+      renderSecretCheckboxes();
+    }).catch(() => {});
     saveBtn.textContent = editingId ? "Save Changes" : "Save Disabled Draft";
   }
 
