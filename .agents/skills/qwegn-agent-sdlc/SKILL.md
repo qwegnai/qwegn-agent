@@ -12,7 +12,7 @@ Follow this cadence on every `qwegn-agent` task so `main` stays green for `qwegn
 ## Procedure
 
 1. **Ground Read-Only From Artifacts:**
-   - Read the relevant spec under `docs/specs/` (`01` packages/DAG, `02` protocols/storage/security, `03` WebUI, `04` guard v2, `05` host tiers, `06` full access).
+   - Read the relevant spec under `docs/specs/` (`01` packages/DAG, `02` protocols/storage/security, `03` WebUI, `04` guard v2, `05` host tiers, `06` full access, `07` background automations, `08` secrets vault).
    - Check primary checkout state before creating a worktree:
      ```bash
      git status --short && git branch --show-current && git worktree list
@@ -25,19 +25,20 @@ Follow this cadence on every `qwegn-agent` task so `main` stays green for `qwegn
    - Leave any existing sibling worktrees untouched.
    - **Always pass `cwd` to `run_shell`:** the worktree path (e.g. `out/worktrees/<task>`) for every command inside the worktree, or `"."` for commands at the workspace root. This keeps the session context pill reflecting the active branch and avoids `cd` chains inside command strings.
 3. **Implement Within Architecture & Style Boundaries:**
-   - Keep `go.mod` limited to the 4 allowlisted direct dependencies (`./scripts/check_dag.sh`), `CGO_ENABLED=0`, and Go `1.27`.
-   - Keep every file under `internal/ui/assets/` `<= 500` lines (`800` hard cap), 100% offline, zero `innerHTML`, zero inline `on*=` handlers.
+   - Keep `go.mod` limited to the 7 allowlisted direct dependencies (`./scripts/check_dag.sh`; 3 automation deps — `expr`, `fsnotify`, `robfig/cron/v3` — scoped strictly to `internal/automation`), `CGO_ENABLED=0`, and Go `1.27`.
+   - Keep all Go packages `linux/amd64`-compilable (`make check-cross`): isolate darwin-only syscalls (e.g. `unix.Sysctl`) into `*_darwin.go`/`*_other.go`, keep host-specific tests (e.g. `doctor_test.go`) host-aware without weakening production checks, and place `//go:build ignore` on line 1 of any `.go` helper script under `scripts/`.
+   - Keep every file under `internal/ui/assets/` `<= 500` lines (`800` hard cap), 100% offline, zero `innerHTML` (even inside JS comments — `internal/ui/embed_test.go` scans raw asset text), zero inline `on*=` handlers.
    - Write hermetic tests: use `RealHomeDir: filepath.Join(base, "home")`, inject `sandbox.WithHostEnvProvider` or mock `sandbox.Runner`, register shared teardown with `t.Cleanup(...)` when subtests call `t.Parallel()`, canonicalize temp paths via `filepath.EvalSymlinks` on macOS (`/var` -> `/private/var`), and keep `goleak` clean.
    - Sync affected `docs/specs/*.md` if protocols, policy modes, storage schemas, or UI contracts changed.
 4. **Run Full Verification Gates Inside the Worktree:**
-   - Format and run the full local CI pipeline (pass `cwd` instead of `cd`):
+   - Enable the tracked `.githooks/pre-push` hook once per clone with `make install-hooks` (`core.hooksPath=.githooks`; bypass only via `QWG_SKIP_PRE_PUSH=1`).
+   - Format and run the full local CI pipeline (pass `cwd` instead of `cd`); `make ci` covers `dag`, `lint-webui`, `lint-go` (default + `--build-tags=integration`), pinned `govulncheck`, `check-cross` (`linux/amd64`), `-race` unit tests, `build` (`check_macho.go` + `otool -L`), and `seatbelt-smoke` (`TestSeatbeltSmoke` + `TestSeatbeltExtraFilesFD3`):
      ```bash
      run_shell(command="make fmt && make ci", cwd="out/worktrees/<task>")
      ```
-   - Whenever touching `//go:build integration`, `internal/sandbox`, or `internal/policy`, also run integration lint and targeted integration tests (with `cwd="out/worktrees/<task>"`):
+   - Whenever touching `//go:build integration`, `internal/sandbox`, or `internal/policy`, also run the integration test suite (with `cwd="out/worktrees/<task>"`):
      ```bash
-     run_shell(command="go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run --build-tags=integration ./...", cwd="out/worktrees/<task>")
-     run_shell(command="go test -race -tags=integration -count=1 ./internal/sandbox/... ./internal/policy/...", cwd="out/worktrees/<task>")
+     run_shell(command="make test-integration", cwd="out/worktrees/<task>")
      ```
    - Remove build artifacts (`rm -rf bin`, with `cwd="out/worktrees/<task>"`) and verify `git status --short` contains only intended files.
 5. **Commit, Fast-Forward Merge, Clean Up & Push:**
@@ -68,3 +69,8 @@ Follow this cadence on every `qwegn-agent` task so `main` stays green for `qwegn
 | `git merge --ff-only` fails because `main` advanced | Rebase `<type>/<task>` onto `main` inside the worktree, re-run `make ci`, then retry `git merge --ff-only`. |
 | GitHub Actions `ci` fails after push | Check `gh run view <id> --log-failed` and `gh run list --branch main --limit 3`. Distinguish runner-pool starvation (`steps: []`) and pre-existing unrelated flakes from regressions; after 2 identical fix failures, stop and escalate. |
 | `make ci` leaves untracked `bin/qwg-agent` | Run `rm -rf bin` before `git commit` and `git worktree remove`. |
+| GitHub Actions `ci` cancelled at ~15m with `steps: []` | macOS arm64 (`macos-26`) runner starvation — keep `ci.yml` split across `ubuntu-latest` (`verify`) and `macos-15-intel` (`macos-verify`); never export `GOOS=darwin` around `go run` on Linux (`go install` first, then pass `GOOS=darwin GOARCH=arm64` to the installed binary). |
+| `TestSeatbeltSmoke/git_init_and_status` fails inside git hooks with `extra read path must not reside inside an app bundle` | Git prepends `$(git --exec-path)` (`Xcode.app/.../git-core`) to hook `PATH`; keep the `git --exec-path` stripping logic in `.githooks/pre-push`. |
+| `make check-cross` fails for `linux/amd64` | Isolate darwin-only syscalls (e.g. `unix.Sysctl`) in `*_darwin.go`/`*_other.go` and avoid `_darwin.go` suffixes when code has no darwin-only imports. |
+| `check_dag.sh` fails with `unknown or disallowed package 'scripts'` | Add `//go:build ignore` + blank line at the top of any `.go` helper script under `scripts/`. |
+| `internal/ui/embed_test.go` fails on a JS comment | Never write the literal token `innerHTML` even inside comments under `internal/ui/assets/`. |
