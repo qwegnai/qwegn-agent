@@ -10,6 +10,7 @@ import { createAutomationsDock } from "./automations-dock.js";
 import { createChatImporter } from "./chat-importer.js";
 import { createMcpPanel } from "./mcp-panel.js";
 import { createProjectCreateForm } from "./project-create-form.js";
+import { createProjectPages } from "./project-pages.js";
 
 const STATUS_BADGE_MAP = {
   idle: { glyph: "●", label: "Idle" },
@@ -19,6 +20,14 @@ const STATUS_BADGE_MAP = {
   error: { glyph: "✕", label: "Error" },
   archived: { glyph: "▪", label: "Archived" },
 };
+
+function matchesQuery(s, q) {
+  if (!q) return true;
+  return (
+    String(s.title || "").toLowerCase().includes(q) ||
+    String(s.workspace_root || "").toLowerCase().includes(q)
+  );
+}
 
 /**
  * Mounts the Session Sidebar and 1-Click Browser Chat Importer.
@@ -44,6 +53,13 @@ export function createSidebar(container, store, api, bridge, callbacks) {
   let newProjFormOpen = false;
   let creatingProject = false;
   const userToggledProjects = new Map();
+  const projectPages = createProjectPages(store, api, {
+    onUpdate: () => {
+      const st = store.getState();
+      projectPages.sync(st);
+      renderSessionList(st);
+    },
+  });
 
   const newBtn = h("button", {
     id: "agent-new-session-btn",
@@ -234,16 +250,44 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     return h("li", { className: isActive ? "agent-session-item is-active" : "agent-session-item", dataset: { sessionId: session.id } }, selectBtn, actionsEl);
   }
 
+  function buildProjectChatNodes(proj, page, chats, state) {
+    if (projectPages.isFailed(proj.id)) {
+      return [
+        h("li", { className: "agent-project-chats-note" },
+          h("span", { text: "Could not load sessions. " }),
+          h("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "Retry",
+            on: { click: () => projectPages.retry(proj.id) },
+          })),
+      ];
+    }
+    if (!page.loaded && page.loading) {
+      return [h("li", { className: "agent-project-chats-note", text: "Loading…" })];
+    }
+    const nodes = chats.map((s) => buildSessionItemNode(s, state));
+    if (page.loaded && page.nextCursor) {
+      nodes.push(
+        h("li", { className: "agent-project-chats-more" },
+          h("button", {
+            type: "button",
+            className: "btn btn-sm agent-project-load-more",
+            text: page.loading ? "Loading…" : "Load more",
+            disabled: page.loading,
+            on: { click: () => projectPages.loadMore(proj.id) },
+          }))
+      );
+    }
+    return nodes;
+  }
+
   function renderSessionList(state) {
     const q = state.filterQuery.trim().toLowerCase();
     const showRuns = Boolean(state.includeAutomationRuns);
     const filtered = state.sessions.filter((s) => {
       if (!showRuns && s.origin === "automation" && s.id !== state.activeSessionId) return false;
-      if (!q) return true;
-      return (
-        String(s.title || "").toLowerCase().includes(q) ||
-        String(s.workspace_root || "").toLowerCase().includes(q)
-      );
+      return matchesQuery(s, q);
     });
 
     const projects = Array.isArray(state.projects) ? state.projects : [];
@@ -318,11 +362,15 @@ export function createSidebar(container, store, api, bridge, callbacks) {
       )
     );
 
+    projectPages.prune(projects.map((p) => p.id));
     for (const proj of projects) {
-      const chats = byProject.get(proj.id) || [];
+      const page = projectPages.getPage(proj.id);
+      const rawChats = page.loaded ? page.sessions : (byProject.get(proj.id) || []);
+      const chats = rawChats.filter((s) => matchesQuery(s, q));
       if (q && chats.length === 0 && !proj.name.toLowerCase().includes(q)) continue;
       const hasActive = proj.id === activeProjectId || chats.some((s) => s.id === state.activeSessionId);
       const isCollapsed = resolveCollapsed(proj.id, hasActive);
+      if (!isCollapsed) projectPages.ensureLoaded(proj.id);
       const branchPill = proj.git_branch
         ? h("span", { className: "agent-project-branch-pill", title: `Git branch: ${proj.git_branch}`, text: `⎇ ${proj.git_branch}` })
         : null;
@@ -386,7 +434,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
               })
             )
           ),
-          h("ul", { className: "agent-project-chats", hidden: isCollapsed }, chats.map((s) => buildSessionItemNode(s, state)))
+          h("ul", { className: "agent-project-chats", hidden: isCollapsed }, buildProjectChatNodes(proj, page, chats, state))
         )
       );
     }
@@ -398,6 +446,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
 
   return {
     update(state, reason = "init") {
+      projectPages.sync(state);
       if (state.nextCursor) serverHasMore = true;
       asideEl.hidden = Boolean(state.sidebarCollapsed);
       collapseBtn.setAttribute("aria-expanded", state.sidebarCollapsed ? "false" : "true");
@@ -410,6 +459,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     destroy() {
       window.clearTimeout(searchDebounce);
       filterInput.removeEventListener("input", onFilterInput);
+      projectPages.destroy();
       importer.destroy();
       if (automationsDock) automationsDock.destroy();
       mcpPanel.destroy();

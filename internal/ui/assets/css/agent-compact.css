@@ -288,6 +288,18 @@ details.agent-compact-pill[open] > summary .agent-pill-chev {
   gap: 2px;
 }
 
+.agent-project-chats-note {
+  padding: 4px 6px;
+  font-size: 11px;
+  color: #8b94a5;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-project-chats-more { display: flex; }
+.agent-project-load-more { inline-size: 100%; }
+
 /* Sidebar Live MCP Panel */
 .agent-mcp-panel { display: flex; flex-direction: column; border-top: 1px solid rgba(255, 255, 255, 0.1); padding-top: 8px; margin-top: 6px; max-height: 250px; flex-shrink: 0; }
 .agent-mcp-panel.is-collapsed .agent-mcp-header-row { padding-bottom: 0; }

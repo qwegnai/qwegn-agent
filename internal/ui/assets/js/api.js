@@ -116,6 +116,8 @@ export function createAgentApi(bridge = null) {
     if (params.cursor) qs.set("cursor", params.cursor);
     if (params.q) qs.set("q", params.q);
     if (params.includeAutomations) qs.set("include_automations", "true");
+    // Presence-sensitive: projectId === "" sends project_id= (project-less sessions only).
+    if (params.projectId !== undefined) qs.set("project_id", params.projectId);
     return requestJson("GET", `/v1/agent/sessions?${qs.toString()}`);
   }
 

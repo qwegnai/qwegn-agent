@@ -536,6 +536,43 @@ func TestListSessionsEscapesWildcards(t *testing.T) {
 	}
 }
 
+func TestListSessionsProjectFilter(t *testing.T) {
+	t.Parallel()
+	st := openTestStore(t)
+	ctx := t.Context()
+
+	proj, err := st.CreateProject(ctx, store.Project{Name: "proj-x"})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	projID := proj.ID
+	_, _ = st.CreateSession(ctx, store.Session{Title: "A", ProjectID: &projID})
+	_, _ = st.CreateSession(ctx, store.Session{Title: "B", ProjectID: &projID})
+	_, _ = st.CreateSession(ctx, store.Session{Title: "C"})
+
+	// nil ProjectID -> all sessions.
+	page, err := st.ListSessions(ctx, store.SessionListFilter{})
+	if err != nil || len(page.Sessions) != 3 {
+		t.Fatalf("nil ProjectID: page=%+v err=%v", page, err)
+	}
+	// Specific ProjectID -> only that project's sessions.
+	page, err = st.ListSessions(ctx, store.SessionListFilter{ProjectID: &projID})
+	if err != nil || len(page.Sessions) != 2 {
+		t.Fatalf("specific ProjectID: page=%+v err=%v", page, err)
+	}
+	for _, s := range page.Sessions {
+		if s.ProjectID == nil || *s.ProjectID != projID {
+			t.Fatalf("session outside project leaked: %+v", s)
+		}
+	}
+	// Empty-string ProjectID -> only project-less sessions.
+	empty := ""
+	page, err = st.ListSessions(ctx, store.SessionListFilter{ProjectID: &empty})
+	if err != nil || len(page.Sessions) != 1 || page.Sessions[0].Title != "C" {
+		t.Fatalf("empty ProjectID: page=%+v err=%v", page, err)
+	}
+}
+
 func TestSessionPlanAndUserQuestionsV3(t *testing.T) {
 	t.Parallel()
 	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)

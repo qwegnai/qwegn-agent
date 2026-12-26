@@ -188,7 +188,7 @@ Request: `{ "path": "~/Developer/my-repo" }`. Response `200`:
 
 #### Sessions CRUD (`GET/POST /v1/agent/sessions`, `GET/PATCH/DELETE /v1/agent/sessions/:id`)
 
-* **`GET /v1/agent/sessions`** query params: `include_archived` (`bool`, default `false`), `limit` (`1..200`, default `50`), `cursor` (opaque `<updated_at_ms>:<id>`), `q` (optional case-insensitive title substring). Response `200 OK`:
+* **`GET /v1/agent/sessions`** query params: `include_archived` (`bool`, default `false`), `limit` (`1..200`, default `50`), `cursor` (opaque `<updated_at_ms>:<id>`), `q` (optional case-insensitive title substring), `project_id` (optional, presence-sensitive: absent = no project filter; empty value = project-less sessions only; otherwise exact project match). Response `200 OK`:
   ```json
   {
     "sessions": [ { "...SessionSummary (identical shape to session object below)..." } ],
