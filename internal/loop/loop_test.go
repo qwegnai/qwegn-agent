@@ -176,7 +176,11 @@ func newTestHarness(t *testing.T, eng *fakeEngine, mode config.ApprovalMode) *te
 
 func waitForSessionStatus(t *testing.T, st *store.Store, sessID string, want ...store.SessionStatus) store.Session {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	// Generous deadline: multi-step autopilot tests (e.g. the 28-step
+	// ergonomic-cap test) run many loop iterations; under -race and parallel
+	// suite load each iteration can take hundreds of ms, so a tight 5s cap
+	// was flaky. Turns still complete in ms normally; this only bounds hangs.
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		s, err := st.GetSession(t.Context(), sessID)
 		if err == nil && slices.Contains(want, s.Status) {
