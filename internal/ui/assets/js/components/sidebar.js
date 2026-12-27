@@ -4,30 +4,15 @@
  * batches POST /v1/agent/sessions/import <= 24 MiB, and preserves localStorage intact.
  */
 
-import { buildSessionTabUrl, formatCompactAge, formatRelativeTime, h, iconSvg, replaceContent } from "../dom.js";
+import { h, iconSvg, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
+import { createArchiveToast, patchSessionArchived } from "./archive-ui.js";
 import { createAutomationsDock } from "./automations-dock.js";
 import { createChatImporter } from "./chat-importer.js";
 import { createMcpPanel } from "./mcp-panel.js";
 import { createProjectCreateForm } from "./project-create-form.js";
 import { createProjectPages } from "./project-pages.js";
-
-const STATUS_BADGE_MAP = {
-  idle: { glyph: "●", label: "Idle" },
-  running: { glyph: "◐", label: "Running" },
-  awaiting_approval: { glyph: "⚠", label: "Approval" },
-  paused: { glyph: "⏸", label: "Paused" },
-  error: { glyph: "✕", label: "Error" },
-  archived: { glyph: "▪", label: "Archived" },
-};
-
-function matchesQuery(s, q) {
-  if (!q) return true;
-  return (
-    String(s.title || "").toLowerCase().includes(q) ||
-    String(s.workspace_root || "").toLowerCase().includes(q)
-  );
-}
+import { buildSessionItemNode, matchesQuery } from "./session-item.js";
 
 /**
  * Mounts the Session Sidebar and 1-Click Browser Chat Importer.
@@ -143,6 +128,54 @@ export function createSidebar(container, store, api, bridge, callbacks) {
       },
     },
   });
+  const archivedChipBtn = h("button", {
+    id: "agent-sidebar-archived-chip",
+    type: "button",
+    className: "agent-auto-filter-chip",
+    "aria-pressed": "false",
+    title: "Show archived sessions",
+    text: "Archived",
+    on: {
+      click: () => {
+        const next = !store.getState().archivedView;
+        store.setArchivedView(next);
+        archivedChipBtn.setAttribute("aria-pressed", next ? "true" : "false");
+        callbacks.onRemoteFilter?.(store.getState().filterQuery.trim());
+      },
+    },
+  });
+  const sidebarTitleEl = h("h2", { className: "panel-title", text: "Sessions" });
+  const archiveToast = createArchiveToast(callbacks.rootEl);
+  const archiveActions = {
+    onArchiveSession: (session) => {
+      patchSessionArchived(api, store, session.id, true).then((res) => {
+        if (!res.ok) {
+          announce(callbacks.rootEl, res.message || "Failed to archive session.", "assertive");
+          return;
+        }
+        const title = res.session?.title || "session";
+        announce(callbacks.rootEl, `Archived "${title}"`);
+        archiveToast.show(`Archived "${title}"`, "Undo", () => {
+          patchSessionArchived(api, store, session.id, false).then((r) => {
+            if (r.ok) {
+              callbacks.onRemoteFilter?.(store.getState().filterQuery.trim());
+              announce(callbacks.rootEl, "Session restored");
+            }
+          });
+        });
+      });
+    },
+    onUnarchiveSession: (session) => {
+      patchSessionArchived(api, store, session.id, false).then((res) => {
+        if (!res.ok) {
+          announce(callbacks.rootEl, res.message || "Failed to unarchive session.", "assertive");
+          return;
+        }
+        announce(callbacks.rootEl, "Session restored to active sessions");
+        callbacks.onRemoteFilter?.(store.getState().filterQuery.trim());
+      });
+    },
+  };
   const automationsDock = callbacks.automationsController
     ? createAutomationsDock({
         store,
@@ -166,11 +199,11 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     h(
       "div",
       { className: "agent-sidebar-head" },
-      h("h2", { className: "panel-title", text: "Sessions" }),
+      sidebarTitleEl,
       h("div", { className: "agent-sidebar-actions" }, newBtn, newProjBtn, collapseBtn)
     ),
     newProjFormEl,
-    h("div", { className: "agent-search-row" }, searchEl, runsChipBtn),
+    h("div", { className: "agent-search-row" }, searchEl, runsChipBtn, archivedChipBtn),
     listEl,
     loadMoreBtn,
     importer.el,
@@ -194,62 +227,6 @@ export function createSidebar(container, store, api, bridge, callbacks) {
   };
   filterInput.addEventListener("input", onFilterInput);
 
-  function buildSessionItemNode(session, state) {
-    const isActive = session.id === state.activeSessionId;
-    const badge = STATUS_BADGE_MAP[session.status] || STATUS_BADGE_MAP.idle;
-    const titleText = session.title || "Untitled session";
-    const metaTitle = `${badge.label} · ${formatRelativeTime(session.updated_at)}`;
-
-    const selectBtn = h(
-      "button",
-      {
-        type: "button",
-        className: "agent-session-select-btn",
-        "aria-current": isActive ? "page" : null,
-        on: { click: () => callbacks.onSelectSession(session.id) },
-      },
-      h("span", {
-        className: `agent-session-glyph is-${session.status || "idle"}`,
-        title: badge.label,
-        "aria-hidden": "true",
-        text: badge.glyph,
-      }),
-      h("span", { className: "agent-session-title", title: titleText, text: titleText }),
-      h("span", { className: "agent-session-age mono", title: metaTitle, text: formatCompactAge(session.updated_at) })
-    );
-
-    const openTabLink = h(
-      "a",
-      {
-        className: "agent-session-action agent-session-popout",
-        href: buildSessionTabUrl(session.id),
-        target: "_blank",
-        rel: "noopener noreferrer",
-        "aria-label": `Open ${titleText} in new tab`,
-        title: "Open in new tab",
-        on: { click: (ev) => ev.stopPropagation() },
-      },
-      iconSvg("external-link")
-    );
-
-    const delBtn = h("button", {
-      type: "button",
-      className: "agent-session-del",
-      "aria-label": `Delete session ${titleText}`,
-      title: `Delete session ${titleText}`,
-      text: "×",
-      on: {
-        click: (ev) => {
-          ev.stopPropagation();
-          callbacks.onDeleteSession(session.id);
-        },
-      },
-    });
-
-    const actionsEl = h("span", { className: "agent-session-actions" }, openTabLink, delBtn);
-    return h("li", { className: isActive ? "agent-session-item is-active" : "agent-session-item", dataset: { sessionId: session.id } }, selectBtn, actionsEl);
-  }
-
   function buildProjectChatNodes(proj, page, chats, state) {
     if (projectPages.isFailed(proj.id)) {
       return [
@@ -266,7 +243,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     if (!page.loaded && page.loading) {
       return [h("li", { className: "agent-project-chats-note", text: "Loading…" })];
     }
-    const nodes = chats.map((s) => buildSessionItemNode(s, state));
+    const nodes = chats.map((s) => buildSessionItemNode(s, state, { callbacks: archiveActions }));
     if (page.loaded && page.nextCursor) {
       nodes.push(
         h("li", { className: "agent-project-chats-more" },
@@ -284,8 +261,18 @@ export function createSidebar(container, store, api, bridge, callbacks) {
 
   function renderSessionList(state) {
     const q = state.filterQuery.trim().toLowerCase();
+    if (state.archivedView) {
+      const archived = state.sessions.filter((s) => s.status === "archived" && matchesQuery(s, q));
+      if (archived.length === 0) {
+        replaceContent(listEl, h("li", { className: "agent-empty-state", text: q ? "No matching archived sessions." : "No archived sessions." }));
+        return;
+      }
+      replaceContent(listEl, archived.map((s) => buildSessionItemNode(s, state, { archivedMode: true, callbacks: archiveActions })));
+      return;
+    }
     const showRuns = Boolean(state.includeAutomationRuns);
     const filtered = state.sessions.filter((s) => {
+      if (s.status === "archived") return false;
       if (!showRuns && s.origin === "automation" && s.id !== state.activeSessionId) return false;
       return matchesQuery(s, q);
     });
@@ -358,7 +345,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
           ),
           h("button", { type: "button", className: "agent-project-add-chat", title: "New Chat", text: "+", on: { click: () => callbacks.onCreateSession("") } })
         ),
-        h("ul", { className: "agent-project-chats", hidden: quickCollapsed }, quickChats.map((s) => buildSessionItemNode(s, state)))
+        h("ul", { className: "agent-project-chats", hidden: quickCollapsed }, quickChats.map((s) => buildSessionItemNode(s, state, { callbacks: archiveActions })))
       )
     );
 
@@ -451,6 +438,10 @@ export function createSidebar(container, store, api, bridge, callbacks) {
       asideEl.hidden = Boolean(state.sidebarCollapsed);
       collapseBtn.setAttribute("aria-expanded", state.sidebarCollapsed ? "false" : "true");
       loadMoreBtn.hidden = !state.nextCursor;
+      const archivedView = Boolean(state.archivedView);
+      archivedChipBtn.setAttribute("aria-pressed", archivedView ? "true" : "false");
+      filterInput.placeholder = archivedView ? "Filter archived…" : "Filter sessions…";
+      sidebarTitleEl.textContent = archivedView ? "Archived" : "Sessions";
       if (LIST_REASONS.has(reason)) renderSessionList(state);
       if (reason === "mcp" || reason === "init") mcpPanel.update(state);
       if (automationsDock && (reason === "automations" || reason === "init")) automationsDock.update(state);
@@ -459,6 +450,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     destroy() {
       window.clearTimeout(searchDebounce);
       filterInput.removeEventListener("input", onFilterInput);
+      archiveToast.destroy();
       projectPages.destroy();
       importer.destroy();
       if (automationsDock) automationsDock.destroy();

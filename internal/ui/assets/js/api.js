@@ -112,6 +112,7 @@ export function createAgentApi(bridge = null) {
   function listSessions(params = {}) {
     const qs = new URLSearchParams();
     qs.set("include_archived", params.includeArchived ? "true" : "false");
+    if (params.onlyArchived) qs.set("only_archived", "true");
     qs.set("limit", String(params.limit || 50));
     if (params.cursor) qs.set("cursor", params.cursor);
     if (params.q) qs.set("q", params.q);

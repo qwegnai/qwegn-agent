@@ -51,6 +51,7 @@ Matches Qwegn's OpenAI-compatible `{"error": {...}}` envelope (`QWHttpServer+Rou
 | `409` | `conflict_error` | `SESSION_BUSY` | New turn, compaction, undo, or workspace change while `running`/`awaiting_approval` |
 | `409` | `conflict_error` | `IDEMPOTENCY_CONFLICT` | Same `idempotency_key` reused within TTL with a different request payload |
 | `409` | `conflict_error` | `SESSION_NOT_PAUSED` | `POST .../continue` when `status != "paused"` |
+| `409` | `conflict_error` | `SESSION_ARCHIVED` | Turn, continue, or compaction against `status = "archived"` (unarchive first) |
 | `409` | `conflict_error` | `APPROVAL_ALREADY_RESOLVED`, `APPROVAL_EXPIRED` | Approval clicked twice or past `expires_at` |
 | `409` | `conflict_error` | `UNDO_DRIFT_CONFLICT`, `UNDO_UNSUPPORTED` | File hash mismatch (unless `force: true`), already undone, or non-`edit_file` run |
 | `409` | `conflict_error` | `ACTIVE_RUN_CONFLICT` | `QWServer` `/v1/update/install` blocked while `active_runs > 0` |
@@ -188,7 +189,7 @@ Request: `{ "path": "~/Developer/my-repo" }`. Response `200`:
 
 #### Sessions CRUD (`GET/POST /v1/agent/sessions`, `GET/PATCH/DELETE /v1/agent/sessions/:id`)
 
-* **`GET /v1/agent/sessions`** query params: `include_archived` (`bool`, default `false`), `limit` (`1..200`, default `50`), `cursor` (opaque `<updated_at_ms>:<id>`), `q` (optional case-insensitive title substring), `project_id` (optional, presence-sensitive: absent = no project filter; empty value = project-less sessions only; otherwise exact project match). Response `200 OK`:
+* **`GET /v1/agent/sessions`** query params: `include_archived` (`bool`, default `false`), `only_archived` (`bool`, default `false`; when `true` returns archived sessions only and takes precedence over `include_archived`), `limit` (`1..200`, default `50`), `cursor` (opaque `<updated_at_ms>:<id>`), `q` (optional case-insensitive title substring), `project_id` (optional, presence-sensitive: absent = no project filter; empty value = project-less sessions only; otherwise exact project match). Response `200 OK`:
   ```json
   {
     "sessions": [ { "...SessionSummary (identical shape to session object below)..." } ],
@@ -218,7 +219,7 @@ Request: `{ "path": "~/Developer/my-repo" }`. Response `200`:
     "archived": false
   }
   ```
-  Rejects changing `workspace_root`, `system_prompt`, or `archived` while `status IN ('running','awaiting_approval')` with `409 SESSION_BUSY`. `archived: true` transitions `idle|paused|error -> archived`; `archived: false` transitions `archived -> idle`. Response `200 OK`: `{ "session": SessionSummary }`.
+  Rejects changing `workspace_root`, `system_prompt`, or `archived` while `status IN ('running','awaiting_approval')` with `409 SESSION_BUSY`. `archived: true` transitions `idle|paused|error -> archived`, stamps `archived_at`, and clears `pause_reason`; `archived: false` transitions `archived -> idle` and clears `archived_at`. Turns, continue, and compaction against an archived session fail with `409 SESSION_ARCHIVED`. Response `200 OK`: `{ "session": SessionSummary }`.
 * **`DELETE /v1/agent/sessions/:id`** cancels any active turn first, deletes the session row (cascading child rows), removes `scratch/<id>/`, and triggers async blob GC. Response `200 OK`: `{ "deleted": true, "session_id": "019b2e8a-..." }`.
 * **`GET /v1/agent/sessions/:id`** hydration response (MUST capture `snapshot_seq` from `EventHub` **before** reading SQLite + `live_turn`, so any concurrent event emitted mid-read has `seq > snapshot_seq` and replays idempotently without drops):
   ```json
@@ -539,7 +540,7 @@ All **5 gates** MUST then pass in order (any failure returns JSON `{"error":...}
 
 ### 3.2 Schema Versioning & Downgrade Guard (`PRAGMA user_version`)
 
-* `const CurrentSchemaVersion = 1`.
+* `const CurrentSchemaVersion = 9`. Schema revisions after v1 add columns/tables in place (e.g. v6 `sessions.origin`, v9 `sessions.archived_at` plus the partial index `idx_sessions_archived`); §3.3 shows the v1 baseline DDL only — see `internal/store/migrations.go` for the full v1→v9 history.
 * On `store.Open(ctx, dataDir)`:
   1. Read `PRAGMA user_version`.
   2. If `version > CurrentSchemaVersion`: **fail closed** with `ErrSchemaNewerThanBinary` (`"state.db schema version %d exceeds supported version %d"`). Do not modify the database.

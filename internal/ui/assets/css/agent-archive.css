@@ -1,0 +1,31 @@
+/* Conversation archiving: read-only banner + undo toast (Spec 03 §4.2). */
+#agent-root .agent-archive-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: var(--accent-soft, rgba(103, 200, 255, 0.12));
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  font-size: 13px;
+  color: var(--ink, inherit);
+}
+
+#agent-root .agent-archive-banner[hidden] { display: none; }
+
+#agent-root .agent-archive-banner-text { flex: 1 1 auto; min-inline-size: 0; }
+
+#agent-root .agent-archive-toast {
+  position: fixed;
+  inset-block-end: 18px;
+  inset-inline-end: 18px;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-elevated, #1b1e26);
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font-size: 13px;
+}

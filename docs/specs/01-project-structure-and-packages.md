@@ -511,7 +511,7 @@ const (
 
 // Domain structs map 1:1 to the 8 SQLite tables defined in Spec 02 §3.3:
 // sessions, blobs, messages, message_parts, tool_runs, approvals, session_allow_rules, compactions.
-type Session struct { /* ID, ParentSessionID, ForkFromSeq, Title, WorkspacePath, ApprovalMode, ModelID, SystemPrompt, ParamsJSON, CacheSalt, QwgSessionID, QwgNodeID, ImportSourceID, EnabledMCPsJSON, TokensInput, TokensOutput, TokensCacheRead, LastPromptTokens, SummaryFiles, Status, PauseReason, InterruptedOnRestart, CreatedAt, UpdatedAt */ }
+type Session struct { /* ID, ParentSessionID, ForkFromSeq, Title, WorkspacePath, ApprovalMode, ModelID, SystemPrompt, ParamsJSON, CacheSalt, QwgSessionID, QwgNodeID, ImportSourceID, EnabledMCPsJSON, TokensInput, TokensOutput, TokensCacheRead, LastPromptTokens, SummaryFiles, Status, PauseReason, InterruptedOnRestart, CreatedAt, UpdatedAt, ArchivedAt */ }
 type Blob struct { /* SHA256, Purpose, MIME, Bytes, Name, CreatedAt */ }
 type Message struct { /* ID, SessionID, Seq, Role, QwgNodeID, QwgResponseID, CompactionState, UsageJSON, CreatedAt */ }
 type MessagePart struct { /* ID, MessageID, Seq, Kind, TextBody, PayloadJSON, BlobID */ }
@@ -526,12 +526,13 @@ type SessionPatch struct {
     ApprovalMode  *config.ApprovalMode
     SystemPrompt  *string
     ParamsJSON    *string
-    Archived      *bool // Toggles archived/idle only; prevents forging running/paused via PATCH.
+    Archived      *bool // Toggles archived/idle only; prevents forging running/paused via PATCH. Archive stamps ArchivedAt and clears PauseReason; unarchive clears ArchivedAt.
 }
 
 type SessionListFilter struct {
     IncludeArchived bool
-    Limit           int // Default 50
+    OnlyArchived    bool // Archived-only listing; wins over IncludeArchived when both set.
+    Limit           int  // Default 50
     Cursor          string
     Query           string
 }

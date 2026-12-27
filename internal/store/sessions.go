@@ -93,7 +93,10 @@ func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 func buildSessionListWhere(filter SessionListFilter) ([]string, []any, error) {
 	var where []string
 	var args []any
-	if !filter.IncludeArchived {
+	switch {
+	case filter.OnlyArchived:
+		where = append(where, "status = 'archived'")
+	case !filter.IncludeArchived:
 		where = append(where, "status != 'archived'")
 	}
 	if !filter.IncludeSubagents {
@@ -289,11 +292,11 @@ func (s *Store) UpdateSession(ctx context.Context, id string, patch SessionPatch
 		if _, err := tx.ExecContext(ctx, `
 UPDATE sessions
 SET title = ?, project_id = ?, preset_id = ?, workspace_path = ?, approval_mode = ?, system_prompt = ?,
-    params_json = ?, status = ?, pause_reason = ?, updated_at = ?
+    params_json = ?, status = ?, pause_reason = ?, updated_at = ?, archived_at = ?
 WHERE id = ?`,
 			curr.Title, curr.ProjectID, curr.PresetID, curr.WorkspacePath, string(curr.ApprovalMode), curr.SystemPrompt,
 			curr.ParamsJSON, string(curr.Status), nullablePause(curr.PauseReason),
-			curr.UpdatedAt.UnixMilli(), curr.ID,
+			curr.UpdatedAt.UnixMilli(), nullableTimeMS(curr.ArchivedAt), curr.ID,
 		); err != nil {
 			return fmt.Errorf("store: update session %s: %w", id, err)
 		}
@@ -541,8 +544,10 @@ func applySessionPatch(curr *Session, patch SessionPatch, now time.Time) {
 		if *patch.Archived {
 			curr.Status = SessionArchived
 			curr.PauseReason = PauseReasonNone
+			curr.ArchivedAt = &now
 		} else if curr.Status == SessionArchived {
 			curr.Status = SessionIdle
+			curr.ArchivedAt = nil
 		}
 	}
 	curr.UpdatedAt = now
@@ -589,7 +594,7 @@ SELECT id, project_id, preset_id, parent_session_id, fork_from_seq, title, works
        model_id, system_prompt, params_json, cache_salt, qwg_session_id, qwg_node_id,
        import_source_id, enabled_mcps_json, tokens_input, tokens_output, tokens_cache_read,
        last_prompt_tokens, summary_files, status, origin, pause_reason, interrupted_on_restart,
-       created_at, updated_at
+       created_at, updated_at, archived_at
 FROM sessions`
 
 func insertSessionTx(ctx context.Context, tx *sql.Tx, sess Session) error {
@@ -603,15 +608,15 @@ INSERT INTO sessions (
   model_id, system_prompt, params_json, cache_salt, qwg_session_id, qwg_node_id,
   import_source_id, enabled_mcps_json, tokens_input, tokens_output, tokens_cache_read,
   last_prompt_tokens, summary_files, status, origin, pause_reason, interrupted_on_restart,
-  created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  created_at, updated_at, archived_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.ID, sess.ProjectID, sess.PresetID, sess.ParentSessionID, sess.ForkFromSeq, sess.Title, sess.WorkspacePath,
 		string(sess.ApprovalMode), sess.ModelID, sess.SystemPrompt, sess.ParamsJSON,
 		sess.CacheSalt, sess.QwgSessionID, sess.QwgNodeID, sess.ImportSourceID,
 		sess.EnabledMCPsJSON, sess.TokensInput, sess.TokensOutput, sess.TokensCacheRead,
 		sess.LastPromptTokens, sess.SummaryFiles, string(sess.Status), string(origin),
 		nullablePause(sess.PauseReason), boolToInt(sess.InterruptedOnRestart),
-		sess.CreatedAt.UnixMilli(), sess.UpdatedAt.UnixMilli(),
+		sess.CreatedAt.UnixMilli(), sess.UpdatedAt.UnixMilli(), nullableTimeMS(sess.ArchivedAt),
 	)
 	if err != nil {
 		return fmt.Errorf("store: insert session %s: %w", sess.ID, err)
@@ -639,13 +644,14 @@ func scanSession(r rowScanner) (Session, error) {
 		interrupted int
 		createdMS   int64
 		updatedMS   int64
+		archivedMS  sql.NullInt64
 	)
 	err := r.Scan(
 		&sess.ID, &projectID, &sess.PresetID, &parentID, &forkSeq, &sess.Title, &sess.WorkspacePath, &mode,
 		&modelID, &sess.SystemPrompt, &sess.ParamsJSON, &sess.CacheSalt, &sess.QwgSessionID, &qwgNodeID,
 		&importID, &sess.EnabledMCPsJSON, &sess.TokensInput, &sess.TokensOutput, &sess.TokensCacheRead,
 		&sess.LastPromptTokens, &sess.SummaryFiles, &status, &origin, &pauseReason, &interrupted,
-		&createdMS, &updatedMS,
+		&createdMS, &updatedMS, &archivedMS,
 	)
 	if err != nil {
 		return Session{}, err
@@ -665,5 +671,6 @@ func scanSession(r rowScanner) (Session, error) {
 	sess.InterruptedOnRestart = interrupted != 0
 	sess.CreatedAt = timeFromMS(createdMS)
 	sess.UpdatedAt = timeFromMS(updatedMS)
+	sess.ArchivedAt = nullTimeFromMS(archivedMS)
 	return sess, nil
 }

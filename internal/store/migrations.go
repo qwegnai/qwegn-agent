@@ -359,6 +359,7 @@ func (s *Store) applyPendingMigrationsTx(ctx context.Context, tx *sql.Tx, versio
 		{5, applySchemaV6Tx},
 		{6, applySchemaV7Tx},
 		{7, applySchemaV8Tx},
+		{8, applySchemaV9Tx},
 	}
 	for _, st := range steps {
 		if version == st.from {
@@ -687,6 +688,27 @@ func applySchemaV8Tx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("store: v8 foreign key check: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 8"); err != nil {
+		return fmt.Errorf("store: set user_version: %w", err)
+	}
+	return nil
+}
+
+// schemaV9DDL adds the nullable archived_at timestamp to sessions, backfills
+// it from updated_at for sessions already archived under schema v8, and creates
+// a partial index backing the archived-sessions panel query.
+const schemaV9DDL = `
+ALTER TABLE sessions ADD COLUMN archived_at INTEGER;
+
+UPDATE sessions SET archived_at = updated_at WHERE status = 'archived' AND archived_at IS NULL;
+
+CREATE INDEX idx_sessions_archived ON sessions(updated_at DESC, id DESC) WHERE status = 'archived';
+`
+
+func applySchemaV9Tx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV9DDL); err != nil {
+		return fmt.Errorf("store: apply v9 schema: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 9"); err != nil {
 		return fmt.Errorf("store: set user_version: %w", err)
 	}
 	return nil

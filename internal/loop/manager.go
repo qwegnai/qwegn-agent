@@ -28,6 +28,8 @@ const defaultContextBudget = 32768
 var (
 	// ErrSessionBusy reports an active running/awaiting_approval turn blocking a conflicting mutation.
 	ErrSessionBusy = errors.New("loop: session already has an active run")
+	// ErrSessionArchived reports a mutation attempted on an archived session (unarchive first).
+	ErrSessionArchived = errors.New("loop: session is archived")
 	// ErrSessionNotPaused reports POST .../continue invoked on a non-paused session.
 	ErrSessionNotPaused = errors.New("loop: session is not paused")
 	// ErrApprovalExpired reports an approval gate that expired or is no longer pending.
@@ -629,7 +631,7 @@ func (m *Manager) verifySessionAcceptsTurn(ctx context.Context, sessionID string
 		return store.Session{}, err
 	}
 	if sess.Status == store.SessionArchived {
-		return store.Session{}, fmt.Errorf("%w: archived session cannot accept turns", ErrSessionBusy)
+		return store.Session{}, ErrSessionArchived
 	}
 	if sess.Status == store.SessionRunning || sess.Status == store.SessionAwaitingApproval {
 		return store.Session{}, ErrSessionBusy
@@ -809,6 +811,9 @@ func (m *Manager) ContinuePaused(ctx context.Context, sessionID string, extraSte
 	if err != nil {
 		return TurnInfo{}, err
 	}
+	if sess.Status == store.SessionArchived {
+		return TurnInfo{}, ErrSessionArchived
+	}
 	if sess.Status != store.SessionPaused {
 		return TurnInfo{}, ErrSessionNotPaused
 	}
@@ -891,6 +896,9 @@ func (m *Manager) CompactNow(ctx context.Context, sessionID string, keepTailCoun
 	sess, err := m.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return store.Compaction{}, false, err
+	}
+	if sess.Status == store.SessionArchived {
+		return store.Compaction{}, false, ErrSessionArchived
 	}
 	if sess.Status == store.SessionRunning || sess.Status == store.SessionAwaitingApproval {
 		return store.Compaction{}, false, ErrSessionBusy

@@ -58,6 +58,8 @@ func (s *Server) writeStartTurnError(w http.ResponseWriter, r *http.Request, err
 		writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
 	case errors.Is(err, loop.ErrInvalidTurnInput):
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
+	case errors.Is(err, loop.ErrSessionArchived):
+		writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_ARCHIVED", "Session is archived. Unarchive it to continue.", nil)
 	case errors.Is(err, loop.ErrSessionBusy):
 		writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Session already has an active turn.", nil)
 	case errors.Is(err, loop.ErrIdempotencyConflict):
@@ -120,6 +122,8 @@ func (s *Server) handleContinueSession(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
 		case errors.Is(err, loop.ErrSessionNotPaused):
 			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_NOT_PAUSED", "Session is not in paused state.", nil)
+		case errors.Is(err, loop.ErrSessionArchived):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_ARCHIVED", "Session is archived. Unarchive it to continue.", nil)
 		case errors.Is(err, loop.ErrSessionBusy):
 			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Session already has an active turn.", nil)
 		default:
@@ -172,6 +176,8 @@ func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
 		case errors.Is(err, loop.ErrSessionBusy):
 			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Cannot compact while session is running.", nil)
+		case errors.Is(err, loop.ErrSessionArchived):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_ARCHIVED", "Cannot compact an archived session.", nil)
 		default:
 			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "COMPACT_ERROR", "Failed to compact session.", nil)
 		}

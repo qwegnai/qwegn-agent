@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 8
+const CurrentSchemaVersion = 9
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
@@ -235,6 +235,8 @@ type Session struct {
 	InterruptedOnRestart bool
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
+	// ArchivedAt is set when the session transitions to archived and cleared on unarchive.
+	ArchivedAt *time.Time
 }
 
 // Blob maps 1:1 to the global content-addressed blobs SQLite table.
@@ -352,7 +354,10 @@ type SessionPatch struct {
 
 // SessionListFilter configures paginated session listing.
 type SessionListFilter struct {
-	IncludeArchived    bool
+	IncludeArchived bool
+	// OnlyArchived restricts listing to archived sessions only and takes
+	// precedence over IncludeArchived when both are set.
+	OnlyArchived       bool
 	IncludeSubagents   bool
 	IncludeAutomations bool
 	ProjectID          *string

@@ -23,6 +23,7 @@ export function createAgentStore() {
     activeProjectId: null,
     nextCursor: null,
     filterQuery: "",
+    archivedView: false,
     sidebarCollapsed: false,
 
     activeSessionId: null,
@@ -462,6 +463,7 @@ export function createAgentStore() {
     },
     hydrateSessionDetail,
     setFilterQuery(q) { state.filterQuery = String(q || ""); emit("filter"); },
+    setArchivedView(next) { state.archivedView = Boolean(next); emit("sessions"); },
     setSidebarCollapsed(collapsed) { state.sidebarCollapsed = Boolean(collapsed); emit("sidebar"); },
     setModeUpdating(updating) { state.modeUpdating = Boolean(updating); emit("mode"); },
     dismissRestartBanner() { state.restartBannerDismissed = true; emit("context"); },

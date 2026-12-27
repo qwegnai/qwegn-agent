@@ -6,6 +6,7 @@
 
 import { createAgentApi } from "./js/api.js";
 import { createAutomationsController } from "./js/automations-controller.js";
+import { createArchivedBanner } from "./js/components/archive-ui.js";
 import { createAutomationsDrawer } from "./js/components/automations-drawer.js";
 import { createConfirmDeleteDialog } from "./js/components/confirm-delete-dialog.js";
 import { createContextMeter } from "./js/components/context-meter.js";
@@ -67,6 +68,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
   const cleanupPlatform = initPlatformEnhancements(rootEl);
   const toolDialogs = createToolDialogs(rootEl, store, api, bridge);
   const confirmDelete = createConfirmDeleteDialog(rootEl);
+  const archivedBanner = createArchivedBanner({ rootEl, api, store, parentEl: mainPanel, anchorEl: transcriptSlot, onUnarchived: () => refreshSessions(false, { q: store.getState().filterQuery.trim() }) });
 
   function closeStreamOnly() {
     sseStreamHealthy = false;
@@ -154,6 +156,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
     try {
       const res = await api.listSessions({
         includeArchived: false,
+        onlyArchived: store.getState().archivedView,
         includeAutomations: store.getState().includeAutomationRuns,
         limit: 50,
         cursor: opts.cursor || "",
@@ -452,6 +455,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
       automationsController.destroy();
       toolDialogs.destroy();
       confirmDelete.destroy();
+      archivedBanner.destroy();
       cleanupPlatform();
       rootEl.replaceChildren();
     },

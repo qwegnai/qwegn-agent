@@ -37,6 +37,10 @@ export async function submitComposerOrQueue(opts) {
   } = opts;
   const session = store.getState().activeSession;
   if (!session) return;
+  if (session.status === "archived") {
+    announce(callbacks?.rootEl, "This conversation is archived — unarchive it to continue.", "assertive");
+    return;
+  }
 
   const isBusy = session.status === "running" || session.status === "awaiting_approval";
   const draft = getDraft();

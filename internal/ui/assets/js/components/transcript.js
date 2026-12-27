@@ -423,13 +423,14 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   function updateComposerState(state) {
     const session = state.activeSession;
     const isActiveTurn = session?.status === "running" || session?.status === "awaiting_approval";
+    const isArchived = session?.status === "archived";
     const hasInput = Boolean(composerInput.value.trim() || pendingAttachments.length > 0 || pendingContextRefs.length > 0);
     composerDock.updateApprovals(state);
     stopBtn.hidden = !isActiveTurn;
     sendBtn.hidden = false;
     sendBtn.textContent = isActiveTurn ? "Queue" : "Send";
-    sendBtn.title = isActiveTurn ? "Enter to queue · ⌘+Enter to steer after current tool" : "Send message";
-    sendBtn.disabled = !session || sendingSessionIds.has(session.id) || !hasInput;
+    sendBtn.title = isArchived ? "Archived — unarchive to continue" : isActiveTurn ? "Enter to queue · ⌘+Enter to steer after current tool" : "Send message";
+    sendBtn.disabled = !session || isArchived || sendingSessionIds.has(session.id) || !hasInput;
     effortSelect.disabled = !session;
     effortSelect.value = session?.params?.reasoning_effort || "inherit";
     toolbar.update({ session, settings: state.settings, presets: state.presets, storeState: state });

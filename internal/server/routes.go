@@ -291,6 +291,7 @@ func (s *Server) handleValidateWorkspace(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	includeArchived := strings.EqualFold(q.Get("include_archived"), "true") || q.Get("include_archived") == "1"
+	onlyArchived := strings.EqualFold(q.Get("only_archived"), "true") || q.Get("only_archived") == "1"
 	includeAutomations := strings.EqualFold(q.Get("include_automations"), "true") || q.Get("include_automations") == "1"
 	// project_id is presence-sensitive: absent = no project filter, empty value =
 	// project-less sessions only (store maps *ProjectID == "" to project_id IS NULL).
@@ -311,6 +312,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 	page, err := s.store.ListSessions(r.Context(), store.SessionListFilter{
 		IncludeArchived:    includeArchived,
+		OnlyArchived:       onlyArchived,
 		IncludeAutomations: includeAutomations,
 		ProjectID:          projectID,
 		Limit:              limit,
@@ -869,6 +871,10 @@ func buildSessionSummaryDTO(
 		p := string(sess.PauseReason)
 		pauseReason = &p
 	}
+	var archivedAt any
+	if sess.ArchivedAt != nil {
+		archivedAt = loop.FormatTime(*sess.ArchivedAt)
+	}
 	// When the session is actively working inside a linked worktree, report that
 	// worktree's branch/name instead of the workspace root's (spec 03 context pill).
 	branchPath := sess.WorkspacePath
@@ -914,6 +920,7 @@ func buildSessionSummaryDTO(
 		"summary_files":              sess.SummaryFiles,
 		"created_at":                 loop.FormatTime(sess.CreatedAt),
 		"updated_at":                 loop.FormatTime(sess.UpdatedAt),
+		"archived_at":                archivedAt,
 	}
 }
 
