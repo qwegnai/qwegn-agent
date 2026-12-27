@@ -101,6 +101,13 @@
   gap: var(--agent-space-1);
 }
 
+/* Icon-only compaction: head/dock controls swap label for icon below a 280px sidebar. */
+.agent-btn-icon { display: none; align-items: center; }
+@container agent-sidebar (max-width: 280px) {
+  .agent-btn-label { display: none; }
+  .agent-btn-icon { display: inline-flex; }
+}
+
 #agent-root .agent-sidebar-actions .btn {
   white-space: nowrap;
   padding-inline: 7px;

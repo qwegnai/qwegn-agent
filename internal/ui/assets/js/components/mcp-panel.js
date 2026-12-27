@@ -31,7 +31,9 @@ export function createMcpPanel(container, store, api, callbacks) {
   let reloadingAll = false;
 
   const chevEl = h("span", { className: "agent-pill-chev", text: "▾", "aria-hidden": "true" });
-  const summaryPill = h("span", { id: "agent-mcp-summary", className: "agent-mcp-summary-pill", text: "0/0 ready" });
+  const summaryNumEl = h("span", { className: "agent-mcp-summary-num", text: "0/0" });
+  const summaryReadyWord = h("span", { className: "agent-mcp-ready-word", text: " ready" });
+  const summaryPill = h("span", { id: "agent-mcp-summary", className: "agent-mcp-summary-pill" }, summaryNumEl, summaryReadyWord);
   const headerBtn = h(
     "button",
     {
@@ -238,7 +240,7 @@ export function createMcpPanel(container, store, api, callbacks) {
     }
     const readyCount = servers.filter((s) => s.status === "connected" || s.status === "degraded").length;
     const activeCount = servers.filter((s) => s.status !== "disabled").length;
-    summaryPill.textContent = `${readyCount}/${activeCount} ready`;
+    summaryNumEl.textContent = `${readyCount}/${activeCount}`;
 
     const presetNode = renderPresetsSection(servers, presets);
     if (servers.length === 0) {

@@ -117,7 +117,25 @@
   &.is-sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
 }
 
-.agent-sidebar-slot { min-inline-size: 0; min-block-size: 0; display: flex; flex-direction: column; }
+.agent-sidebar-slot {
+  min-inline-size: 0; min-block-size: 0; display: flex; flex-direction: column;
+  container: agent-sidebar / inline-size; position: relative;
+}
+
+/* Hover-revealed divider grip: collapses the sidebar with the same focus-transfer contract. */
+.agent-collapse-grip {
+  position: absolute; inset-inline-end: -7px; top: 50%; transform: translateY(-50%);
+  z-index: 3; inline-size: 14px; block-size: 56px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 999px; border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  background: var(--bg-elevated, #0e1014); color: var(--agent-ink-muted, #8b94a5);
+  cursor: pointer; opacity: 0; pointer-events: none;
+  transition: opacity 120ms ease, color 120ms ease, background 120ms ease;
+}
+.agent-sidebar-slot:hover .agent-collapse-grip,
+.agent-sidebar-slot:focus-within .agent-collapse-grip { opacity: 1; pointer-events: auto; }
+.agent-collapse-grip:hover,
+.agent-collapse-grip:focus-visible { color: var(--ink, #f5f7fa); background: var(--accent-soft, rgba(103, 200, 255, 0.12)); }
 
 .agent-sidebar {
   display: flex;

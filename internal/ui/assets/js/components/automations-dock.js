@@ -2,7 +2,7 @@
  * Collapsible Sidebar Automations Dock (mounted above mcpSlot in sidebar.js).
  */
 
-import { h, replaceContent } from "../dom.js";
+import { h, iconSvg, replaceContent } from "../dom.js";
 import { createSwitchInput } from "./settings-groups.js";
 
 function triggerLabel(t) {
@@ -113,10 +113,10 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
     id: "agent-auto-dock-open-btn",
     type: "button",
     className: "btn btn-sm",
-    text: "All",
+    "aria-label": "Open Automations drawer",
     title: "Open Automations drawer",
     on: { click: () => onOpenDrawer?.("") },
-  });
+  }, h("span", { className: "agent-btn-icon", "aria-hidden": "true" }, iconSvg("plan")), h("span", { className: "agent-btn-label", text: "All" }));
 
   const listEl = h("ul", { className: "agent-auto-dock-list" });
   const emptyEl = h("li", {

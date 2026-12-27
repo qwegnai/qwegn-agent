@@ -2,7 +2,7 @@
  * Extracted "+ Project" creation form for sidebar.js (keeps sidebar.js well under 499 lines).
  */
 
-import { h } from "../dom.js";
+import { h, iconSvg } from "../dom.js";
 
 export function createProjectCreateForm({ store, api, bridge, onCreateSession }) {
   let open = false;
@@ -148,7 +148,6 @@ export function createProjectCreateForm({ store, api, bridge, onCreateSession })
     id: "agent-new-project-btn",
     type: "button",
     className: "btn btn-sm",
-    text: "+ Project",
     title: "Create project with shared working directory",
     on: {
       click: () => {
@@ -157,7 +156,7 @@ export function createProjectCreateForm({ store, api, bridge, onCreateSession })
         if (open) nameInput.focus();
       },
     },
-  });
+  }, h("span", { className: "agent-btn-icon", "aria-hidden": "true" }, iconSvg("folder-plus")), h("span", { className: "agent-btn-label", text: "+ Project" }));
 
   return { triggerBtn, formEl };
 }

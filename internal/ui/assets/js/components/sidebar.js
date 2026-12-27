@@ -50,9 +50,9 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     id: "agent-new-session-btn",
     type: "button",
     className: "btn btn-primary btn-sm",
-    text: "+ New",
+    title: "New session",
     on: { click: () => { const st = store.getState(); callbacks.onCreateSession(st.activeSession ? (st.activeSession.project_id || "") : (st.activeProjectId || "")); } },
-  });
+  }, h("span", { className: "agent-btn-icon", "aria-hidden": "true" }, iconSvg("plus")), h("span", { className: "agent-btn-label", text: "+ New" }));
 
   const projForm = createProjectCreateForm({
     store,
@@ -187,6 +187,24 @@ export function createSidebar(container, store, api, bridge, callbacks) {
         onGuideWithAgent: () => callbacks.onGuideAutomation?.(),
       })
     : null;
+  const gripBtn = h("button", {
+    id: "agent-collapse-grip-btn",
+    type: "button",
+    className: "agent-collapse-grip",
+    "aria-label": "Collapse sessions sidebar",
+    "aria-controls": "agent-sidebar",
+    title: "Collapse sessions sidebar",
+    on: {
+      click: () => {
+        store.setSidebarCollapsed(true);
+        const expandBtn = callbacks.rootEl.querySelector("#agent-expand-sidebar-btn");
+        if (expandBtn instanceof HTMLElement) {
+          expandBtn.hidden = false;
+          expandBtn.focus();
+        }
+      },
+    },
+  }, iconSvg("chevron-left"));
   const importer = createChatImporter(api, bridge, callbacks);
   const mcpSlot = h("div", { className: "agent-mcp-slot" });
   const mcpPanel = createMcpPanel(mcpSlot, store, api, {
@@ -210,7 +228,8 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     loadMoreBtn,
     importer.el,
     automationsDock ? automationsDock.el : null,
-    mcpSlot
+    mcpSlot,
+    gripBtn
   );
 
   container.replaceChildren(asideEl);
