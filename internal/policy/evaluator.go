@@ -872,16 +872,27 @@ func (e *Evaluator) effectiveHostRail(wantsHost, diskBlocked bool) float64 {
 }
 
 // fastShellAllow resolves run_shell's zero-latency allow paths. Inside Seatbelt,
-// disk or session allow rules for AST-simple commands skip the guard. Host Mode
-// has no disk-allow fast path: host execution requires an explicit per-session
-// approval rule for the exact canonical command, or an AST-proven read-only
-// command that touches no protected host target. ok=false means the command must
-// go through the Decision sidecar at the applicable rail.
+// disk or session allow rules for AST-simple commands skip the guard, and ask mode
+// skips the guard for AST-proven read-only commands when the ergonomic
+// ask_auto_allow_readonly knob is enabled (sensitive host paths still decline).
+// Host Mode has no disk-allow fast path: host execution requires an explicit
+// per-session approval rule for the exact canonical command, or an AST-proven
+// read-only command that touches no protected host target. ok=false means the
+// command must go through the Decision sidecar at the applicable rail.
 func fastShellAllow(mode config.ApprovalMode, settings config.Settings, req EvalRequest, parsed ParsedShell, wantsHost, diskBlocked bool, explicitAsk, realHome string) (EvalResult, bool) {
 	if explicitAsk != "" {
 		return EvalResult{}, false
 	}
 	if !wantsHost {
+		if mode == config.ModeAsk && settings.Ergonomic.AskAutoAllowReadOnly &&
+			IsReadOnlyShellAST(req.Command, parsed) &&
+			!CommandReferencesSensitivePath(req.Command, realHome) {
+			return EvalResult{
+				Decision:     DecisionAllow,
+				Reason:       "AST-proven read-only command auto-allowed in ask mode",
+				GuardVerdict: "skipped",
+			}, true
+		}
 		if mode == config.ModeSandboxAuto && parsed.Simple {
 			return checkShellFastAllow(settings.Locked.ToolRules.Allow, req.SessionAllowRules, parsed.Canonical)
 		}

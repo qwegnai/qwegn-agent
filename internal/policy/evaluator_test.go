@@ -607,3 +607,99 @@ func TestEvaluateBatch_BatchGuardAndUnloadedFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestEvaluator_AskModeReadOnlyFastPath(t *testing.T) {
+	t.Parallel()
+
+	newEval := func(t *testing.T, mutate func(*config.Settings), g *stubGuard) *Evaluator {
+		t.Helper()
+		s := config.DefaultSettings("/tmp/settings.json")
+		if mutate != nil {
+			mutate(&s)
+		}
+		eval, err := NewEvaluator(stubSettings{s: s}, g)
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		return eval
+	}
+
+	askShellReq := func(cmd string) EvalRequest {
+		return EvalRequest{Mode: config.ModeAsk, ToolName: "run_shell", Mutating: true, Command: cmd}
+	}
+
+	t.Run("knob on skips guard for read-only command", func(t *testing.T) {
+		t.Parallel()
+		g := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.9}}
+		eval := newEval(t, nil, g)
+		res, err := eval.Evaluate(t.Context(), askShellReq("git status"))
+		if err != nil || res.Decision != DecisionAllow || g.calls != 0 {
+			t.Fatalf("read-only ask got (%+v, %v, guardCalls=%d), want allow with 0 calls", res, err, g.calls)
+		}
+		if res.GuardVerdict != "skipped" || !strings.Contains(res.Reason, "read-only") {
+			t.Fatalf("result = %+v, want skipped verdict + read-only reason", res)
+		}
+	})
+
+	t.Run("knob on skips guard for read-only compound command", func(t *testing.T) {
+		t.Parallel()
+		g := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.9}}
+		eval := newEval(t, nil, g)
+		res, err := eval.Evaluate(t.Context(), askShellReq("git status && git diff --stat"))
+		if err != nil || res.Decision != DecisionAllow || g.calls != 0 {
+			t.Fatalf("compound read-only ask got (%+v, %v, guardCalls=%d), want allow with 0 calls", res, err, g.calls)
+		}
+	})
+
+	t.Run("sensitive host path declines fast path", func(t *testing.T) {
+		t.Parallel()
+		g := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.9}}
+		eval := newEval(t, nil, g)
+		req := askShellReq("cat ~/.zshrc")
+		req.RealHomeDir = t.TempDir()
+		res, err := eval.Evaluate(t.Context(), req)
+		if err != nil || res.Decision != DecisionAsk || g.calls != 1 {
+			t.Fatalf("sensitive cat got (%+v, %v, guardCalls=%d), want ask with 1 call", res, err, g.calls)
+		}
+	})
+
+	t.Run("knob off keeps prompting", func(t *testing.T) {
+		t.Parallel()
+		g := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.9}}
+		eval := newEval(t, func(s *config.Settings) { s.Ergonomic.AskAutoAllowReadOnly = false }, g)
+		res, err := eval.Evaluate(t.Context(), askShellReq("git status"))
+		if err != nil || res.Decision != DecisionAsk || g.calls != 1 {
+			t.Fatalf("knob-off ask got (%+v, %v, guardCalls=%d), want ask with 1 call", res, err, g.calls)
+		}
+	})
+
+	t.Run("deny rule wins over fast path", func(t *testing.T) {
+		t.Parallel()
+		g := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.9}}
+		eval := newEval(t, func(s *config.Settings) { s.Locked.ToolRules.Deny = []string{"git status"} }, g)
+		res, err := eval.Evaluate(t.Context(), askShellReq("git status"))
+		if err != nil || res.Decision != DecisionDeny || g.calls != 0 {
+			t.Fatalf("deny-rule ask got (%+v, %v, guardCalls=%d), want deny with 0 calls", res, err, g.calls)
+		}
+	})
+
+	t.Run("ask rule wins over fast path", func(t *testing.T) {
+		t.Parallel()
+		g := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.9}}
+		eval := newEval(t, func(s *config.Settings) { s.Locked.ToolRules.Ask = []string{"git status"} }, g)
+		res, err := eval.Evaluate(t.Context(), askShellReq("git status"))
+		if err != nil || res.Decision != DecisionAsk || g.calls != 1 {
+			t.Fatalf("ask-rule got (%+v, %v, guardCalls=%d), want ask with 1 call", res, err, g.calls)
+		}
+	})
+
+	t.Run("mutating command still prompts", func(t *testing.T) {
+		t.Parallel()
+		g := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.9}}
+		eval := newEval(t, nil, g)
+		res, err := eval.Evaluate(t.Context(), askShellReq("rm -rf build"))
+		if err != nil || res.Decision != DecisionAsk || g.calls != 1 {
+			t.Fatalf("mutating ask got (%+v, %v, guardCalls=%d), want ask with 1 call", res, err, g.calls)
+		}
+	})
+}

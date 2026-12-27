@@ -694,7 +694,9 @@ func TestCompactNowNoopKeepsTranscriptIntact(t *testing.T) {
 func TestStopSessionCancelsPendingApprovalAndRepeatedErrorsPause(t *testing.T) {
 	t.Parallel()
 
-	// 1. Compound shell command awaits approval (can_approve_session=false), rejects approve_session, then StopSession cancels cleanly.
+	// 1. Non-read-only compound shell command awaits approval (can_approve_session=false), rejects approve_session, then StopSession cancels cleanly.
+	// (Ask mode auto-allows AST-proven read-only compounds like `echo a && echo b`, so the
+	// file redirect below keeps this command on the approval path.)
 	eng1 := &fakeEngine{
 		chatHandler: func(_ context.Context, _ int, _ engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
 			return onChunk(engine.ChatChunk{
@@ -704,7 +706,7 @@ func TestStopSessionCancelsPendingApprovalAndRepeatedErrorsPause(t *testing.T) {
 					Type:  "function",
 					Function: engine.ToolCallFunction{
 						Name:      "run_shell",
-						Arguments: `{"command":"echo a && echo b"}`,
+						Arguments: `{"command":"echo a > out.txt && cat out.txt"}`,
 					},
 				}},
 				FinishReason: "tool_calls",

@@ -103,6 +103,7 @@ type ErgonomicSettings struct {
 	DefaultQueueMode         string            `json:"default_queue_mode"`
 	ComposerSendKey          string            `json:"composer_send_key"`
 	SandboxEnabled           bool              `json:"sandbox_enabled"`
+	AskAutoAllowReadOnly     bool              `json:"ask_auto_allow_readonly"`
 	ShellEnvVars             map[string]string `json:"shell_env_vars"`
 }
 
@@ -218,6 +219,7 @@ type SettingsPatch struct {
 	DefaultQueueMode         *string           `json:"default_queue_mode,omitempty"`
 	ComposerSendKey          *string           `json:"composer_send_key,omitempty"`
 	SandboxEnabled           *bool             `json:"sandbox_enabled,omitempty"`
+	AskAutoAllowReadOnly     *bool             `json:"ask_auto_allow_readonly,omitempty"`
 	// AllowFullAccess maps to the disk policy key locked.allow_full_access. It is
 	// the only locked key intentionally PATCH-able (Web UI toggle with an explicit
 	// confirmation dialog); the server audit-logs every change.
@@ -271,6 +273,7 @@ func DefaultSettings(settingsPath string) Settings {
 			DefaultQueueMode:         DefaultQueueMode,
 			ComposerSendKey:          DefaultComposerSendKey,
 			SandboxEnabled:           true,
+			AskAutoAllowReadOnly:     true,
 			ShellEnvVars:             map[string]string{},
 		},
 		Locked: LockedSettings{

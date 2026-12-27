@@ -1019,7 +1019,7 @@ Verified against `QWHttpServer+Cognitive.swift:21-34,160-171` and `QWCognitiveRa
 | `read_file`, `search_files`, `qwg_vault_query`, `qwg_vault_status`, `qwg_episodic_recover` | `allow` | `allow` | `allow` | `allow` |
 | `edit_file` (workspace regular files) | `deny` | `ask` | `allow` *(sensitive files `.git/config`, `.git/hooks/*`, `.env`, `.env.*`, `.mcp.json` -> `ask`)* | `allow` *(explicit `deny`/`ask` rules still apply)* |
 | `qwg_vault_mount` | `deny` | `ask` | `allow` for active `workspace_root`; `ask` otherwise | `allow` for active `workspace_root`; `ask` otherwise |
-| `run_shell` (always inside Seatbelt) | `deny` | `ask` *(calls `qwg_guard` for risk badge; red lines `deny`)* | `deny` on red-lines/`tool_rules.deny`; `ask` on `tool_rules.ask`; `allow` on AST-simple `allow` rule; else `qwg_guard` (`allow` >= 0.70 non-degraded -> `allow`; `confirm` or degraded -> `ask`; `deny` -> `deny`) | `deny` on red-lines/`tool_rules.deny`; `ask` on `tool_rules.ask`; otherwise `allow` inside Seatbelt (still calls `qwg_guard` for red-line enforcement + audit) |
+| `run_shell` (always inside Seatbelt) | `deny` | `ask` *(calls `qwg_guard` for risk badge; red lines `deny`; when `ergonomic.ask_auto_allow_readonly` is `true` (default), AST-proven read-only commands with no sensitive host-path reference are `allow`ed without calling `qwg_guard`)* | `deny` on red-lines/`tool_rules.deny`; `ask` on `tool_rules.ask`; `allow` on AST-simple `allow` rule; else `qwg_guard` (`allow` >= 0.70 non-degraded -> `allow`; `confirm` or degraded -> `ask`; `deny` -> `deny`) | `deny` on red-lines/`tool_rules.deny`; `ask` on `tool_rules.ask`; otherwise `allow` inside Seatbelt (still calls `qwg_guard` for red-line enforcement + audit) |
 
 ### 5.5 Split `~/.qwg/agent/settings.json` (`0o600`) Persistence
 
@@ -1034,6 +1034,7 @@ Verified against `QWHttpServer+Cognitive.swift:21-34,160-171` and `QWCognitiveRa
   * `default_system_prompt`: `<= 32,768` bytes.
   * `default_reasoning_effort`: `inherit | auto | off | low | medium | high | xhigh`.
   * `default_temperature`: `null` or `0.0..2.0`.
+  * `ask_auto_allow_readonly`: boolean (default `true`). When enabled, `ask`-mode `run_shell` commands that pass the strict read-only AST proof (`IsReadOnlyShellAST`) and reference no sensitive host path are `allow`ed directly without calling `qwg_guard`; hard red-lines, `tool_rules.deny`, and `tool_rules.ask` keep precedence.
   * `locked.engine_url`: loopback `http://` URL only (`127.0.0.1`, `localhost`, `[::1]`).
   * `locked.approval_ttl_seconds`: `30..1800` (default `300`).
 * **Atomic write:** On `PATCH /v1/agent/settings`, hold an in-process mutex, re-read `locked` from disk (so manual disk edits to `locked` are never clobbered), validate merged `ergonomic`, write `settings.json.tmp.<rand>` (`0o600`), `fsync` file, `os.Rename` over `settings.json`, and `fsync` `~/.qwg/agent/`.

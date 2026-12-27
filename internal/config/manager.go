@@ -186,6 +186,9 @@ func applyErgonomicCorePatch(merged ErgonomicSettings, patch SettingsPatch) Ergo
 	if patch.DefaultApprovalMode != nil {
 		merged.DefaultApprovalMode = *patch.DefaultApprovalMode
 	}
+	if patch.AskAutoAllowReadOnly != nil {
+		merged.AskAutoAllowReadOnly = *patch.AskAutoAllowReadOnly
+	}
 	if patch.MaxStepsPerTurn != nil {
 		merged.MaxStepsPerTurn = *patch.MaxStepsPerTurn
 	}

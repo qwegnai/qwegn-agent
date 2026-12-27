@@ -241,6 +241,9 @@ func TestNewSettingsFieldsAndEnvMasking(t *testing.T) {
 	if !def.Ergonomic.SandboxEnabled || !def.Locked.AllowUnsandboxedExec {
 		t.Fatalf("expected sandbox_enabled=true and allow_unsandboxed_exec=true defaults")
 	}
+	if !def.Ergonomic.AskAutoAllowReadOnly {
+		t.Fatalf("expected ask_auto_allow_readonly=true default")
+	}
 
 	for _, body := range []string{
 		`{"allow_unsandboxed_exec": false}`,
@@ -255,6 +258,11 @@ func TestNewSettingsFieldsAndEnvMasking(t *testing.T) {
 
 	if _, err := DecodeSettingsPatch([]byte(`{"shell_env_vars": {"FOO":"BAR"}}`)); !errors.Is(err, ErrInvalidSetting) {
 		t.Fatalf("raw shell_env_vars patch should fail with ErrInvalidSetting")
+	}
+
+	readonlyPatch, err := DecodeSettingsPatch([]byte(`{"ask_auto_allow_readonly": false}`))
+	if err != nil || readonlyPatch.AskAutoAllowReadOnly == nil || *readonlyPatch.AskAutoAllowReadOnly {
+		t.Fatalf("DecodeSettingsPatch(ask_auto_allow_readonly=false) = (%+v, %v), want non-nil false", readonlyPatch, err)
 	}
 
 	e := def.Ergonomic

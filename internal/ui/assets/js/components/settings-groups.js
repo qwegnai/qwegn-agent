@@ -140,6 +140,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
   let sandboxLockReason = "Decision Model is not loaded. Seatbelt remains enforced.";
   const sandboxSwitch = createSwitchInput("agent-set-sandbox-enabled", "agent-sandbox-lock-reason");
   const fullAccessSwitch = createSwitchInput("agent-set-full-access", "agent-full-access-note");
+  const askReadonlySwitch = createSwitchInput("agent-set-ask-readonly");
   let fullAccessConfirmed = false;
   const sandboxReasonText = h("p", { id: "agent-sandbox-lock-reason", className: "agent-sandbox-lock-text" });
   const loadDecisionBtn = h("button", {
@@ -243,6 +244,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
       h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("label", { for: "agent-set-approval-mode", className: "agent-setting-row-title", text: "This computer" }), h("span", { className: "agent-setting-row-desc", text: "Default action posture for new local chats." })), modeSelect),
       h("label", { for: "agent-set-sandbox-enabled", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Enforce Seatbelt Sandbox" }), h("span", { className: "agent-setting-row-desc", text: "Default every chat to the sandbox. Turn off to start new chats in Host Mode (outside Seatbelt), always screened by the Decision Model." })), sandboxSwitch),
       h("label", { for: "agent-set-full-access", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Full Access (Unsandboxed)" }), h("span", { id: "agent-full-access-note", className: "agent-setting-row-desc", text: "Disk policy key locked.allow_full_access. Unlocking it allows Full Access sessions to run commands outside Seatbelt with no Decision Model rails. Destructive commands still require approval; red-lines stay enforced." })), fullAccessSwitch),
+      h("label", { for: "agent-set-ask-readonly", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Auto-Allow Read-Only Commands in Ask Mode" }), h("span", { className: "agent-setting-row-desc", text: "Skip the approval prompt for commands proven read-only by AST analysis (e.g. git status, ls). Red-lines, deny and ask rules, and sensitive paths still require approval." })), askReadonlySwitch),
       sandboxBannerWrap,
       h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("label", { for: "agent-set-remote-mode", className: "agent-setting-row-title", text: "Remote" }), h("span", { id: "agent-remote-note", className: "agent-setting-row-desc", text: "Blocked (403 REMOTE_FORBIDDEN); local loopback/UDS only." })), remoteSelect),
       advancedDetails
@@ -339,7 +341,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
   }
 
   for (const c of layoutCards) c.input.addEventListener("change", onDirtyChange);
-  for (const el of [...queueSeg.inputs, ...sendKeySeg.inputs, modeSelect, defaultWebInput, webProviderSelect]) {
+  for (const el of [...queueSeg.inputs, ...sendKeySeg.inputs, modeSelect, defaultWebInput, webProviderSelect, askReadonlySwitch]) {
     el.addEventListener("change", onDirtyChange);
   }
 
@@ -370,6 +372,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
     const checked = !cap.override_allowed || erg.sandbox_enabled !== false;
     sandboxSwitch.checked = checked;
     syncSandboxBannerText(cap, checked);
+    askReadonlySwitch.checked = erg.ask_auto_allow_readonly !== false;
 
     fullAccessSwitch.checked = locked.allow_full_access === true;
     fullAccessConfirmed = fullAccessSwitch.checked;
@@ -422,6 +425,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
       patch.sandbox_enabled = sandboxSwitch.checked;
     }
     if (fullAccessSwitch.checked !== Boolean(lockedOrig.allow_full_access)) patch.allow_full_access = fullAccessSwitch.checked;
+    if (askReadonlySwitch.checked !== (orig.ask_auto_allow_readonly !== false)) patch.ask_auto_allow_readonly = askReadonlySwitch.checked;
     if (defaultWebInput.checked !== Boolean(orig.default_web_tools)) patch.default_web_tools = defaultWebInput.checked;
     if (webProviderSelect.value !== (orig.web_search_provider || "auto")) patch.web_search_provider = webProviderSelect.value;
     for (const [key, { spec, input }] of fields.entries()) {
