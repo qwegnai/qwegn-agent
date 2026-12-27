@@ -100,47 +100,71 @@ export function createProjectPages(store, api, hooks = {}) {
     return page.failedSig === sigFor(store.getState());
   }
 
+  function sortSessionsDesc(list) {
+    list.sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0));
+  }
+
+  function upsertIntoLoadedPage(pid, session) {
+    if (!pid) return;
+    const page = pages.get(pid);
+    if (!page || !page.loaded) return;
+    const idx = page.sessions.findIndex((x) => x.id === session.id);
+    if (idx >= 0) page.sessions[idx] = session;
+    else page.sessions.push(session);
+    sortSessionsDesc(page.sessions);
+  }
+
+  function removeFromLoadedPage(pid, sessionId) {
+    if (!pid) return;
+    const page = pages.get(pid);
+    if (page && page.loaded) page.sessions = page.sessions.filter((x) => x.id !== sessionId);
+  }
+
   // Keep loaded pages consistent with the global flat list: drop sessions
-  // deleted from it, insert newly created ones, move sessions whose project
-  // changed, and refresh in-place copies on status/title updates.
+  // deleted or archived from it, insert newly created/unarchived ones, move
+  // sessions whose project changed, and refresh in-place copies on updates.
   function sync(state) {
     const sessions = Array.isArray(state.sessions) ? state.sessions : [];
+    if (state.archivedView || state.sessionsSyncedForArchived) {
+      for (const s of sessions) {
+        const pid = s.project_id || seenProjectOf.get(s.id) || "";
+        if (s.status === "archived") {
+          seenIds.delete(s.id);
+          seenProjectOf.delete(s.id);
+          removeFromLoadedPage(pid, s.id);
+        } else if (s.project_id) {
+          upsertIntoLoadedPage(s.project_id, s);
+        }
+      }
+      return;
+    }
+
     const currentIds = new Set();
-    for (const s of sessions) currentIds.add(s.id);
+    for (const s of sessions) {
+      if (s.status !== "archived") currentIds.add(s.id);
+    }
 
     for (const id of Array.from(seenIds)) {
       if (currentIds.has(id)) continue;
       const pid = seenProjectOf.get(id) || "";
       seenIds.delete(id);
       seenProjectOf.delete(id);
-      const page = pid ? pages.get(pid) : null;
-      if (page && page.loaded) page.sessions = page.sessions.filter((s) => s.id !== id);
+      removeFromLoadedPage(pid, id);
     }
 
     for (const s of sessions) {
       const pid = s.project_id || "";
+      if (s.status === "archived") {
+        removeFromLoadedPage(pid, s.id);
+        continue;
+      }
       const prevPid = seenProjectOf.get(s.id);
       seenIds.add(s.id);
       seenProjectOf.set(s.id, pid);
-      if (prevPid === undefined) {
-        if (pid) {
-          const page = pages.get(pid);
-          if (page && page.loaded && !page.sessions.some((x) => x.id === s.id)) page.sessions.unshift(s);
-        }
-      } else if (prevPid !== pid) {
-        const oldPage = prevPid ? pages.get(prevPid) : null;
-        if (oldPage && oldPage.loaded) oldPage.sessions = oldPage.sessions.filter((x) => x.id !== s.id);
-        if (pid) {
-          const page = pages.get(pid);
-          if (page && page.loaded && !page.sessions.some((x) => x.id === s.id)) page.sessions.unshift(s);
-        }
-      } else if (pid) {
-        const page = pages.get(pid);
-        if (page && page.loaded) {
-          const idx = page.sessions.findIndex((x) => x.id === s.id);
-          if (idx >= 0) page.sessions[idx] = s;
-        }
+      if (prevPid !== undefined && prevPid !== pid) {
+        removeFromLoadedPage(prevPid, s.id);
       }
+      upsertIntoLoadedPage(pid, s);
     }
   }
 

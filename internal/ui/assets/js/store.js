@@ -23,7 +23,7 @@ export function createAgentStore() {
     activeProjectId: null,
     nextCursor: null,
     filterQuery: "",
-    archivedView: false,
+    archivedView: false, sessionsSyncedForArchived: false,
     sidebarCollapsed: false,
 
     activeSessionId: null,
@@ -410,7 +410,7 @@ export function createAgentStore() {
         const seen = new Set(state.sessions.map((s) => s.id));
         for (const s of incoming) if (!seen.has(s.id)) state.sessions.push(s);
       } else { state.sessions = incoming.slice(); }
-      state.nextCursor = nextCursor || null;
+      state.nextCursor = nextCursor || null; state.sessionsSyncedForArchived = state.archivedView;
       for (const s of state.sessions) if (s.workspace_root) rememberWorkspace(s.workspace_root);
       emit("sessions");
     },

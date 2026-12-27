@@ -146,7 +146,9 @@ export function createSidebar(container, store, api, bridge, callbacks) {
   });
   const sidebarTitleEl = h("h2", { className: "panel-title", text: "Sessions" });
   const archiveToast = createArchiveToast(callbacks.rootEl);
-  const archiveActions = {
+  const rowCallbacks = {
+    onSelectSession: (id) => callbacks.onSelectSession?.(id),
+    onDeleteSession: (id) => callbacks.onDeleteSession?.(id),
     onArchiveSession: (session) => {
       patchSessionArchived(api, store, session.id, true).then((res) => {
         if (!res.ok) {
@@ -243,7 +245,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     if (!page.loaded && page.loading) {
       return [h("li", { className: "agent-project-chats-note", text: "Loading…" })];
     }
-    const nodes = chats.map((s) => buildSessionItemNode(s, state, { callbacks: archiveActions }));
+    const nodes = chats.map((s) => buildSessionItemNode(s, state, { callbacks: rowCallbacks }));
     if (page.loaded && page.nextCursor) {
       nodes.push(
         h("li", { className: "agent-project-chats-more" },
@@ -267,15 +269,16 @@ export function createSidebar(container, store, api, bridge, callbacks) {
         replaceContent(listEl, h("li", { className: "agent-empty-state", text: q ? "No matching archived sessions." : "No archived sessions." }));
         return;
       }
-      replaceContent(listEl, archived.map((s) => buildSessionItemNode(s, state, { archivedMode: true, callbacks: archiveActions })));
+      replaceContent(listEl, archived.map((s) => buildSessionItemNode(s, state, { archivedMode: true, callbacks: rowCallbacks })));
       return;
     }
     const showRuns = Boolean(state.includeAutomationRuns);
-    const filtered = state.sessions.filter((s) => {
+    const isVisibleActive = (s) => {
       if (s.status === "archived") return false;
       if (!showRuns && s.origin === "automation" && s.id !== state.activeSessionId) return false;
       return matchesQuery(s, q);
-    });
+    };
+    const filtered = state.sessions.filter(isVisibleActive);
 
     const projects = Array.isArray(state.projects) ? state.projects : [];
     const byProject = new Map();
@@ -345,7 +348,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
           ),
           h("button", { type: "button", className: "agent-project-add-chat", title: "New Chat", text: "+", on: { click: () => callbacks.onCreateSession("") } })
         ),
-        h("ul", { className: "agent-project-chats", hidden: quickCollapsed }, quickChats.map((s) => buildSessionItemNode(s, state, { callbacks: archiveActions })))
+        h("ul", { className: "agent-project-chats", hidden: quickCollapsed }, quickChats.map((s) => buildSessionItemNode(s, state, { callbacks: rowCallbacks })))
       )
     );
 
@@ -353,7 +356,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     for (const proj of projects) {
       const page = projectPages.getPage(proj.id);
       const rawChats = page.loaded ? page.sessions : (byProject.get(proj.id) || []);
-      const chats = rawChats.filter((s) => matchesQuery(s, q));
+      const chats = rawChats.filter(isVisibleActive);
       if (q && chats.length === 0 && !proj.name.toLowerCase().includes(q)) continue;
       const hasActive = proj.id === activeProjectId || chats.some((s) => s.id === state.activeSessionId);
       const isCollapsed = resolveCollapsed(proj.id, hasActive);
