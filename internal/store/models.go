@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 9
+const CurrentSchemaVersion = 10
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
@@ -492,15 +492,16 @@ const (
 type AgentRole string
 
 const (
-	AgentRoleResearch AgentRole = "research"
-	AgentRoleCoder    AgentRole = "coder"
-	AgentRoleVerifier AgentRole = "verifier"
+	AgentRoleResearch   AgentRole = "research"
+	AgentRoleCoder      AgentRole = "coder"
+	AgentRoleVerifier   AgentRole = "verifier"
+	AgentRoleChallenger AgentRole = "challenger"
 )
 
 // Valid reports whether r is a supported AgentRole.
 func (r AgentRole) Valid() bool {
 	switch r {
-	case AgentRoleResearch, AgentRoleCoder, AgentRoleVerifier:
+	case AgentRoleResearch, AgentRoleCoder, AgentRoleVerifier, AgentRoleChallenger:
 		return true
 	default:
 		return false

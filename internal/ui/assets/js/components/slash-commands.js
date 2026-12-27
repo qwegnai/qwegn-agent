@@ -1,20 +1,18 @@
 /**
- * Composer slash-command dispatcher (/plan, /goal, /host, /add-dir, /mode, ...).
+ * Composer slash-command dispatcher (/plan, /challenge, /goal, /host, /add-dir, /mode, ...).
  * Split out of transcript-render.js to keep that module under the 500-line asset cap.
  */
 
-async function switchPresetAndPrefill(sess, presetId, prefix, { api, store, bridge, composerInput }) {
-  if (sess && sess.preset_id !== presetId) {
-    try {
-      const resp = await api.patchSession(sess.id, { preset_id: presetId });
-      if (resp?.session) store.upsertSessionSummary(resp.session);
-    } catch (err) {
-      bridge?.showToast?.(err?.message || `Failed to switch to ${presetId} preset.`, true);
-    }
+import { activateSessionPreset } from "./composer-toolbar.js";
+
+async function switchPresetAndPrefill(sess, presetId, prefix, { api, store, bridge, rootEl, composerInput }) {
+  if (sess) {
+    await activateSessionPreset({ store, api, bridge, rootEl, presetId, quiet: true });
   }
   if (composerInput) {
     const existing = composerInput.value.trim();
     composerInput.value = existing ? `${prefix}${existing}` : prefix;
+    composerInput.dispatchEvent(new Event("input"));
     composerInput.focus();
   }
 }
@@ -24,6 +22,10 @@ export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, p
   if (cmd === "/plan") {
     await onTogglePlan?.();
     composerInput?.focus();
+    return;
+  }
+  if (cmd === "/challenge") {
+    await switchPresetAndPrefill(sess, "design-challenger", "Falsify assumptions, check simpler codebase reuse, and compare tradeoffs: ", { api, store, bridge, rootEl: callbacks?.rootEl, composerInput });
     return;
   }
   if (cmd === "/goal") {
@@ -38,11 +40,12 @@ export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, p
     const prefix = 'Load the built-in automation skill (load_skill("automation")) and guide me step-by-step using ask_user to create an automation: ';
     const existing = composerInput.value.trim();
     composerInput.value = existing ? `${prefix}${existing}` : prefix;
+    composerInput.dispatchEvent(new Event("input"));
     composerInput.focus();
     return;
   }
   if (cmd === "/orchestrate") {
-    await switchPresetAndPrefill(sess, "orchestrator", "Decompose with update_plan and delegate_task (parallel research fan-out, depends_on coder chain, and verifier): ", { api, store, bridge, composerInput });
+    await switchPresetAndPrefill(sess, "orchestrator", "Decompose with update_plan and delegate_task (parallel research fan-out, depends_on coder chain, and verifier): ", { api, store, bridge, rootEl: callbacks?.rootEl, composerInput });
     return;
   }
   if (cmd === "/delegate" && composerInput) {
@@ -113,6 +116,6 @@ export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, p
     return;
   }
   if (cmd === "/help") {
-    bridge?.showToast?.("Commands: /plan, /orchestrate, /delegate, /stop-agents, /web, /autopilot, /host, /add-dir, /preset, /mode, /compact, /reload-skills, /new, /clear. Use / for skills & MCP tools, @ for files & chats.", false);
+    bridge?.showToast?.("Commands: /plan, /challenge, /orchestrate, /delegate, /stop-agents, /web, /autopilot, /host, /add-dir, /preset, /mode, /compact, /reload-skills, /new, /clear. Use / for skills & MCP tools, @ for files & chats.", false);
   }
 }

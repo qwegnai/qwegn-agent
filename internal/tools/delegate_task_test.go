@@ -90,6 +90,18 @@ func TestDelegateTaskValidationDAGAndRoles(t *testing.T) {
 		t.Fatalf("parallel worktree coder tasks should succeed: %v", err)
 	}
 
+	if _, err := reg.Execute(t.Context(), env, "delegate_task", json.RawMessage(`{
+		"tasks": [
+			{"id":"propose","goal":"Draft baseline design","role":"research","max_steps":6},
+			{"id":"challenge","goal":"Falsify baseline design","role":"challenger","depends_on":["propose"],"max_steps":6}
+		]
+	}`)); err != nil {
+		t.Fatalf("propose -> challenger DAG should succeed: %v", err)
+	}
+	if len(captured.Tasks) != 2 || captured.Tasks[1].Role != "challenger" {
+		t.Fatalf("expected challenger role captured, got %+v", captured.Tasks)
+	}
+
 	// 3. list / stop / continue / steer / merge / discard actions pass cleanly.
 	for _, raw := range []string{
 		`{"action":"list","group":"impl-phase"}`,

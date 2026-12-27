@@ -198,8 +198,8 @@ func TestStreamingRepetitionLoopAbortRetryAndRecovery(t *testing.T) {
 		t.Fatal("expected messages on call 2")
 	}
 	lastMsg, _ := req2.Messages[len(req2.Messages)-1].Content.(string)
-	if !strings.Contains(lastMsg, "[Loop guard]") {
-		t.Fatalf("expected ephemeral [Loop guard] nudge on retry, got %q", lastMsg)
+	if !strings.Contains(lastMsg, "[Loop guard]") || !strings.Contains(lastMsg, "unpersisted draft generation") {
+		t.Fatalf("expected ephemeral [Loop guard] unpersisted-draft nudge on retry, got %q", lastMsg)
 	}
 
 	if !hasWarningCode(events.stop(), "STEP_REPETITION_LOOP_ABORTED") {

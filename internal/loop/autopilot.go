@@ -667,7 +667,11 @@ func (m *Manager) handleSuperviseVerdict(
 		"confidence":         resp.Confidence,
 		"consecutive_alerts": nextAlerts,
 	})
-	ap.pushNudge("[Autopilot supervisor alert] " + reason + " Stop repeating failed actions, inspect the root cause, and change strategy or ask the user via ask_user.")
+	if isDrift && !isLoop {
+		ap.pushNudge("[Autopilot supervisor alert] " + reason + " Stop tangential exploration and re-align with the user's original request and open update_plan items. Immediately invoke the next direct tool call toward the goal or escalate via ask_user.")
+	} else {
+		ap.pushNudge("[Autopilot supervisor alert] " + reason + " Treat your last failing assumption or repeated action as falsified: do not repeat or slightly vary it. Verify the contradicted assumption with a read or check tool, pivot to a distinct fix mechanism, or escalate via ask_user.")
+	}
 	return false
 }
 

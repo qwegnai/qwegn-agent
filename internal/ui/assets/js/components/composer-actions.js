@@ -5,18 +5,20 @@
 
 import { makeClientId } from "../dom.js";
 import { announce } from "../platform.js";
-import { activateGoalMode, toggleSessionPlanMode } from "./composer-toolbar.js";
+import { activateGoalMode, activateSessionPreset, toggleSessionPlanMode } from "./composer-toolbar.js";
 import { addSessionFolder } from "./host-mode.js";
 
 /**
- * Parses leading "/plan <task>", "/goal <task>", or "/add-dir <path>" slash commands.
+ * Parses leading "/plan <task>", "/challenge <task>", "/goal <task>", or "/add-dir <path>" slash commands.
  * @param {string} raw
- * @returns {{ mode: "plan" | "goal" | "adddir" | "", prompt: string }}
+ * @returns {{ mode: "plan" | "challenge" | "goal" | "adddir" | "automation" | "", prompt: string }}
  */
 function parseComposerSlashPrefix(raw) {
   const trimmed = String(raw || "").trim();
   const planMatch = trimmed.match(/^\/plan(?:\s+([\s\S]*))?$/i);
   if (planMatch) return { mode: "plan", prompt: (planMatch[1] || "").trim() };
+  const challengeMatch = trimmed.match(/^\/challenge(?:\s+([\s\S]*))?$/i);
+  if (challengeMatch) return { mode: "challenge", prompt: (challengeMatch[1] || "").trim() };
   const goalMatch = trimmed.match(/^\/goal(?:\s+([\s\S]*))?$/i);
   if (goalMatch) return { mode: "goal", prompt: (goalMatch[1] || "").trim() };
   const addDirMatch = trimmed.match(/^\/add-dir(?:\s+([\s\S]*))?$/i);
@@ -74,7 +76,13 @@ export async function submitComposerOrQueue(opts) {
       bridge?.showToast?.("Wait for active turn or stop before sending media attachments.", true);
       return;
     }
-    const qText = parsed.mode ? draft.text : text;
+    if (parsed.mode === "challenge" && !text) {
+      bridge?.showToast?.("Wait for the active turn to finish before switching preset, or include a prompt to queue.", true);
+      return;
+    }
+    const qText = parsed.mode === "challenge"
+      ? `Falsify assumptions, check simpler codebase reuse, and compare tradeoffs: ${text}`
+      : (parsed.mode ? draft.text : text);
     if (!qText && draft.refs.length === 0) return;
     setSending(true);
     clearDraft();
@@ -96,6 +104,9 @@ export async function submitComposerOrQueue(opts) {
   try {
     if (parsed.mode === "plan") {
       await toggleSessionPlanMode({ store, api, bridge, rootEl: callbacks.rootEl, forceEnable: true, quiet: Boolean(text) });
+      if (!text) { clearDraft(); return; }
+    } else if (parsed.mode === "challenge") {
+      await activateSessionPreset({ store, api, bridge, rootEl: callbacks.rootEl, presetId: "design-challenger", quiet: Boolean(text) });
       if (!text) { clearDraft(); return; }
     } else if (parsed.mode === "goal") {
       await activateGoalMode({ store, api, bridge, rootEl: callbacks.rootEl, quiet: Boolean(text) });

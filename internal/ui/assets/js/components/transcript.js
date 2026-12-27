@@ -11,7 +11,7 @@ import { createComposerDock, isApprovalPending } from "./approval-dock.js";
 import { submitComposerOrQueue } from "./composer-actions.js";
 import { createComposerDraftStore, DEFAULT_COMPOSER_PLACEHOLDER } from "./composer-drafts.js";
 import { createComposerPalettes } from "./composer-palette.js";
-import { activateGoalMode, createComposerToolbar, toggleSessionAutopilot, toggleSessionPlanMode, toggleSessionWebAccess } from "./composer-toolbar.js";
+import { activateGoalMode, activateSessionPreset, createComposerToolbar, toggleSessionAutopilot, toggleSessionPlanMode, toggleSessionWebAccess } from "./composer-toolbar.js";
 import { addSessionFolder, toggleSessionHostMode } from "./host-mode.js";
 import { renderQuestionCard } from "./question-card.js";
 import { createQueueTray } from "./queue-tray.js";
@@ -171,16 +171,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
 
   palettes = createComposerPalettes(composerWrap, composerInput, store, api, {
     onAttachRef: attachContextRef,
-    onSelectPreset: async (preset) => {
-      const sess = store.getState().activeSession;
-      if (!sess) return;
-      try {
-        const resp = await api.patchSession(sess.id, { preset_id: preset.id });
-        if (resp?.session) store.upsertSessionSummary(resp.session);
-      } catch (err) {
-        bridge?.showToast?.(err?.message || "Failed to update preset.", true);
-      }
-    },
+    onSelectPreset: (preset) => activateSessionPreset({ store, api, bridge, rootEl: callbacks.rootEl, presetId: preset?.id }),
     onCommand: (cmd) => {
       composerInput.value = "";
       persistActiveDraft();

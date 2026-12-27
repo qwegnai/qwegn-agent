@@ -99,6 +99,7 @@
   &.is-research { color: #93c5fd; }
   &.is-coder { color: #fbbf24; }
   &.is-verifier { color: #34d399; }
+  &.is-challenger { color: #c084fc; }
 }
 
 .agent-subagent-dep {

@@ -8,15 +8,15 @@ import (
 func TestPresetsResolution(t *testing.T) {
 	t.Parallel()
 	all := BuiltinPresets()
-	if len(all) < 8 {
-		t.Fatalf("expected >= 8 presets (7 + custom), got %d", len(all))
+	if len(all) < 9 {
+		t.Fatalf("expected >= 9 presets (8 + custom), got %d", len(all))
 	}
-	for _, id := range []string{"coding-agent", "architect-planner", "orchestrator", "debugger", "code-reviewer", "concise-operator", "research-analyst", "custom"} {
+	for _, id := range []string{"coding-agent", "architect-planner", "design-challenger", "orchestrator", "debugger", "code-reviewer", "concise-operator", "research-analyst", "custom"} {
 		if _, ok := FindPreset(id); !ok {
 			t.Fatalf("missing preset %q", id)
 		}
 	}
-	for _, id := range []string{"coding-agent", "architect-planner", "orchestrator"} {
+	for _, id := range []string{"coding-agent", "architect-planner", "design-challenger", "orchestrator"} {
 		p := ResolveSystemPrompt(id, "")
 		for _, tok := range []string{"update_plan", "ask_user", "delegate_task"} {
 			if !strings.Contains(p, tok) {

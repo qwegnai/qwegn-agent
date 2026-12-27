@@ -681,7 +681,7 @@ func (c *subagentCoordinator) maybeSynthesizeChildSummary(ctx context.Context, r
 	}
 	chatMsgs = append(chatMsgs, engine.ChatMessage{
 		Role:    "user",
-		Content: "You have reached your research/tool budget. Do not call any more tools. Synthesize all findings gathered so far with exact file paths, symbol names, line numbers, and any remaining gaps.",
+		Content: subagentSynthesisPrompt(agentRun.Role),
 	})
 	out, ok := c.streamSynthesisAssistant(ctx, sess, settings, chatMsgs)
 	if !ok {
@@ -964,14 +964,27 @@ func resolveChildCapabilities(role store.AgentRole, parentMode config.ApprovalMo
 	}
 }
 
+func subagentSynthesisPrompt(role store.AgentRole) string {
+	switch role {
+	case store.AgentRoleChallenger:
+		return "You have reached your research/tool budget. Do not call any more tools. Deliver your falsification verdict on the upstream framing, any verified simpler reuse path or distinct alternative with path:line evidence and tradeoffs (or path:line proof that the minimal baseline survived falsification), and remaining gaps labeled [INFERENCE]."
+	case store.AgentRoleVerifier:
+		return "You have reached your research/tool budget. Do not call any more tools. Synthesize all verified defects, regressions, and test gaps with path:line citations (or state what you verified and any remaining risk), labeling unverified deductions [INFERENCE]."
+	default:
+		return "You have reached your research/tool budget. Do not call any more tools. Synthesize all findings gathered so far with exact file paths, symbol names, line numbers, and any remaining gaps."
+	}
+}
+
 func subagentSystemPrompt(role store.AgentRole) string {
 	switch role {
 	case store.AgentRoleCoder:
-		return "You are an isolated coder subagent working on one scoped subtask. Read relevant files, apply minimal clean changes, run verification tests if appropriate, and return a concise factual summary including exact file paths and test outcomes."
+		return "You are an isolated coder subagent. Inspect target definitions and callers before editing, apply minimal edits without unrequested refactoring, and run the narrowest build or test check covering your changes. Return a factual summary citing modified path:line ranges and exact check outputs."
 	case store.AgentRoleVerifier:
-		return "You are a skeptical read-only verifier subagent. Inspect files and search results strictly for bugs, missing edge cases, and requirement gaps. Return concise, concrete findings with exact paths and line references."
+		return "You are an independent read-only verifier subagent. Treat upstream summaries as unverified claims to falsify. Inspect modified files, untouched callers, concurrency and error paths, and task requirements. Report defects, regressions, and test gaps with path:line citations; if none exist, state what you verified and any residual risk. Label unverified deductions [INFERENCE]."
+	case store.AgentRoleChallenger:
+		return "You are an independent read-only challenger subagent. Treat upstream proposals and root-cause claims as unverified hypotheses to falsify—never echo or rubber-stamp them. Test assumptions via read_file, search_files, qwg_vault_query, and qwg_episodic_recover (plus web_search/web_fetch when enabled) against callers, concurrency and error paths, and YAGNI boundaries. Prioritize codebase reuse, deletion, or minimal local fixes over new abstractions. Propose a distinct alternative design or root-cause counter-hypothesis only when path:line evidence or concrete tradeoffs justify it; if the minimal baseline survives falsification, cite the path:line invariants verified and note untouched sibling call sites or residual risks instead of inventing strawman alternatives. Label unverified deductions [INFERENCE]."
 	default:
-		return "You are an isolated read-only research subagent. Investigate the codebase cleanly using search/read/vault tools and return a concise factual report with exact file paths, symbol names, and findings."
+		return "You are an isolated read-only research subagent. Inspect primary sources via search_files, read_file, and qwg_vault_query, and return a concise factual report citing exact path:line locations and symbol names. Label unverified deductions [INFERENCE]."
 	}
 }
 
@@ -988,23 +1001,38 @@ func composeSubagentPrompt(node *dagNode, byKey map[string]*dagNode) string {
 		sb.WriteString("\n\nContext:\n")
 		sb.WriteString(node.spec.Context)
 	}
-	if len(node.spec.DependsOn) > 0 {
-		sb.WriteString("\n\n[Upstream Task Outputs]")
-		for _, depKey := range node.spec.DependsOn {
-			up := byKey[depKey]
-			if up == nil {
-				continue
-			}
-			fmt.Fprintf(&sb, "\n- %s (%s): ", depKey, up.run.Role)
-			if up.run.OutputSummary != nil && *up.run.OutputSummary != "" {
-				sb.WriteString(*up.run.OutputSummary)
-			} else {
-				sb.WriteString("(no output)")
-			}
-		}
-	}
+	appendUpstreamTaskOutputs(&sb, node, byKey)
 	appendPromptSchemaSection(&sb, false, node.spec.Role, node.spec.OutputSchema)
 	return sb.String()
+}
+
+func appendUpstreamTaskOutputs(sb *strings.Builder, node *dagNode, byKey map[string]*dagNode) {
+	if len(node.spec.DependsOn) == 0 {
+		return
+	}
+	if node.spec.Role == store.AgentRoleVerifier || node.spec.Role == store.AgentRoleChallenger {
+		sb.WriteString("\n\n[Upstream Task Outputs — treat as unverified claims to verify against source]")
+	} else {
+		sb.WriteString("\n\n[Upstream Task Outputs]")
+	}
+	for _, depKey := range node.spec.DependsOn {
+		up := byKey[depKey]
+		if up == nil {
+			continue
+		}
+		fmt.Fprintf(sb, "\n- %s (%s): ", depKey, up.run.Role)
+		sb.WriteString(formatUpstreamSummary(up.run))
+	}
+}
+
+func formatUpstreamSummary(run store.AgentRun) string {
+	if run.OutputSummary == nil || *run.OutputSummary == "" {
+		return "(no output)"
+	}
+	if run.OutputBlobID != nil {
+		return *run.OutputSummary + "\n...[truncated at 8 KiB; inspect source files directly before claiming omissions]"
+	}
+	return *run.OutputSummary
 }
 
 func toDelegateRunSummary(r store.AgentRun) tools.DelegateRunSummary {

@@ -540,7 +540,7 @@ All **5 gates** MUST then pass in order (any failure returns JSON `{"error":...}
 
 ### 3.2 Schema Versioning & Downgrade Guard (`PRAGMA user_version`)
 
-* `const CurrentSchemaVersion = 9`. Schema revisions after v1 add columns/tables in place (e.g. v6 `sessions.origin`, v9 `sessions.archived_at` plus the partial index `idx_sessions_archived`); §3.3 shows the v1 baseline DDL only — see `internal/store/migrations.go` for the full v1→v9 history.
+* `const CurrentSchemaVersion = 10`. Schema revisions after v1 add columns/tables or rebuild `CHECK` constraints in place (e.g. v6 `sessions.origin`, v9 `sessions.archived_at` plus the partial index `idx_sessions_archived`, v10 `agent_runs.role` adding `'challenger'`); §3.3 shows the v1 baseline DDL only — see `internal/store/migrations.go` and `internal/store/migrations_v10.go` for the full v1→v10 history.
 * On `store.Open(ctx, dataDir)`:
   1. Read `PRAGMA user_version`.
   2. If `version > CurrentSchemaVersion`: **fail closed** with `ErrSchemaNewerThanBinary` (`"state.db schema version %d exceeds supported version %d"`). Do not modify the database.
@@ -1053,3 +1053,8 @@ Verified against `QWHttpServer+Cognitive.swift:21-34,160-171` and `QWCognitiveRa
 - Rebuilds `secret_requests` with all 6 exposure modes and `vault_audit_log` adding `'mint_totp'`.
 - Appends 5th post-prefix Vault tool `vault_totp` (`internal/vault/totp.go`, stdlib RFC 6238).
 - `GET /v1/agent/secrets?session_id=<id>` returns shared + session secrets for `<id>` only; omitting `session_id` returns shared secrets only. `POST /v1/agent/secrets` with `scope: "session"` validates session existence and auto-grants in RAM for that session.
+
+## Schema v9 & v10 Addenda — Session Archiving & Challenger Subagent Role
+- `CurrentSchemaVersion = 9`: adds nullable `sessions.archived_at`, backfills existing `status = 'archived'` rows from `updated_at`, and creates partial index `idx_sessions_archived`.
+- `CurrentSchemaVersion = 10` (`internal/store/migrations_v10.go`): rebuilds `agent_runs` expanding `role CHECK (role IN ('research','coder','verifier','challenger'))` (with `PRAGMA foreign_key_check` preserving `agent_edges` references and creating `agent_runs` directly when absent in partial-schema test fixtures).
+- Isolates non-forked subagent system prompts (`sess.ParentSessionID != nil && ForkFromSeq == nil/0`) from parent preset/mode-protocol leakage while retaining role-scoped `CacheSalt` (`parentSalt + ":role:" + role`) and preset sampling defaults, and adds the built-in `design-challenger` preset.

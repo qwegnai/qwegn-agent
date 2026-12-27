@@ -695,3 +695,10 @@ Agent UI MUST NOT use `new EventSource(...)` because WHATWG `EventSource.onerror
   - `components/workspace-bar.js`: `Mount Vault…` renamed **`Memory Pack…`**, always visible whenever a workspace folder is set (auto-authorizing Engine Vault first inside `Qwegn.app` or guiding CLI indexing standalone).
   - `components/automations-drawer.js`: **`+ New Automation`** (guided plain-English setup + Pre-Save Review) is now primary; manual JSON form demoted to **`Manual…`**.
   - `components/vault-presets.js`, `settings-vault.js`, `secret-entry-card.js`, `secret-entry-mount.js`: support all 6 exposure modes (`http`, `http_basic`, `http_hmac`, `totp`, `pipe_fd`, `env`); secrets created inside a session (inline `Secret Required` card or proactive **`+ Add Session Secret`** paste form) are strictly `scope: "session"` and cascade-deleted with the session.
+
+---
+
+## Challenger Persona & Anti-Anchoring WebUI Addendum (Schema v10)
+- **Design Challenger Preset & Plan-Mode Exit Coordination** (`components/composer-toolbar.js` `activateSessionPreset`, `components/transcript.js`): exposes built-in `design-challenger` (`Design Challenger`) in the composer preset picker and `/preset` palette; selecting any non-`architect-planner` preset while `plan_mode` is active atomically exits `plan_mode` (restoring `plan_return_mode`) so `resolveSystemPrompt` applies the chosen preset immediately.
+- **`/challenge` Slash Command & Direct Prefix** (`components/composer-palette.js`, `components/slash-commands.js`, `components/composer-actions.js`): `/challenge` from the `/` palette activates `design-challenger`, prefills an anti-anchoring prompt, and dispatches `"input"` so `Send` enables immediately; submitting `/challenge [<prompt>]` directly switches to `design-challenger` when idle (or prefixes queued prompts cleanly while busy).
+- **Subagent DAG Challenger Badge** (`css/agent-subagents.css`, `components/subagent-panel.js`): renders `.agent-subagent-role.is-challenger` (`#c084fc`) alongside `research`, `coder`, and `verifier` cards and `← depends_on` edges.

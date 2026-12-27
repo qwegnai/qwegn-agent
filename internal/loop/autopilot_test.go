@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -900,4 +901,66 @@ func TestMidTurnSettingsPatchAppliesImmediatelyToTimeoutAndMaxSteps(t *testing.T
 	if runner.timeouts[0] != 60*time.Second || runner.timeouts[1] != 300*time.Second || runner.timeouts[3] != 300*time.Second {
 		t.Fatalf("unexpected step timeouts: got %v, want [60s 300s 300s 300s]", runner.timeouts)
 	}
+}
+
+func TestAutopilotSupervisorLoopVsGoalDriftNudges(t *testing.T) {
+	t.Parallel()
+
+	runCase := func(t *testing.T, drift bool, wantSubstr string) {
+		t.Helper()
+		var (
+			mu       sync.Mutex
+			nudgeMsg string
+		)
+		eng := &fakeSupervisedEngine{
+			fakeEngine: &fakeEngine{
+				chatHandler: func(_ context.Context, callNum int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+					if callNum <= 5 {
+						return onChunk(engine.ChatChunk{
+							ToolCallDeltas: []engine.ToolCallDelta{{
+								Index: 0, ID: fmt.Sprintf("tc_%d", callNum), Type: "function",
+								Function: engine.ToolCallFunction{Name: "run_shell", Arguments: `{"command":"echo ok"}`},
+							}},
+							FinishReason: "tool_calls",
+						})
+					}
+					last, _ := req.Messages[len(req.Messages)-1].Content.(string)
+					mu.Lock()
+					nudgeMsg = last
+					mu.Unlock()
+					return onChunk(engine.ChatChunk{TextDelta: "Recovered cleanly.", FinishReason: "stop"})
+				},
+			},
+			superviseFn: func(_ context.Context, _ int, _ engine.SuperviseRequest) (engine.SuperviseResponse, error) {
+				tr := true
+				fl := false
+				if drift {
+					return engine.SuperviseResponse{Verdict: "alert", Reason: "wandering off topic", IsLooping: &fl, GoalDrift: &tr, NextConsecutiveAlerts: 1}, nil
+				}
+				return engine.SuperviseResponse{Verdict: "alert", Reason: "repeating broken check", IsLooping: &tr, GoalDrift: &fl, NextConsecutiveAlerts: 1}, nil
+			},
+		}
+
+		h := newAutopilotHarness(t, eng, config.ModeSandboxAuto, `{"autopilot":true,"autopilot_max_steps":20}`)
+		if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "fix target"}); err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+
+		mu.Lock()
+		got := nudgeMsg
+		mu.Unlock()
+		if !strings.Contains(got, "[Autopilot supervisor alert]") || !strings.Contains(got, wantSubstr) {
+			t.Fatalf("expected supervisor nudge containing %q, got %q", wantSubstr, got)
+		}
+	}
+
+	t.Run("looping alert nudges falsification and pivot", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, false, "Treat your last failing assumption or repeated action as falsified")
+	})
+	t.Run("goal drift alert nudges re-alignment", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, true, "Stop tangential exploration and re-align")
+	})
 }

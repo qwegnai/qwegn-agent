@@ -153,7 +153,7 @@ func (m *Manager) handleRepetitionLoopAbort(
 		})
 	if *loopRetries <= maxLoopAbortRetries {
 		run.setRetrySamplingBoost(true)
-		run.pushStepNudge("[Loop guard] Your previous response entered a repetitive loop and was aborted before completion. Do not deliberate further; immediately invoke the next tool or deliver a concise final response.")
+		run.pushStepNudge("[Loop guard] An unpersisted draft generation hit a repetition loop and was discarded. Keep internal reasoning brief, avoid cyclic re-evaluation, and immediately emit your next tool call or a concise final response.")
 		return true
 	}
 	detail := fmt.Sprintf("Paused after %d consecutive repetitive %s loops (%s).", *loopRetries, loopErr.channel, loopErr.reason)
@@ -935,11 +935,21 @@ func (m *Manager) buildChatMessages(
 		compID = comp.ID
 	}
 	instructionsSection := m.resolveSessionInstructionsBaseline(sess, compID)
-	skillsSection, hasSkills := m.resolveSessionSkillsBaseline(sess, compID)
-	apEnabled := ResolveSessionAutopilot(sess.ParamsJSON).Enabled
-	planMode := ResolveSessionPlanMode(sess.ParamsJSON)
-	goalMode := ResolveSessionGoalMode(sess.ParamsJSON)
-	sysPrompt := resolveSystemPrompt(sess.PresetID, sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, instructionsSection, skillsSection, apEnabled || goalMode, planMode, goalMode, comp.SummaryText, hasComp)
+	isIsolatedChild := sess.ParentSessionID != nil && (sess.ForkFromSeq == nil || *sess.ForkFromSeq == 0)
+	var (
+		skillsSection string
+		hasSkills     bool
+		sysPrompt     string
+	)
+	if isIsolatedChild {
+		sysPrompt = resolveSystemPrompt("custom", sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, instructionsSection, "", false, false, false, comp.SummaryText, hasComp)
+	} else {
+		skillsSection, hasSkills = m.resolveSessionSkillsBaseline(sess, compID)
+		apEnabled := ResolveSessionAutopilot(sess.ParamsJSON).Enabled
+		planMode := ResolveSessionPlanMode(sess.ParamsJSON)
+		goalMode := ResolveSessionGoalMode(sess.ParamsJSON)
+		sysPrompt = resolveSystemPrompt(sess.PresetID, sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, instructionsSection, skillsSection, apEnabled || goalMode, planMode, goalMode, comp.SummaryText, hasComp)
+	}
 	flags := turnPromptFlags{appendLoadSkill: hasSkills, compactionID: compID}
 	out := m.appendActiveChatHistory(ctx, []engine.ChatMessage{{Role: "system", Content: sysPrompt}}, msgs, partsByMsg, &flags)
 	return out, flags, nil

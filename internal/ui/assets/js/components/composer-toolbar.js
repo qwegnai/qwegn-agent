@@ -95,6 +95,44 @@ export async function activateGoalMode({ store, api, bridge, rootEl, quiet = fal
 }
 
 /**
+ * Switches the session system prompt preset, atomically exiting Plan mode first
+ * when active (except when selecting "architect-planner") so resolveSystemPrompt
+ * does not override the chosen preset.
+ */
+export async function activateSessionPreset({ store, api, bridge, rootEl, presetId, quiet = false }) {
+  const sess = store.getState().activeSession;
+  if (!sess || !presetId) return;
+  const planOn = resolveSessionPlanMode(sess);
+  const exitingPlan = planOn && presetId !== "architect-planner";
+  if (!exitingPlan && sess.preset_id === presetId) return;
+
+  const prevPreset = sess.preset_id || "coding-agent";
+  const prevMode = sess.approval_mode || "sandbox-auto";
+  const prevParams = sess.params ? { ...sess.params } : {};
+  const patch = { preset_id: presetId };
+  if (exitingPlan) {
+    const returnMode = prevParams.plan_return_mode || (prevMode === "read-only" ? "sandbox-auto" : prevMode);
+    patch.approval_mode = returnMode;
+    patch.params = { ...prevParams, plan_mode: false, plan_return_mode: returnMode };
+  }
+
+  store.upsertSessionSummary({ id: sess.id, ...patch });
+  try {
+    const resp = await api.patchSession(sess.id, patch);
+    if (resp?.session) store.upsertSessionSummary(resp.session);
+    if (!quiet) {
+      const presetName = (store.getState().presets || []).find((p) => p.id === presetId)?.name || presetId;
+      const msg = exitingPlan ? `Preset: ${presetName} (exited Plan mode)` : `Preset: ${presetName}`;
+      announce(rootEl, msg);
+      bridge?.showToast?.(msg, false);
+    }
+  } catch (err) {
+    store.upsertSessionSummary({ id: sess.id, preset_id: prevPreset, approval_mode: prevMode, params: prevParams });
+    bridge?.showToast?.(err?.message || `Failed to switch to ${presetId} preset.`, true);
+  }
+}
+
+/**
  * Resolves whether Supervised Autopilot execution is enabled for a session.
  * @param {Record<string, any> | null} session
  * @returns {boolean}
