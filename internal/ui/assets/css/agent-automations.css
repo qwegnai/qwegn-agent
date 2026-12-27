@@ -112,7 +112,7 @@
 .agent-auto-menu-sub { margin: 0; font-size: 11.5px; color: var(--agent-ink-muted, #8b94a5); line-height: 1.4; }
 
 /* Semantic StatePill tint pairs + non-color glyphs (ui_ux_automations_design.md §1.3).
- * Shared by the Automations dock badge and the MCP Servers summary pill (unified count format). */
+ * In the sidebar dock the badge adopts the soft MCP pill look (scoped overrides below). */
 .agent-auto-badge {
   display: inline-flex;
   align-items: center;
@@ -127,11 +127,16 @@
   flex-shrink: 0;
   border: 1px solid currentColor;
 }
-:is(.agent-auto-badge, .agent-auto-dock-glyph, .agent-mcp-summary-pill)[data-tone="ok"] { color: var(--active, #34d399); background: var(--active-soft, rgba(52, 211, 153, 0.13)); }
-:is(.agent-auto-badge, .agent-auto-dock-glyph, .agent-mcp-summary-pill)[data-tone="running"] { color: var(--accent, #67c8ff); background: var(--accent-soft, rgba(103, 200, 255, 0.12)); }
-:is(.agent-auto-badge, .agent-auto-dock-glyph, .agent-mcp-summary-pill)[data-tone="warn"] { color: var(--agent-warn-ink, #fbbf24); background: var(--agent-warn-bg, rgba(240, 180, 41, 0.13)); }
-:is(.agent-auto-badge, .agent-auto-dock-glyph, .agent-mcp-summary-pill)[data-tone="error"] { color: var(--error, #f87171); background: var(--error-soft, rgba(248, 113, 113, 0.14)); }
-:is(.agent-auto-badge, .agent-auto-dock-glyph, .agent-mcp-summary-pill)[data-tone="muted"] { color: #cbd5e1; background: rgba(203, 213, 225, 0.12); }
+:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="ok"] { color: var(--active, #34d399); background: var(--active-soft, rgba(52, 211, 153, 0.13)); }
+:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="running"] { color: var(--accent, #67c8ff); background: var(--accent-soft, rgba(103, 200, 255, 0.12)); }
+:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="warn"] { color: var(--agent-warn-ink, #fbbf24); background: var(--agent-warn-bg, rgba(240, 180, 41, 0.13)); }
+:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="error"] { color: var(--error, #f87171); background: var(--error-soft, rgba(248, 113, 113, 0.14)); }
+:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="muted"] { color: #cbd5e1; background: rgba(203, 213, 225, 0.12); }
+
+/* Sidebar dock parity: the Automations count badge mirrors the soft MCP summary pill
+ * (faint border + neutral background at rest) so both dock headers read identically. */
+.agent-auto-dock-title > .agent-auto-badge { border-color: rgba(255, 255, 255, 0.14); }
+.agent-auto-dock-title > .agent-auto-badge[data-tone="muted"] { color: #cdd4e0; background: rgba(255, 255, 255, 0.05); border-color: rgba(255, 255, 255, 0.1); }
 
 /* Inline transcript <automation-card> */
 .agent-auto-inline-card {
@@ -366,7 +371,6 @@ dialog#agent-automations-dialog .agent-drawer-foot > .agent-row-actions { justif
   .agent-auto-inline-card,
   .agent-auto-section,
   .agent-auto-badge,
-  .agent-mcp-summary-pill,
   .agent-auto-dock-glyph,
   .agent-auto-banner,
   .agent-auto-pause-banner,
