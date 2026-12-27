@@ -92,6 +92,15 @@ func (c *eventCollector) stop() []loop.Event {
 	return append([]loop.Event(nil), c.events...)
 }
 
+// snapshot returns a copy of the events collected so far without stopping the
+// collector, so tests can poll for an event that is published asynchronously
+// after the session status change.
+func (c *eventCollector) snapshot() []loop.Event {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]loop.Event(nil), c.events...)
+}
+
 func hasWarningCode(events []loop.Event, wantCode string) bool {
 	for _, ev := range events {
 		if ev.Type != "warning" {
@@ -252,24 +261,34 @@ func TestStreamingRepetitionLoopExhaustedPausesSession(t *testing.T) {
 		t.Fatalf("expected 3 total attempts (initial + 2 retries), got %d", gotCalls)
 	}
 
+	// finishPausedWithDetail updates the session status before publishing the
+	// turn.completed event, so waitForSessionStatus can return before the event
+	// is emitted. Poll for it instead of assuming it arrived with the status.
 	var sawCompleted bool
-	for _, ev := range events.stop() {
-		if ev.Type != "turn.completed" {
-			continue
-		}
-		var payload struct {
-			FinishReason string `json:"finish_reason"`
-			PauseDetail  string `json:"pause_detail"`
-		}
-		if json.Unmarshal(ev.Payload, &payload) == nil {
-			sawCompleted = true
-			if payload.FinishReason != "repetition_loop" || payload.PauseDetail == "" {
-				t.Fatalf("unexpected turn.completed payload: %+v", payload)
+	var payload struct {
+		FinishReason string `json:"finish_reason"`
+		PauseDetail  string `json:"pause_detail"`
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && !sawCompleted {
+		for _, ev := range events.snapshot() {
+			if ev.Type != "turn.completed" {
+				continue
 			}
+			if json.Unmarshal(ev.Payload, &payload) == nil {
+				sawCompleted = true
+				break
+			}
+		}
+		if !sawCompleted {
+			time.Sleep(10 * time.Millisecond)
 		}
 	}
 	if !sawCompleted {
 		t.Fatal("expected turn.completed SSE event for repetition_loop pause")
+	}
+	if payload.FinishReason != "repetition_loop" || payload.PauseDetail == "" {
+		t.Fatalf("unexpected turn.completed payload: %+v", payload)
 	}
 
 	msgs, _, err := h.st.ListMessages(t.Context(), h.sess.ID)
