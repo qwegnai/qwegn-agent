@@ -37,11 +37,7 @@ export function h(tag, attrs = null, ...children) {
         }
       } else if (val === true) {
         el.setAttribute(key, "");
-      } else if (name === "external-link") {
-    add("path", { d: "M15 3h6v6" });
-    add("path", { d: "M10 14 21 3" });
-    add("path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" });
-  } else {
+      } else {
         el.setAttribute(key, String(val));
       }
     }
@@ -62,11 +58,7 @@ function appendChildren(parent, items) {
       appendChildren(parent, item);
     } else if (item instanceof Node) {
       parent.appendChild(item);
-    } else if (name === "external-link") {
-    add("path", { d: "M15 3h6v6" });
-    add("path", { d: "M10 14 21 3" });
-    add("path", { d: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" });
-  } else {
+    } else {
       parent.appendChild(document.createTextNode(String(item)));
     }
   }
