@@ -555,6 +555,36 @@ func TestCompactionSummaryRetryOnTruncation(t *testing.T) {
 	}
 }
 
+func TestCompactionSummaryRejectsToolCallMarkup(t *testing.T) {
+	t.Parallel()
+
+	eng := &fakeEngine{
+		contextBudget: 4000,
+		chatHandler: func(_ context.Context, _ int, _ engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			// A primed summarizer echoes raw tool-call markup instead of prose.
+			return onChunk(engine.ChatChunk{TextDelta: "<function=run_shell>\n  <parameter=command>\necho hi\n  </parameter>\n</function>", FinishReason: "stop"})
+		},
+	}
+	h := newTestHarness(t, eng, config.ModeSandboxAuto)
+	for i := range 4 {
+		u := "user prompt " + string(rune('A'+i))
+		a := strings.Repeat("assistant answer prose for the compaction savings guard ", 40) + string(rune('A'+i))
+		_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleUser}, []store.MessagePart{{Kind: store.PartText, TextBody: &u}})
+		_, _ = h.st.AppendMessage(t.Context(), store.Message{SessionID: h.sess.ID, Role: store.RoleAssistant}, []store.MessagePart{{Kind: store.PartText, TextBody: &a}})
+	}
+
+	comp, _, err := h.mgr.CompactNow(t.Context(), h.sess.ID, 2)
+	if err != nil {
+		t.Fatalf("CompactNow: %v", err)
+	}
+	if strings.Contains(comp.SummaryText, "<function=run_shell>\n  <parameter=command>") {
+		t.Fatalf("markup-dominated summary persisted as compaction briefing: %q", comp.SummaryText)
+	}
+	if !strings.Contains(comp.SummaryText, "- [seq ") {
+		t.Fatalf("expected extractive fallback summary after markup rejection, got %q", comp.SummaryText)
+	}
+}
+
 func TestCompactionShardRotationAndFallback(t *testing.T) {
 	t.Parallel()
 

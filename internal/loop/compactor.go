@@ -438,7 +438,7 @@ func (m *Manager) summarizeGroups(
 		messages := []engine.ChatMessage{
 			{
 				Role:    "system",
-				Content: "Summarize the prior engineering transcript as a concise plain-text briefing for an agent continuing the task. Preserve verbatim: file paths, git SHAs, command exit codes, errors and their resolutions, decisions made, and open tasks. Large tool outputs appear as blob-pointer stubs; do not attempt to reproduce them. Use short sections: Key facts; Decisions; Files and commands; Errors; Open tasks.",
+				Content: "Summarize the prior engineering transcript as a concise plain-text briefing for an agent continuing the task. Preserve verbatim: file paths, git SHAs, command exit codes, errors and their resolutions, decisions made, and open tasks. Large tool outputs appear as blob-pointer stubs; do not attempt to reproduce them. Never emit tool calls, function-call markup, or serialized payloads; respond with plain prose only. Use short sections: Key facts; Decisions; Files and commands; Errors; Open tasks.",
 			},
 			{
 				Role:    "user",
@@ -488,8 +488,16 @@ func (m *Manager) summarizeWithRetry(ctx context.Context, sess store.Session, me
 			if isTruncatedFinish(finish2) {
 				m.logger.Warn("compaction summary reached the token ceiling despite retry", "session_id", sess.ID, "max_tokens", retryTok)
 			}
+			if isToolCallMarkup(text2) {
+				m.logger.Warn("compaction summary rejected: tool-call markup in summarizer output", "session_id", sess.ID)
+				return "", false
+			}
 			return strings.TrimSpace(text2), true
 		}
+	}
+	if isToolCallMarkup(text) {
+		m.logger.Warn("compaction summary rejected: tool-call markup in summarizer output", "session_id", sess.ID)
+		return "", false
 	}
 	if isTruncatedFinish(finish) {
 		m.logger.Warn("compaction summary reached the token ceiling", "session_id", sess.ID, "max_tokens", budgetTok)
@@ -590,6 +598,11 @@ func appendPreviewPart(sb *strings.Builder, msg store.Message, p store.MessagePa
 		sb.WriteString(" ")
 		return
 	}
+	if p.Kind == store.PartToolCall && p.PayloadJSON != nil {
+		sb.WriteString(renderToolCallPreview(*p.PayloadJSON))
+		sb.WriteString(" ")
+		return
+	}
 	if p.TextBody != nil && *p.TextBody != "" {
 		sb.WriteString(*p.TextBody)
 		sb.WriteString(" ")
@@ -597,6 +610,42 @@ func appendPreviewPart(sb *strings.Builder, msg store.Message, p store.MessagePa
 		sb.WriteString(*p.PayloadJSON)
 		sb.WriteString(" ")
 	}
+}
+
+// toolCallPreviewArgBytes bounds the argument excerpt embedded in a tool-call
+// preview stub so machine-oriented payloads stay compact in compaction transcripts.
+const toolCallPreviewArgBytes = 160
+
+// renderToolCallPreview renders a compact prose-safe stub for a tool_call part
+// (tool name plus a bounded argument excerpt). Raw serialized payloads must never
+// enter the Decision Model compaction transcript or the summarizer briefing: they
+// saturate the context and can prime the summarizer into echoing tool-call markup.
+func renderToolCallPreview(payload string) string {
+	var tc struct {
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal([]byte(payload), &tc); err != nil || strings.TrimSpace(tc.Function.Name) == "" {
+		return "[tool_call]"
+	}
+	args := strings.TrimSpace(tc.Function.Arguments)
+	if len(args) > toolCallPreviewArgBytes {
+		args = truncateUTF8Bytes(args, toolCallPreviewArgBytes) + "…"
+	}
+	return fmt.Sprintf("[tool_call: %s(%s)]", tc.Function.Name, args)
+}
+
+// isToolCallMarkup reports whether summarizer output is raw tool-call markup
+// (function/parameter tags) rather than prose. Such output is rejected so the
+// caller falls back to the extractive summary instead of persisting machine-
+// oriented garbage as the compaction briefing (Spec 02 §4.5).
+func isToolCallMarkup(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "<function=") ||
+		strings.Contains(lower, "<parameter=") ||
+		strings.Contains(lower, "</function>")
 }
 
 func estimatePromptTokens(reported int, summary string, groups []atomicGroup, partsByMsg map[string][]store.MessagePart) int {
