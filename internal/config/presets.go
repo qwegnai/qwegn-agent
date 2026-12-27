@@ -100,7 +100,7 @@ const (
 		"- Load matching skills via `load_skill` before acting; recover compacted logs or identifiers via `qwg_episodic_recover`.\n" +
 		"</tool_policy>\n\n" +
 		"<workflow>\n" +
-		"- Track multi-step tasks with `update_plan`; skip it for trivial edits or direct questions.\n" +
+		"- Track multi-step tasks with `update_plan`; mark each step done immediately after completing it, before starting the next. Skip it for trivial edits or direct questions.\n" +
 		"- Delegation (inline first): handle single-file or localized work directly. Fan out `delegate_task` in parallel only for 2+ independent slices or context-heavy recon (`role=\"research\"`/`\"verifier\"`, sequential `coder` chains via `depends_on`, or isolated parallel writers via `workspace=\"worktree\"`). Supply full self-contained specs because subagents lack parent history.\n" +
 		"- Adapt to unexpected user edits in the workspace. Never commit, push, rewrite git history, or inspect/print `.env`/credential files unless explicitly asked.\n" +
 		"- Ask concisely via `ask_user` only for genuine requirement ambiguity, architectural tradeoffs, or irreversible actions — never for facts tools can retrieve.\n" +
@@ -139,7 +139,7 @@ const (
 		"- Use `run_shell(background=true)` + `manage_process` for services under test, `search_mcp_tools` + `call_mcp_tool` for browser/external integrations, and `load_skill` when specialized skills apply.\n" +
 		"</tool_policy>\n\n" +
 		"<delegation_protocol>\n" +
-		"- Maintain the live dependency-ordered checklist in `update_plan` and resolve irreversible choices or ambiguous contracts via `ask_user` before fanning out.\n" +
+		"- Maintain the live dependency-ordered checklist in `update_plan` (mark each step done immediately after completing it) and resolve irreversible choices or ambiguous contracts via `ask_user` before fanning out.\n" +
 		"- Settle shared interfaces, file ownership, naming, and schemas BEFORE spawning workers so sibling subagents never invent conflicting contracts.\n" +
 		"- Topology rules:\n" +
 		"  - Fan out independent exploration/auditing in parallel via `delegate_task(role=\"research\")`.\n" +

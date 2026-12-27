@@ -27,6 +27,8 @@ const (
 	defaultAutopilotMaxIdenticalFails = 2
 	maxAutopilotTailEntries           = 12
 	maxAutopilotTailBytes             = 4096
+	defaultPlanStaleThreshold         = 3 // tool steps without update_plan before nudging
+	defaultMaxPlanNudges              = 2 // cap on stale-plan nudges per turn
 )
 
 // AutopilotConfig captures resolved per-session Supervised Autopilot budgets and flags.
@@ -137,6 +139,9 @@ type autopilotState struct {
 	stepHadError       bool
 	tail               []string
 	pendingNudges      []string
+	planStaleSteps     int  // consecutive tool steps since the last update_plan call
+	planNudges         int  // stale-plan nudges pushed this turn
+	planAbsent         bool // session plan confirmed absent (skip stale checks)
 }
 
 func newAutopilotState(cfg AutopilotConfig, now time.Time) *autopilotState {
@@ -345,7 +350,7 @@ func goalModeSystemPromptSection() string {
 	return `<goal_protocol>
 You are running in iterative Goal Mode:
 - First decompose the objective into clear, verifiable checklist steps using update_plan (include a final verification step).
-- As you progress, keep checklist item statuses updated via update_plan (in_progress -> done, or blocked if stuck).
+- As you progress, update statuses immediately via update_plan: mark each step done the moment it completes and the next one in_progress before starting it; never batch updates until the end of the turn (use blocked if stuck).
 - Iterate as long as needed — there is no turn or time limit — until every checklist item is done and workspace edits pass build/lint/test verification.
 - Escalate via ask_user only if tools keep failing sequentially or you are genuinely blocked.
 </goal_protocol>`
@@ -478,6 +483,50 @@ func collectOpenPlanTitles(items []store.PlanItem) ([]string, int) {
 		}
 	}
 	return openTitles, blocked
+}
+
+// maybeNudgeStalePlan pushes an ephemeral nudge when the model keeps working
+// through tool steps without calling update_plan while checklist items remain
+// open, so the Session Plan panel never lags behind actual progress. The nudge
+// is capped per turn and skipped entirely once a plan is known to be absent.
+func (m *Manager) maybeNudgeStalePlan(ctx context.Context, run *activeRun, sess store.Session, planUpdated bool) {
+	if run == nil || run.ap == nil {
+		return
+	}
+	run.ap.mu.Lock()
+	if planUpdated {
+		run.ap.planStaleSteps = 0
+		run.ap.planAbsent = false
+	} else {
+		run.ap.planStaleSteps++
+	}
+	shouldCheck := !planUpdated &&
+		run.ap.planStaleSteps >= defaultPlanStaleThreshold &&
+		run.ap.planNudges < defaultMaxPlanNudges &&
+		!run.ap.planAbsent
+	run.ap.mu.Unlock()
+	if !shouldCheck {
+		return
+	}
+	plan, hasPlan, err := m.store.GetSessionPlan(ctx, sess.ID)
+	if err != nil {
+		return
+	}
+	if !hasPlan || len(plan.Items) == 0 {
+		run.ap.mu.Lock()
+		run.ap.planAbsent = true
+		run.ap.mu.Unlock()
+		return
+	}
+	openTitles, blocked := collectOpenPlanTitles(plan.Items)
+	if len(openTitles) == 0 || blocked > 0 {
+		return
+	}
+	run.ap.mu.Lock()
+	run.ap.planNudges++
+	run.ap.mu.Unlock()
+	nextList := strings.Join(openTitles[:min(3, len(openTitles))], "; ")
+	run.ap.pushNudge("[Plan status] You have completed tool work for several steps without updating the checklist. If any checklist items are finished, call update_plan now to mark them done (and the next item in_progress) before proceeding. Open items: " + nextList)
 }
 
 func (m *Manager) runAutopilotPostStepChecks(

@@ -294,6 +294,10 @@ func (m *Manager) handleToolCallsStep(
 	if run.subagentDepth == 0 {
 		m.drainSteerMessages(turnCtx, sess.ID, run.turnID)
 	}
+	planUpdated := slices.ContainsFunc(toolCalls, func(tc engine.ToolCall) bool {
+		return tc.Function.Name == "update_plan"
+	})
+	m.maybeNudgeStalePlan(turnCtx, run, sess, planUpdated)
 	compacted := m.maybeAutoCompact(turnCtx, run.sessionID, budget)
 	return !m.runAutopilotPostStepChecks(turnCtx, run, sess, step, maxSteps, budget, compacted, lastUsage)
 }

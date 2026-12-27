@@ -37,7 +37,7 @@ func updatePlanToolDef() engine.ToolDef {
 		Type: "function",
 		Function: engine.ToolFunction{
 			Name:        "update_plan",
-			Description: "Create or update the structured task checklist shown to the user for this session.",
+			Description: "Create or update the structured task checklist shown to the user for this session. Call it immediately after completing each checklist step (mark that item done) and when starting a new step (mark it in_progress); never defer status updates until the end of the turn.",
 			Parameters:  json.RawMessage(`{"type":"object","required":["items"],"properties":{"title":{"type":"string","description":"Optional short heading for the current plan"},"items":{"type":"array","maxItems":32,"items":{"type":"object","required":["id","title","status"],"properties":{"id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done","blocked"]},"note":{"type":"string"}},"additionalProperties":false}}},"additionalProperties":false}`),
 		},
 	}

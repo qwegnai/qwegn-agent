@@ -640,6 +640,169 @@ func TestPlanModeAndGoalModeContinuations(t *testing.T) {
 	}
 }
 
+// TestAutopilotStalePlanNudgeFires verifies the mid-turn backstop: when the model
+// keeps working through tool steps without calling update_plan while checklist
+// items remain open, an ephemeral "[Plan status]" nudge is injected so the
+// Session Plan panel never lags behind actual progress.
+func TestAutopilotStalePlanNudgeFires(t *testing.T) {
+	t.Parallel()
+
+	var sawPlanNudge bool
+	eng := &fakeSupervisedEngine{
+		fakeEngine: &fakeEngine{
+			chatHandler: func(_ context.Context, callNum int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+				for _, msg := range req.Messages {
+					if s, ok := msg.Content.(string); ok && strings.Contains(s, "[Plan status]") {
+						sawPlanNudge = true
+					}
+				}
+				switch callNum {
+				case 1:
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "tc_p1", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "update_plan",
+								Arguments: `{"title":"Task","items":[{"id":"1","title":"Edit file","status":"in_progress"},{"id":"2","title":"Verify","status":"pending"}]}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				case 2, 3, 4:
+					// Tool work without update_plan -> stale counter reaches threshold.
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "tc_w", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "search_files",
+								Arguments: `{"mode":"files"}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				case 5:
+					// Model responds to the nudge by closing out the checklist.
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "tc_p5", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "update_plan",
+								Arguments: `{"title":"Task","items":[{"id":"1","title":"Edit file","status":"done"},{"id":"2","title":"Verify","status":"done"}]}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				default:
+					return onChunk(engine.ChatChunk{TextDelta: "Done.", FinishReason: "stop"})
+				}
+			},
+		},
+	}
+
+	h := newAutopilotHarness(t, eng, config.ModeSandboxAuto, `{"goal_mode":true,"autopilot_max_steps":40}`)
+	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "Do task"}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	done := waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+	if done.PauseReason != store.PauseReasonNone {
+		t.Fatalf("expected clean completion, got pause=%q", done.PauseReason)
+	}
+	if !sawPlanNudge {
+		t.Fatal("expected [Plan status] nudge after stale tool steps")
+	}
+}
+
+// TestAutopilotStalePlanNudgeSuppressedWhenPlanUpdated verifies the backstop stays
+// silent when the model updates the plan frequently enough that the stale counter
+// never reaches the threshold.
+func TestAutopilotStalePlanNudgeSuppressedWhenPlanUpdated(t *testing.T) {
+	t.Parallel()
+
+	var sawPlanNudge bool
+	eng := &fakeSupervisedEngine{
+		fakeEngine: &fakeEngine{
+			chatHandler: func(_ context.Context, callNum int, req engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+				for _, msg := range req.Messages {
+					if s, ok := msg.Content.(string); ok && strings.Contains(s, "[Plan status]") {
+						sawPlanNudge = true
+					}
+				}
+				switch callNum {
+				case 1:
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "tc_p1", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "update_plan",
+								Arguments: `{"title":"Task","items":[{"id":"1","title":"Edit file","status":"in_progress"},{"id":"2","title":"Verify","status":"pending"}]}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				case 2:
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "tc_w2", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "search_files",
+								Arguments: `{"mode":"files"}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				case 3:
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "tc_p3", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "update_plan",
+								Arguments: `{"title":"Task","items":[{"id":"1","title":"Edit file","status":"done"},{"id":"2","title":"Verify","status":"in_progress"}]}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				case 4:
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "tc_w4", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "search_files",
+								Arguments: `{"mode":"files"}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				case 5:
+					return onChunk(engine.ChatChunk{
+						ToolCallDeltas: []engine.ToolCallDelta{{
+							Index: 0, ID: "tc_p5", Type: "function",
+							Function: engine.ToolCallFunction{
+								Name:      "update_plan",
+								Arguments: `{"title":"Task","items":[{"id":"1","title":"Edit file","status":"done"},{"id":"2","title":"Verify","status":"done"}]}`,
+							},
+						}},
+						FinishReason: "tool_calls",
+					})
+				default:
+					return onChunk(engine.ChatChunk{TextDelta: "Done.", FinishReason: "stop"})
+				}
+			},
+		},
+	}
+
+	h := newAutopilotHarness(t, eng, config.ModeSandboxAuto, `{"goal_mode":true,"autopilot_max_steps":40}`)
+	if _, err := h.mgr.StartTurn(t.Context(), h.sess.ID, loop.TurnRequest{Content: "Do task"}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	done := waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
+	if done.PauseReason != store.PauseReasonNone {
+		t.Fatalf("expected clean completion, got pause=%q", done.PauseReason)
+	}
+	if sawPlanNudge {
+		t.Fatal("expected no [Plan status] nudge when the model updates the plan regularly")
+	}
+}
+
 func TestAutopilotStartTurnExceeds25ErgonomicCap(t *testing.T) {
 	t.Parallel()
 
