@@ -736,22 +736,37 @@ func (c *subagentCoordinator) streamSynthesisAssistant(
 	}
 	var textBuf, reasBuf strings.Builder
 	var out assembledAssistant
-	if err := c.mgr.engine.StreamChat(ctx, req, func(ch engine.ChatChunk) error {
+	reasDetector := newStreamLoopDetector(true)
+	textDetector := newStreamLoopDetector(false)
+	var loopAbort *streamLoopAbortError
+	stepCtx, cancelStep := context.WithCancel(ctx)
+	defer cancelStep()
+	if err := c.mgr.engine.StreamChat(stepCtx, req, func(ch engine.ChatChunk) error {
 		if ch.RequestID != "" {
 			out.requestID = ch.RequestID
 		}
 		if ch.ReasoningDelta != "" {
 			reasBuf.WriteString(ch.ReasoningDelta)
+			if tripped, reason := reasDetector.Write(ch.ReasoningDelta); tripped {
+				loopAbort = &streamLoopAbortError{channel: "reasoning", reason: reason, chars: reasBuf.Len()}
+				cancelStep()
+				return loopAbort
+			}
 		}
 		if ch.TextDelta != "" {
 			textBuf.WriteString(ch.TextDelta)
+			if tripped, reason := textDetector.Write(ch.TextDelta); tripped {
+				loopAbort = &streamLoopAbortError{channel: "content", reason: reason, chars: textBuf.Len()}
+				cancelStep()
+				return loopAbort
+			}
 		}
 		if ch.Usage != nil {
 			u := *ch.Usage
 			out.usage = &u
 		}
 		return nil
-	}); err != nil || strings.TrimSpace(textBuf.String()) == "" {
+	}); err != nil || loopAbort != nil || strings.TrimSpace(textBuf.String()) == "" {
 		return assembledAssistant{}, false
 	}
 	out.reasoning = reasBuf.String()

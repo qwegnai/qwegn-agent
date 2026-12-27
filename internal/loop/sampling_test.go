@@ -23,11 +23,12 @@ func TestResolveEffectiveStepSamplingPrecedence(t *testing.T) {
 		},
 	}
 
-	// 1. Preset fallback when session, global, and turn omit values.
+	// 1. Preset fallback when session, global, and turn omit values:
+	// Temperature remains nil so default_temperature: null inherits the engine/model default.
 	bareSess := store.Session{ID: "s0", PresetID: "debugger"}
 	got, eff, _ := mgr.resolveEffectiveStepSampling(nil, bareSess, config.Settings{}, "")
-	if got.Temperature == nil || *got.Temperature != 0.15 {
-		t.Fatalf("debugger preset temp = %v, want 0.15", got.Temperature)
+	if got.Temperature != nil {
+		t.Fatalf("debugger preset temp = %v, want nil (inherit engine default)", *got.Temperature)
 	}
 	if got.TopP == nil || *got.TopP != 0.9 {
 		t.Fatalf("debugger preset top_p = %v, want 0.9", got.TopP)

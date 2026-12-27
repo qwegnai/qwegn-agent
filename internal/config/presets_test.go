@@ -35,11 +35,11 @@ func TestPresetsResolution(t *testing.T) {
 			}
 			continue
 		}
-		if p.Sampling == nil || p.Sampling.Temperature == nil || p.Sampling.TopP == nil || p.Sampling.RepetitionPenalty == nil {
-			t.Errorf("preset %q must define Sampling defaults (temperature, top_p, repetition_penalty)", p.ID)
+		if p.Sampling == nil || p.Sampling.TopP == nil || p.Sampling.RepetitionPenalty == nil {
+			t.Errorf("preset %q must define Sampling defaults (top_p, repetition_penalty)", p.ID)
 		} else {
-			if *p.Sampling.Temperature < 0 || *p.Sampling.Temperature > 2 {
-				t.Errorf("preset %q temperature out of range: %v", p.ID, *p.Sampling.Temperature)
+			if p.Sampling.Temperature != nil {
+				t.Errorf("preset %q must leave Temperature nil to inherit calibrated engine default, got %v", p.ID, *p.Sampling.Temperature)
 			}
 			if *p.Sampling.TopP <= 0 || *p.Sampling.TopP > 1 {
 				t.Errorf("preset %q top_p out of range: %v", p.ID, *p.Sampling.TopP)

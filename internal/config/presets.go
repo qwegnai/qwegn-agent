@@ -27,55 +27,58 @@ type SystemPreset struct {
 }
 
 func builtinPresets() []SystemPreset {
+	// Omit Temperature from built-in presets so default_temperature: null genuinely
+	// inherits the active model's calibrated temperature (e.g. Qwen4's 1.0) rather
+	// than clamping thinking models to low-entropy T=0.15-0.20 attractors.
 	return []SystemPreset{
 		{
 			ID:          "coding-agent",
 			Name:        "Coding Agent",
 			Description: "Direct entry, batched recon, surgical single-pass edits, and scoped post-edit verification.",
 			Prompt:      codingAgentPrompt,
-			Sampling:    &PresetSampling{Temperature: new(0.2), TopP: new(0.95), RepetitionPenalty: new(1.05)},
+			Sampling:    &PresetSampling{TopP: new(0.95), RepetitionPenalty: new(1.05)},
 		},
 		{
 			ID:          "architect-planner",
 			Name:        "Architect / Planner",
 			Description: "Read-only subsystem exploration, explicit design decisions via ask_user, and executable checklists.",
 			Prompt:      architectPlannerPrompt,
-			Sampling:    &PresetSampling{Temperature: new(0.4), TopP: new(0.95), RepetitionPenalty: new(1.05)},
+			Sampling:    &PresetSampling{TopP: new(0.95), RepetitionPenalty: new(1.05)},
 		},
 		{
 			ID:          "orchestrator",
 			Name:        "Orchestrator / Multi-Agent",
 			Description: "Decompose multi-slice work into tracked plans, parallel research fan-out, coder DAGs, and independent verification.",
 			Prompt:      orchestratorPrompt,
-			Sampling:    &PresetSampling{Temperature: new(0.3), TopP: new(0.95), RepetitionPenalty: new(1.05)},
+			Sampling:    &PresetSampling{TopP: new(0.95), RepetitionPenalty: new(1.05)},
 		},
 		{
 			ID:          "debugger",
 			Name:        "Debugger",
 			Description: "Evidence-first root-cause isolation, falsifiable hypotheses, minimal fixes, and regression verification.",
 			Prompt:      debuggerPrompt,
-			Sampling:    &PresetSampling{Temperature: new(0.15), TopP: new(0.9), RepetitionPenalty: new(1.05)},
+			Sampling:    &PresetSampling{TopP: new(0.9), RepetitionPenalty: new(1.05)},
 		},
 		{
 			ID:          "code-reviewer",
 			Name:        "Code Reviewer",
 			Description: "Severity-ranked defect audit focused on correctness, concurrency, security boundaries, and missing tests.",
 			Prompt:      codeReviewerPrompt,
-			Sampling:    &PresetSampling{Temperature: new(0.15), TopP: new(0.9), RepetitionPenalty: new(1.05)},
+			Sampling:    &PresetSampling{TopP: new(0.9), RepetitionPenalty: new(1.05)},
 		},
 		{
 			ID:          "concise-operator",
 			Name:        "Concise Operator",
 			Description: "Terse, evidence-backed answers and minimal verified commands with zero preamble.",
 			Prompt:      conciseOperatorPrompt,
-			Sampling:    &PresetSampling{Temperature: new(0.2), TopP: new(0.9), RepetitionPenalty: new(1.05)},
+			Sampling:    &PresetSampling{TopP: new(0.9), RepetitionPenalty: new(1.05)},
 		},
 		{
 			ID:          "research-analyst",
 			Name:        "Research Analyst",
 			Description: "Evidence-bound multi-source synthesis with parallel recon, exact citations, and structured comparisons.",
 			Prompt:      researchAnalystPrompt,
-			Sampling:    &PresetSampling{Temperature: new(0.4), TopP: new(0.95), RepetitionPenalty: new(1.05)},
+			Sampling:    &PresetSampling{TopP: new(0.95), RepetitionPenalty: new(1.05)},
 		},
 		{
 			ID:          "custom",

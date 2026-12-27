@@ -565,20 +565,7 @@ func renderGroupPreview(g atomicGroup, partsByMsg map[string][]store.MessagePart
 		sb.WriteString(string(msg.Role))
 		sb.WriteString(": ")
 		for _, p := range partsByMsg[msg.ID] {
-			if msg.Role == store.RoleTool && p.TextBody != nil && len(*p.TextBody) > tier1CollapseMinBytes {
-				toolName, blobRef := extractToolResultMeta(p.PayloadJSON)
-				stub := fmt.Sprintf("[compacted tool_output: seq=%d tool=%s blob=%s bytes=%d]", msg.Seq, toolName, blobRef, len(*p.TextBody))
-				sb.WriteString(stub)
-				sb.WriteString(" ")
-				continue
-			}
-			if p.TextBody != nil && *p.TextBody != "" {
-				sb.WriteString(*p.TextBody)
-				sb.WriteString(" ")
-			} else if p.PayloadJSON != nil && *p.PayloadJSON != "" {
-				sb.WriteString(*p.PayloadJSON)
-				sb.WriteString(" ")
-			}
+			appendPreviewPart(&sb, msg, p)
 		}
 		sb.WriteString("\n")
 		if sb.Len() >= limitBytes {
@@ -592,6 +579,26 @@ func renderGroupPreview(g atomicGroup, partsByMsg map[string][]store.MessagePart
 	return truncateUTF8Bytes(s, limitBytes)
 }
 
+func appendPreviewPart(sb *strings.Builder, msg store.Message, p store.MessagePart) {
+	if msg.Role == store.RoleTool && p.TextBody != nil && len(*p.TextBody) > tier1CollapseMinBytes {
+		toolName, blobRef := extractToolResultMeta(p.PayloadJSON)
+		fmt.Fprintf(sb, "[compacted tool_output: seq=%d tool=%s blob=%s bytes=%d] ", msg.Seq, toolName, blobRef, len(*p.TextBody))
+		return
+	}
+	if p.Kind == store.PartReasoning && p.TextBody != nil && isDegenerateReasoning(*p.TextBody) {
+		sb.WriteString(sanitizeLoopingReasoning(*p.TextBody))
+		sb.WriteString(" ")
+		return
+	}
+	if p.TextBody != nil && *p.TextBody != "" {
+		sb.WriteString(*p.TextBody)
+		sb.WriteString(" ")
+	} else if p.PayloadJSON != nil && *p.PayloadJSON != "" {
+		sb.WriteString(*p.PayloadJSON)
+		sb.WriteString(" ")
+	}
+}
+
 func estimatePromptTokens(reported int, summary string, groups []atomicGroup, partsByMsg map[string][]store.MessagePart) int {
 	if reported > 0 {
 		return reported
@@ -601,7 +608,11 @@ func estimatePromptTokens(reported int, summary string, groups []atomicGroup, pa
 		for _, msg := range g.messages {
 			for _, p := range partsByMsg[msg.ID] {
 				if p.TextBody != nil {
-					totalBytes += len(*p.TextBody)
+					if p.Kind == store.PartReasoning && isDegenerateReasoning(*p.TextBody) {
+						totalBytes += len(sanitizeLoopingReasoning(*p.TextBody))
+					} else {
+						totalBytes += len(*p.TextBody)
+					}
 				}
 				if p.PayloadJSON != nil {
 					totalBytes += len(*p.PayloadJSON)

@@ -245,6 +245,8 @@ type activeRun struct {
 	content           strings.Builder
 	activeToolOrder   []string
 	steers            []string
+	stepNudges        []string
+	retryBoost        bool
 	skillNotice       string
 	skillNoticeSeq    uint64
 	skillNoticeSkills []config.SkillEntry
@@ -318,6 +320,56 @@ func (r *activeRun) consumeSteers(count int) {
 		r.steers = append([]string(nil), r.steers[count:]...)
 	}
 	r.mu.Unlock()
+}
+
+func (r *activeRun) pushStepNudge(msg string) {
+	if r == nil || strings.TrimSpace(msg) == "" {
+		return
+	}
+	r.mu.Lock()
+	r.stepNudges = append(r.stepNudges, msg)
+	r.mu.Unlock()
+}
+
+func (r *activeRun) peekStepNudges() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.stepNudges) == 0 {
+		return nil
+	}
+	out := make([]string, len(r.stepNudges))
+	copy(out, r.stepNudges)
+	return out
+}
+
+func (r *activeRun) clearStepNudges() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.stepNudges = nil
+	r.mu.Unlock()
+}
+
+func (r *activeRun) setRetrySamplingBoost(v bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.retryBoost = v
+	r.mu.Unlock()
+}
+
+func (r *activeRun) hasRetrySamplingBoost() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.retryBoost
 }
 
 func (r *activeRun) setSkillNotice(msg string, skills []config.SkillEntry) {

@@ -18,11 +18,16 @@ import (
 )
 
 const (
-	toolOutputThrottleInterval = 50 * time.Millisecond // <= 20 Hz
-	toolOutputMaxChunkBytes    = 4096
-	defaultAgentMaxTokens      = 16384
-	minAgentMaxTokens          = 256
-	defaultAgentSystemPrompt   = "You are Qwegn Agent, an autonomous local engineering assistant operating inside a workspace-jailed macOS sandbox."
+	toolOutputThrottleInterval    = 50 * time.Millisecond // <= 20 Hz
+	toolOutputMaxChunkBytes       = 4096
+	defaultAgentMaxTokens         = 16384
+	minAgentMaxTokens             = 256
+	maxLoopAbortRetries           = 2
+	maxLengthContinuationRetries  = 2
+	loopRetryMinTemperature       = 0.6
+	loopRetryMinRepetitionPenalty = 1.12
+	highReasoningAnomalyThreshold = 8000
+	defaultAgentSystemPrompt      = "You are Qwegn Agent, an autonomous local engineering assistant operating inside a workspace-jailed macOS sandbox."
 )
 
 type assembledAssistant struct {
@@ -52,6 +57,8 @@ func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal 
 	var maxConsecErrors int
 	consecToolErrors := 0
 	emptyRetries := 0
+	loopRetries := 0
+	lengthRetries := 0
 	var lastUsage *engine.ChatUsage
 
 	for step := 1; ; step++ {
@@ -78,28 +85,27 @@ func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal 
 
 		assembled, err := m.runLLMStepWithOverflowRetry(turnCtx, run, sess, settings, budget)
 		if err != nil {
+			if loopErr, ok := errors.AsType[*streamLoopAbortError](err); ok {
+				if m.handleRepetitionLoopAbort(run, sess.ID, loopErr, &loopRetries, step, maxSteps, budget, lastUsage) {
+					continue
+				}
+				return
+			}
 			m.handleStepStreamError(turnCtx, run, err, step, maxSteps, budget)
 			return
 		}
-		run.ap.clearNudges()
-		m.ackSkillNoticeDelivered(sess.ID, run, assembled.skillNoticeSeq, assembled.skillNoticeSkills)
-		run.consumeSteers(assembled.steerCount)
-		if assembled.usage != nil {
-			lastUsage = assembled.usage
-		}
-		if shouldRetryEmptyAssistantStep(turnCtx, assembled, emptyRetries) {
-			emptyRetries++
-			run.ap.pushNudge("Your previous response contained no visible output or tool call. Please either invoke your next tool or provide a clear written response.")
+		loopRetries = 0
+		m.completeAssistantStepBookkeeping(run, sess.ID, assembled, &lastUsage)
+		if retryEmptyAssistantStep(turnCtx, run, assembled, &emptyRetries) {
 			continue
 		}
-		emptyRetries = 0
 
 		assistantMsg, err := m.persistAssistantMessage(turnCtx, run, sess.ID, assembled)
 		if err != nil {
 			m.finishError(run, "STORE_ERROR", err.Error(), false, step, maxSteps, budget)
 			return
 		}
-		if !m.advanceAfterAssistantMessage(turnCtx, run, sess, assistantMsg.ID, userGoal, step, maxSteps, budget, maxConsecErrors, assembled, &consecToolErrors, lastUsage) {
+		if !m.advanceAfterAssistantMessage(turnCtx, run, sess, assistantMsg.ID, userGoal, step, maxSteps, budget, maxConsecErrors, assembled, &consecToolErrors, &lengthRetries, lastUsage) {
 			return
 		}
 	}
@@ -112,13 +118,92 @@ func (m *Manager) advanceAfterAssistantMessage(
 	assistantMsgID, userGoal string,
 	step, maxSteps, budget, maxConsecErrors int,
 	assembled assembledAssistant,
-	consecToolErrors *int,
+	consecToolErrors, lengthRetries *int,
 	lastUsage *engine.ChatUsage,
 ) bool {
 	if len(assembled.toolCalls) == 0 {
-		return m.handleNoToolCallsStep(turnCtx, run, sess, assembled.finishReason, step, maxSteps, budget, lastUsage)
+		return m.handleNoToolCallsStep(turnCtx, run, sess, assembled, step, maxSteps, budget, lengthRetries, lastUsage)
 	}
+	*lengthRetries = 0
 	return m.handleToolCallsStep(turnCtx, run, sess, assistantMsgID, userGoal, step, maxSteps, budget, maxConsecErrors, assembled.toolCalls, consecToolErrors, lastUsage)
+}
+
+func (m *Manager) handleRepetitionLoopAbort(
+	run *activeRun,
+	sessionID string,
+	loopErr *streamLoopAbortError,
+	loopRetries *int,
+	step, maxSteps, budget int,
+	lastUsage *engine.ChatUsage,
+) bool {
+	*loopRetries++
+	run.mu.Lock()
+	run.reasoning.Reset()
+	run.content.Reset()
+	run.mu.Unlock()
+	run.ap.recordAssistantAnomaly(m.nowFn().UTC(), "loop_aborted", fmt.Sprintf("%s %s (%dB)", loopErr.channel, loopErr.reason, loopErr.chars))
+	m.emitWarning(sessionID, "STEP_REPETITION_LOOP_ABORTED",
+		fmt.Sprintf("Aborted repetitive %s loop (%s) after %d bytes (attempt %d/%d).", loopErr.channel, loopErr.reason, loopErr.chars, *loopRetries, maxLoopAbortRetries),
+		map[string]any{
+			"channel": loopErr.channel,
+			"reason":  loopErr.reason,
+			"bytes":   loopErr.chars,
+			"attempt": *loopRetries,
+			"step":    step,
+		})
+	if *loopRetries <= maxLoopAbortRetries {
+		run.setRetrySamplingBoost(true)
+		run.pushStepNudge("[Loop guard] Your previous response entered a repetitive loop and was aborted before completion. Do not deliberate further; immediately invoke the next tool or deliver a concise final response.")
+		return true
+	}
+	detail := fmt.Sprintf("Paused after %d consecutive repetitive %s loops (%s).", *loopRetries, loopErr.channel, loopErr.reason)
+	m.finishPausedWithDetail(run, store.PauseReasonRepeatedToolErrors, "repetition_loop", detail, step, maxSteps, budget, lastUsage)
+	return false
+}
+
+func (m *Manager) recordAssistantStepTelemetry(run *activeRun, assembled assembledAssistant) {
+	if run == nil || run.ap == nil {
+		return
+	}
+	now := m.nowFn().UTC()
+	if isTruncatedFinish(assembled.finishReason) {
+		detail := "finish_reason=" + assembled.finishReason
+		if assembled.usage != nil {
+			detail = fmt.Sprintf("finish_reason=%s reasoning=%d completion=%d", assembled.finishReason, assembled.usage.ReasoningTokens, assembled.usage.CompletionTokens)
+		}
+		run.ap.recordAssistantAnomaly(now, "truncated_length", detail)
+		return
+	}
+	if assembled.usage != nil && assembled.usage.ReasoningTokens >= highReasoningAnomalyThreshold {
+		run.ap.recordAssistantAnomaly(now, "high_reasoning", fmt.Sprintf("reasoning=%d completion=%d", assembled.usage.ReasoningTokens, assembled.usage.CompletionTokens))
+		return
+	}
+	run.ap.clearAssistantAnomalyStreak()
+}
+
+func (m *Manager) completeAssistantStepBookkeeping(run *activeRun, sessionID string, assembled assembledAssistant, lastUsage **engine.ChatUsage) {
+	run.setRetrySamplingBoost(false)
+	run.ap.clearNudges()
+	run.clearStepNudges()
+	m.ackSkillNoticeDelivered(sessionID, run, assembled.skillNoticeSeq, assembled.skillNoticeSkills)
+	run.consumeSteers(assembled.steerCount)
+	if assembled.usage != nil {
+		*lastUsage = assembled.usage
+	}
+	m.recordAssistantStepTelemetry(run, assembled)
+}
+
+func retryEmptyAssistantStep(ctx context.Context, run *activeRun, assembled assembledAssistant, emptyRetries *int) bool {
+	if !shouldRetryEmptyAssistantStep(ctx, assembled, *emptyRetries) {
+		*emptyRetries = 0
+		return false
+	}
+	*emptyRetries++
+	if isTruncatedFinish(assembled.finishReason) {
+		run.setRetrySamplingBoost(true)
+	}
+	run.pushStepNudge("Your previous response contained no visible output or tool call. Please either invoke your next tool or provide a clear written response.")
+	return true
 }
 
 func shouldRetryEmptyAssistantStep(ctx context.Context, assembled assembledAssistant, emptyRetries int) bool {
@@ -141,8 +226,9 @@ func (m *Manager) handleNoToolCallsStep(
 	turnCtx context.Context,
 	run *activeRun,
 	sess store.Session,
-	finishReason string,
+	assembled assembledAssistant,
 	step, maxSteps, budget int,
+	lengthRetries *int,
 	lastUsage *engine.ChatUsage,
 ) bool {
 	if len(run.peekSteers()) > 0 {
@@ -151,9 +237,29 @@ func (m *Manager) handleNoToolCallsStep(
 	if run.subagentDepth == 0 && m.drainSteerMessages(turnCtx, sess.ID, run.turnID) {
 		return true
 	}
+	if isTruncatedFinish(assembled.finishReason) && *lengthRetries < maxLengthContinuationRetries {
+		*lengthRetries++
+		details := map[string]any{
+			"finish_reason": assembled.finishReason,
+			"attempt":       *lengthRetries,
+			"step":          step,
+		}
+		if assembled.usage != nil {
+			details["reasoning_tokens"] = assembled.usage.ReasoningTokens
+			details["completion_tokens"] = assembled.usage.CompletionTokens
+		}
+		m.emitWarning(sess.ID, "STEP_TRUNCATED_LENGTH",
+			fmt.Sprintf("Step hit max_tokens ceiling before finishing (%d/%d); continuing concisely.", *lengthRetries, maxLengthContinuationRetries),
+			details)
+		run.setRetrySamplingBoost(true)
+		run.pushStepNudge("[Output limit reached] Your previous step hit the max_tokens limit before emitting a tool call or completing your answer. Keep reasoning brief and immediately emit the next tool call or complete your response.")
+		return true
+	}
+	*lengthRetries = 0
 	if m.maybeContinueAutopilotVerification(turnCtx, run, sess, step, maxSteps) {
 		return true
 	}
+	finishReason := assembled.finishReason
 	if finishReason == "" {
 		finishReason = "stop"
 	}
@@ -341,36 +447,54 @@ func resolveStepMaxTokens(paramsJSON string, budget int) int {
 	return val
 }
 
-func (m *Manager) streamOneAssistantStep(
+type stepStreamState struct {
+	run              *activeRun
+	sessionID        string
+	modelID          string
+	compactionID     string
+	configuredEffort string
+	out              assembledAssistant
+	tcByIdx          map[int]*engine.ToolCall
+	textBuf          strings.Builder
+	reasBuf          strings.Builder
+	reasDetector     *streamLoopDetector
+	textDetector     *streamLoopDetector
+	loopAbort        *streamLoopAbortError
+	cancelStep       context.CancelFunc
+}
+
+func (m *Manager) buildStepChatRequest(
 	ctx context.Context,
 	run *activeRun,
 	sess store.Session,
 	settings config.Settings,
 	budget int,
-) (assembledAssistant, error) {
+) (req engine.ChatRequest, promptFlags turnPromptFlags, configuredEffort string, steerCount int, skillNoticeSeq uint64, skillNoticeSkills []config.SkillEntry, err error) {
 	chatMsgs, promptFlags, err := m.buildChatMessages(ctx, sess, settings)
 	if err != nil {
-		return assembledAssistant{}, err
+		return engine.ChatRequest{}, turnPromptFlags{}, "", 0, 0, nil, err
 	}
 	for _, nudge := range run.ap.peekNudges() {
 		chatMsgs = append(chatMsgs, engine.ChatMessage{Role: "user", Content: nudge})
 	}
-	skillNoticeSeq, skillNoticeSkills := appendRunSkillNotice(&chatMsgs, run)
+	for _, nudge := range run.peekStepNudges() {
+		chatMsgs = append(chatMsgs, engine.ChatMessage{Role: "user", Content: nudge})
+	}
+	skillNoticeSeq, skillNoticeSkills = appendRunSkillNotice(&chatMsgs, run)
 	steers := run.peekSteers()
 	for _, steer := range steers {
 		chatMsgs = append(chatMsgs, engine.ChatMessage{Role: "user", Content: steer})
 	}
 
 	sampling, effort, configuredEffort := m.resolveEffectiveStepSampling(run, sess, settings, promptFlags.compactionID)
-	modelID := stringValue(sess.ModelID)
-
-	turnTools := m.resolveTurnTools(run, sess, settings, promptFlags)
-
+	if run.hasRetrySamplingBoost() {
+		applyLoopRetrySamplingBoost(&sampling)
+	}
 	maxTok := resolveStepMaxTokens(sess.ParamsJSON, budget)
-	req := engine.ChatRequest{
-		Model:             modelID,
+	req = engine.ChatRequest{
+		Model:             stringValue(sess.ModelID),
 		Messages:          chatMsgs,
-		Tools:             turnTools,
+		Tools:             m.resolveTurnTools(run, sess, settings, promptFlags),
 		Stream:            true,
 		Temperature:       sampling.Temperature,
 		TopP:              sampling.TopP,
@@ -384,50 +508,91 @@ func (m *Manager) streamOneAssistantStep(
 		ParallelToolCalls: true,
 		RequestID:         "req_" + store.NewID(),
 	}
+	return req, promptFlags, configuredEffort, len(steers), skillNoticeSeq, skillNoticeSkills, nil
+}
 
-	var (
-		out     assembledAssistant
-		tcByIdx = make(map[int]*engine.ToolCall)
-		textBuf strings.Builder
-		reasBuf strings.Builder
-	)
+func (m *Manager) handleStepStreamChunk(st *stepStreamState, ch engine.ChatChunk) error {
+	if ch.RequestID != "" {
+		st.out.requestID = ch.RequestID
+	}
+	if ch.DecisionRoute != "" && st.configuredEffort == "auto" {
+		m.latchDecisionRouteEffort(st.sessionID, st.modelID, st.compactionID, st.configuredEffort, ch.DecisionRoute)
+	}
+	if err := m.consumeStreamDelta(st, "reasoning", ch.ReasoningDelta, &st.reasBuf, st.reasDetector); err != nil {
+		return err
+	}
+	if err := m.consumeStreamDelta(st, "content", ch.TextDelta, &st.textBuf, st.textDetector); err != nil {
+		return err
+	}
+	mergeToolCallDeltas(st.tcByIdx, ch.ToolCallDeltas)
+	if ch.FinishReason != "" {
+		st.out.finishReason = ch.FinishReason
+	}
+	if ch.Usage != nil {
+		u := *ch.Usage
+		st.out.usage = &u
+	}
+	return nil
+}
 
-	err = m.engine.StreamChat(ctx, req, func(ch engine.ChatChunk) error {
-		if ch.RequestID != "" {
-			out.requestID = ch.RequestID
-		}
-		if ch.DecisionRoute != "" && configuredEffort == "auto" {
-			m.latchDecisionRouteEffort(sess.ID, modelID, promptFlags.compactionID, configuredEffort, ch.DecisionRoute)
-		}
-		if ch.ReasoningDelta != "" {
-			recordStreamDelta(run, "reasoning", ch.ReasoningDelta, &reasBuf)
-			m.emitAssistantDelta(run, "reasoning", ch.ReasoningDelta)
-		}
-		if ch.TextDelta != "" {
-			recordStreamDelta(run, "content", ch.TextDelta, &textBuf)
-			m.emitAssistantDelta(run, "content", ch.TextDelta)
-		}
-		mergeToolCallDeltas(tcByIdx, ch.ToolCallDeltas)
-		if ch.FinishReason != "" {
-			out.finishReason = ch.FinishReason
-		}
-		if ch.Usage != nil {
-			u := *ch.Usage
-			out.usage = &u
-		}
+func (m *Manager) consumeStreamDelta(st *stepStreamState, channel, delta string, buf *strings.Builder, det *streamLoopDetector) error {
+	if delta == "" {
 		return nil
-	})
+	}
+	recordStreamDelta(st.run, channel, delta, buf)
+	m.emitAssistantDelta(st.run, channel, delta)
+	if tripped, reason := det.Write(delta); tripped {
+		st.loopAbort = &streamLoopAbortError{channel: channel, reason: reason, chars: buf.Len()}
+		st.cancelStep()
+		return st.loopAbort
+	}
+	return nil
+}
+
+func (m *Manager) streamOneAssistantStep(
+	ctx context.Context,
+	run *activeRun,
+	sess store.Session,
+	settings config.Settings,
+	budget int,
+) (assembledAssistant, error) {
+	req, promptFlags, configuredEffort, steerCount, skillNoticeSeq, skillNoticeSkills, err := m.buildStepChatRequest(ctx, run, sess, settings, budget)
 	if err != nil {
 		return assembledAssistant{}, err
 	}
 
-	out.reasoning = reasBuf.String()
-	out.content = textBuf.String()
-	out.toolCalls = finalizeToolCalls(tcByIdx)
-	out.steerCount = len(steers)
-	out.skillNoticeSeq = skillNoticeSeq
-	out.skillNoticeSkills = skillNoticeSkills
-	return out, nil
+	stepCtx, cancelStep := context.WithCancel(ctx)
+	defer cancelStep()
+
+	st := &stepStreamState{
+		run:              run,
+		sessionID:        sess.ID,
+		modelID:          req.Model,
+		compactionID:     promptFlags.compactionID,
+		configuredEffort: configuredEffort,
+		tcByIdx:          make(map[int]*engine.ToolCall),
+		reasDetector:     newStreamLoopDetector(true),
+		textDetector:     newStreamLoopDetector(false),
+		cancelStep:       cancelStep,
+	}
+
+	err = m.engine.StreamChat(stepCtx, req, func(ch engine.ChatChunk) error {
+		return m.handleStepStreamChunk(st, ch)
+	})
+	if st.loopAbort != nil {
+		return assembledAssistant{}, st.loopAbort
+	}
+	if err != nil {
+		return assembledAssistant{}, err
+	}
+
+	st.out.reasoning = st.reasBuf.String()
+	st.out.content = st.textBuf.String()
+	st.out.toolCalls = finalizeToolCalls(st.tcByIdx)
+	st.out.steerCount = steerCount
+	st.out.skillNoticeSeq = skillNoticeSeq
+	st.out.skillNoticeSkills = skillNoticeSkills
+	return st.out, nil
 }
 
 func appendRunSkillNotice(chatMsgs *[]engine.ChatMessage, run *activeRun) (uint64, []config.SkillEntry) {
@@ -954,6 +1119,20 @@ func parseDecisionRouteEffort(route string) string {
 	}
 }
 
+func applyLoopRetrySamplingBoost(sampling *SamplingParams) {
+	if sampling == nil {
+		return
+	}
+	if sampling.RepetitionPenalty == nil || *sampling.RepetitionPenalty < loopRetryMinRepetitionPenalty {
+		v := loopRetryMinRepetitionPenalty
+		sampling.RepetitionPenalty = &v
+	}
+	if sampling.Temperature != nil && *sampling.Temperature < loopRetryMinTemperature {
+		v := loopRetryMinTemperature
+		sampling.Temperature = &v
+	}
+}
+
 func buildAssistantChatMessage(parts []store.MessagePart) engine.ChatMessage {
 	var reasoning strings.Builder
 	var text strings.Builder
@@ -973,8 +1152,12 @@ func buildAssistantChatMessage(parts []store.MessagePart) engine.ChatMessage {
 		}
 	}
 	msg := engine.ChatMessage{Role: "assistant", Content: text.String(), ToolCalls: toolCalls}
-	if strings.TrimSpace(reasoning.String()) != "" {
-		msg.ReasoningContent = reasoning.String()
+	if r := reasoning.String(); strings.TrimSpace(r) != "" {
+		if isDegenerateReasoning(r) {
+			msg.ReasoningContent = sanitizeLoopingReasoning(r)
+		} else {
+			msg.ReasoningContent = r
+		}
 	}
 	return msg
 }

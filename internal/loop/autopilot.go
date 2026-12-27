@@ -132,6 +132,7 @@ type autopilotState struct {
 	identicalFailDesc  string
 	consecutiveAlerts  int
 	consecErrorSteps   int
+	consecAnomalySteps int
 	lastExitCode       *int
 	stepHadError       bool
 	tail               []string
@@ -147,6 +148,30 @@ func newAutopilotState(cfg AutopilotConfig, now time.Time) *autopilotState {
 		startedAt:    now,
 		lastOutputAt: now,
 	}
+}
+
+func (s *autopilotState) recordAssistantAnomaly(now time.Time, kind, detail string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastOutputAt = now
+	s.consecAnomalySteps++
+	entry := fmt.Sprintf("[assistant:%s] %s", kind, trimTailSnippet(detail, 180))
+	s.tail = append(s.tail, entry)
+	if len(s.tail) > maxAutopilotTailEntries {
+		s.tail = s.tail[len(s.tail)-maxAutopilotTailEntries:]
+	}
+}
+
+func (s *autopilotState) clearAssistantAnomalyStreak() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.consecAnomalySteps = 0
+	s.mu.Unlock()
 }
 
 func (s *autopilotState) recordToolOutcome(now time.Time, out autopilotToolOutcome) (bool, string) {
@@ -532,9 +557,11 @@ func (m *Manager) prepareSupervisePayload(ap *autopilotState, step int) (float64
 		ap.consecErrorSteps++
 	} else {
 		ap.consecErrorSteps = 0
-		ap.consecutiveAlerts = 0
+		if ap.consecAnomalySteps == 0 {
+			ap.consecutiveAlerts = 0
+		}
 	}
-	shouldSupervise := ap.consecErrorSteps >= 2 || (ap.cfg.SuperviseInterval > 0 && step%ap.cfg.SuperviseInterval == 0)
+	shouldSupervise := ap.consecErrorSteps >= 2 || ap.consecAnomalySteps >= 2 || (ap.cfg.SuperviseInterval > 0 && step%ap.cfg.SuperviseInterval == 0)
 	ap.stepHadError = false
 	if !shouldSupervise {
 		return 0, "", 0, false
