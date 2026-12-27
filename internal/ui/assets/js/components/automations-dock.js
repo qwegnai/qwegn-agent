@@ -65,7 +65,8 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
   const countBadge = h("span", {
     className: "agent-auto-badge",
     dataset: { tone: "muted" },
-    text: "0",
+    title: "No automations yet",
+    text: "0/0",
   });
 
   const toggleBtn = h(
@@ -136,8 +137,10 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
     const items = Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
     const enabledCount = items.filter((a) => a.enabled).length;
     const activeRuns = state.automationSummary?.active_runs || 0;
-    countBadge.textContent = activeRuns > 0 ? `${enabledCount} · ${activeRuns}◐` : String(enabledCount);
-    countBadge.dataset.tone = activeRuns > 0 ? "running" : (enabledCount > 0 ? "ok" : "muted");
+    const pausedCount = items.filter((a) => a.auto_paused_reason).length;
+    countBadge.textContent = `${enabledCount}/${items.length}`;
+    countBadge.dataset.tone = activeRuns > 0 ? "running" : (pausedCount > 0 ? "warn" : (enabledCount > 0 ? "ok" : "muted"));
+    countBadge.title = `${enabledCount} of ${items.length} automations enabled${activeRuns > 0 ? ` · ${activeRuns} running` : ""}`;
 
     if (items.length === 0) {
       replaceContent(listEl, [emptyEl]);

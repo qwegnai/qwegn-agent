@@ -107,7 +107,7 @@
 /* Split Grid & Sidebar */
 .agent-body-grid {
   display: grid;
-  grid-template-columns: 272px minmax(0, 1fr);
+  grid-template-columns: clamp(232px, 18cqw, 300px) minmax(0, 1fr);
   gap: var(--gap-card, 16px);
   align-items: stretch;
   flex: 1 1 auto;

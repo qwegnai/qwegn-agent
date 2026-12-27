@@ -268,7 +268,7 @@
 #agent-root .agent-status-bar { padding: 6px 10px; }
 
 #agent-root .agent-body-grid {
-  grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-columns: clamp(232px, 18cqw, 300px) minmax(0, 1fr);
   gap: 0;
   border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
   border-radius: var(--radius-md, 10px);

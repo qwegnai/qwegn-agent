@@ -31,7 +31,7 @@ export function createMcpPanel(container, store, api, callbacks) {
   let reloadingAll = false;
 
   const chevEl = h("span", { className: "agent-pill-chev", text: "▾", "aria-hidden": "true" });
-  const summaryPill = h("span", { id: "agent-mcp-summary", className: "agent-mcp-summary-pill", text: "0/0 ready" });
+  const summaryPill = h("span", { id: "agent-mcp-summary", className: "agent-mcp-summary-pill", dataset: { tone: "muted" }, title: "No MCP servers ready", text: "0/0" });
   const headerBtn = h(
     "button",
     {
@@ -238,7 +238,9 @@ export function createMcpPanel(container, store, api, callbacks) {
     }
     const readyCount = servers.filter((s) => s.status === "connected" || s.status === "degraded").length;
     const activeCount = servers.filter((s) => s.status !== "disabled").length;
-    summaryPill.textContent = `${readyCount}/${activeCount} ready`;
+    summaryPill.textContent = `${readyCount}/${activeCount}`;
+    summaryPill.dataset.tone = activeCount === 0 ? "muted" : (readyCount === activeCount ? "ok" : (readyCount === 0 ? "error" : "warn"));
+    summaryPill.title = `${readyCount} of ${activeCount} MCP servers ready`;
 
     const presetNode = renderPresetsSection(servers, presets);
     if (servers.length === 0) {

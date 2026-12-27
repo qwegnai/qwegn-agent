@@ -27,12 +27,12 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
   const expandSidebarBtn = h("button", {
     id: "agent-expand-sidebar-btn",
     type: "button",
-    className: "btn btn-sm",
+    className: "agent-icon-btn",
     "aria-label": "Expand sessions sidebar",
     "aria-expanded": "false",
     "aria-controls": "agent-sidebar",
+    title: "Expand sessions sidebar",
     hidden: true,
-    text: "☰",
     on: {
       click: () => {
         store.setSidebarCollapsed(false);
@@ -43,7 +43,7 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
         }
       },
     },
-  });
+  }, iconSvg("panel-left-open"));
 
   const headingEl = h("h2", {
     id: "agent-main-heading",

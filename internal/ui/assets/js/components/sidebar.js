@@ -66,11 +66,11 @@ export function createSidebar(container, store, api, bridge, callbacks) {
   const collapseBtn = h("button", {
     id: "agent-collapse-sidebar-btn",
     type: "button",
-    className: "btn btn-sm",
+    className: "agent-icon-btn",
     "aria-label": "Collapse sessions sidebar",
     "aria-expanded": "true",
     "aria-controls": "agent-sidebar",
-    text: "‹",
+    title: "Collapse sessions sidebar",
     on: {
       click: () => {
         store.setSidebarCollapsed(true);
@@ -81,7 +81,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
         }
       },
     },
-  });
+  }, iconSvg("panel-left-close"));
 
   const filterInput = h("input", {
     id: "agent-session-filter",
