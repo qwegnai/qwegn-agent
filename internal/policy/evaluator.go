@@ -840,7 +840,8 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 
 	rail := e.effectiveHostRail(wantsHost, diskBlockedHost)
 	guardRes := e.callGuardWithRail(ctx, req.Command, realHome, rail)
-	res := e.finalizeShellDecision(mode, req.Autopilot, wantsHost, explicitAsk, req.Command, parsed, req.SessionAllowRules, req.SessionAllowSubcommands, guardRes, rail)
+	allowReadOnlyParts := settings.Ergonomic.AskAutoAllowReadOnly && !CommandReferencesSensitivePath(req.Command, realHome)
+	res := e.finalizeShellDecision(mode, req.Autopilot, wantsHost, explicitAsk, req.Command, parsed, req.SessionAllowRules, req.SessionAllowSubcommands, allowReadOnlyParts, guardRes, rail)
 	if res.Decision != DecisionDeny {
 		applySandboxGateToResult(&res, wantsHost, diskBlockedHost, rail)
 		markFullAccessHostEnv(&res, fullAccess, diskBlockedHost)
@@ -888,24 +889,38 @@ func fastShellAllow(mode config.ApprovalMode, settings config.Settings, req Eval
 		return EvalResult{}, false
 	}
 	if !wantsHost {
-		if mode == config.ModeAsk && settings.Ergonomic.AskAutoAllowReadOnly &&
-			IsReadOnlyShellAST(req.Command, parsed) &&
-			!CommandReferencesSensitivePath(req.Command, realHome) {
-			return EvalResult{
-				Decision:     DecisionAllow,
-				Reason:       "AST-proven read-only command auto-allowed in ask mode",
-				GuardVerdict: "skipped",
-			}, true
-		}
-		if mode == config.ModeSandboxAuto && parsed.Simple {
-			return checkShellFastAllow(settings.Locked.ToolRules.Allow, req.SessionAllowRules, req.SessionAllowSubcommands, parsed)
-		}
-		return EvalResult{}, false
+		return sandboxShellFastAllow(mode, settings, req, parsed, realHome)
 	}
 	if diskBlocked {
 		return EvalResult{}, false
 	}
 	return hostShellFastAllow(req, parsed, realHome)
+}
+
+func sandboxShellFastAllow(mode config.ApprovalMode, settings config.Settings, req EvalRequest, parsed ParsedShell, realHome string) (EvalResult, bool) {
+	if mode == config.ModeAsk && settings.Ergonomic.AskAutoAllowReadOnly &&
+		IsReadOnlyShellAST(req.Command, parsed) &&
+		!CommandReferencesSensitivePath(req.Command, realHome) {
+		return EvalResult{
+			Decision:     DecisionAllow,
+			Reason:       "AST-proven read-only command auto-allowed in ask mode",
+			GuardVerdict: "skipped",
+		}, true
+	}
+	if mode != config.ModeSandboxAuto {
+		return EvalResult{}, false
+	}
+	if parsed.Simple {
+		return checkShellFastAllow(settings.Locked.ToolRules.Allow, req.SessionAllowRules, req.SessionAllowSubcommands, parsed)
+	}
+	if parsed.CompoundSimple && MatchCompoundSessionAllow(req.SessionAllowRules, req.SessionAllowSubcommands, parsed, true) {
+		return EvalResult{
+			Decision:     DecisionAllow,
+			Reason:       "compound command matched session allow rules",
+			GuardVerdict: "skipped",
+		}, true
+	}
+	return EvalResult{}, false
 }
 
 // fullAccessShellDecision resolves one Full Access run_shell command without the
@@ -937,6 +952,14 @@ func fullAccessShellDecision(req EvalRequest, parsed ParsedShell, fullAccess, di
 				GuardVerdict:      "skipped",
 			}, true
 		}
+	} else if parsed.CompoundSimple && MatchCompoundSessionAllow(req.SessionAllowRules, req.SessionAllowSubcommands, parsed, true) {
+		return EvalResult{
+			Decision:          DecisionAllow,
+			Reason:            "compound command matched session allow rules; allowed outside Seatbelt under Full Access mode",
+			AllowHostExec:     true,
+			FullAccessHostEnv: true,
+			GuardVerdict:      "skipped",
+		}, true
 	}
 	if hit := matchAutopilotHighRiskShell(req.Command, parsed); hit != "" {
 		return fullAccessAskResult(parsed, fmt.Sprintf("Full Access still requires approval for destructive or irreversible commands (%s)", hit)), true
@@ -958,15 +981,16 @@ func fullAccessShellDecision(req EvalRequest, parsed ParsedShell, fullAccess, di
 // fullAccessAskResult builds a session-approvable Full Access approval card that
 // executes on Host with the full user environment once approved.
 func fullAccessAskResult(parsed ParsedShell, reason string) EvalResult {
+	canApprove := canApproveShellParsed(parsed)
 	res := EvalResult{
 		Decision:             DecisionAsk,
 		Reason:               reason,
-		CanApproveSession:    parsed.Simple,
+		CanApproveSession:    canApprove,
 		GuardVerdict:         "skipped",
 		HostApprovalRequired: true,
 		FullAccessHostEnv:    true,
 	}
-	if parsed.Simple {
+	if canApprove {
 		res.AllowPattern = parsed.Canonical
 	}
 	return res
@@ -996,6 +1020,14 @@ func hostShellFastAllow(req EvalRequest, parsed ParsedShell, realHome string) (E
 				GuardVerdict:  "skipped",
 			}, true
 		}
+	} else if parsed.CompoundSimple && !CommandReferencesSensitivePath(req.Command, realHome) &&
+		MatchCompoundSessionAllow(req.SessionAllowRules, req.SessionAllowSubcommands, parsed, true) {
+		return EvalResult{
+			Decision:      DecisionAllow,
+			Reason:        "compound command matched session allow rules; host execution approved for this session",
+			AllowHostExec: true,
+			GuardVerdict:  "skipped",
+		}, true
 	}
 	if matchAutopilotHighRiskShell(req.Command, parsed) != "" {
 		return EvalResult{}, false
@@ -1087,6 +1119,7 @@ func (e *Evaluator) finalizeShellDecision(
 	parsed ParsedShell,
 	sessionAllow []string,
 	sessionSubs []string,
+	allowReadOnlyParts bool,
 	guardRes EvalResult,
 	rail float64,
 ) EvalResult {
@@ -1097,7 +1130,7 @@ func (e *Evaluator) finalizeShellDecision(
 		return guardRes
 	}
 
-	canApproveSession := parsed.Simple && !guardRes.GuardRedLine
+	canApproveSession := canApproveShellParsed(parsed) && !guardRes.GuardRedLine
 	allowPattern := ""
 	if canApproveSession {
 		allowPattern = parsed.Canonical
@@ -1109,7 +1142,7 @@ func (e *Evaluator) finalizeShellDecision(
 
 	switch mode {
 	case config.ModeAsk:
-		return applyAskModeShell(guardRes, parsed, sessionAllow, sessionSubs, canApproveSession, allowPattern)
+		return applyAskModeShell(guardRes, parsed, sessionAllow, sessionSubs, allowReadOnlyParts, canApproveSession, allowPattern)
 
 	case config.ModeAuto:
 		guardRes.Decision = DecisionAllow
@@ -1145,10 +1178,12 @@ func failClosedAsk(guardRes EvalResult, reason string, canApproveSession bool, a
 	return guardRes
 }
 
-// applyAskModeShell resolves run_shell in ask mode: an exact or subcommand-scoped
-// session allow rule permits the command, everything else stops for interactive approval.
-func applyAskModeShell(guardRes EvalResult, parsed ParsedShell, sessionAllow, sessionSubs []string, canApproveSession bool, allowPattern string) EvalResult {
-	if parsed.Simple && (matchSimpleAllow(sessionAllow, parsed.Canonical) != "" || MatchSubcommandAllow(sessionSubs, parsed) != "") {
+// applyAskModeShell resolves run_shell in ask mode: an exact, subcommand-scoped,
+// or compound-simple session allow rule permits the command, everything else
+// stops for interactive approval.
+func applyAskModeShell(guardRes EvalResult, parsed ParsedShell, sessionAllow, sessionSubs []string, allowReadOnlyParts, canApproveSession bool, allowPattern string) EvalResult {
+	if (parsed.Simple && (matchSimpleAllow(sessionAllow, parsed.Canonical) != "" || MatchSubcommandAllow(sessionSubs, parsed) != "")) ||
+		(parsed.CompoundSimple && MatchCompoundSessionAllow(sessionAllow, sessionSubs, parsed, allowReadOnlyParts)) {
 		guardRes.Decision = DecisionAllow
 		guardRes.Reason = "matched session allow rule"
 		return guardRes

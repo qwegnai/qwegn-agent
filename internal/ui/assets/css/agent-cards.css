@@ -175,7 +175,9 @@
   max-block-size: 180px;
 }
 
+.agent-approval-nudge { margin: 0; padding: 5px 8px; border-radius: var(--radius-sm, 6px); background: var(--agent-warn-bg); color: var(--agent-warn-ink, #fbbf24); font-size: 11.5px; font-weight: 600; }
 .agent-approval-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.agent-approval-actions .btn.is-promoted { border-color: var(--agent-warn-ink, #fbbf24); color: var(--agent-warn-ink, #fbbf24); background: var(--agent-warn-bg); }
 
 .agent-approval-resolved {
   font-size: 12px;

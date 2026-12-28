@@ -124,6 +124,7 @@ func (m *Manager) SessionSnapshot(ctx context.Context, sessionID string) (Sessio
 		canApprove, _, scopes := m.approvalEligibility(approvals[i])
 		approvals[i].CanApproveSession = canApprove
 		approvals[i].ApprovalScopes = toStoreScopes(scopes)
+		approvals[i].PriorApprovals = m.countPriorApprovals(ctx, approvals[i])
 	}
 	compactions, err := m.store.ListCompactions(ctx, sessionID)
 	if err != nil {
@@ -347,7 +348,7 @@ func mcpCallApprovalEligibility(argsJSON string) (bool, string) {
 func (m *Manager) shellApprovalEligibility(argsJSON string) (bool, string, []policy.ApprovalScope) {
 	cmd := extractStringArg(argsJSON, "command")
 	parsed, err := policy.ParseShellCommandWithHome(cmd, m.realHomeDir)
-	if err != nil || parsed.RedLineHit != "" || !parsed.Simple {
+	if err != nil || parsed.RedLineHit != "" || (!parsed.Simple && !parsed.CompoundSimple) || parsed.Canonical == "" {
 		return false, "", nil
 	}
 	scopes := exactScopesFor(true, parsed.Canonical)
@@ -355,6 +356,41 @@ func (m *Manager) shellApprovalEligibility(argsJSON string) (bool, string, []pol
 		scopes = append(scopes, policy.ApprovalScope{Level: store.ScopeSubcommand, Pattern: sub})
 	}
 	return true, parsed.Canonical, scopes
+}
+
+func (m *Manager) approvalRepeatKey(view store.ApprovalView) string {
+	if view.ToolName == "run_shell" {
+		cmd := extractStringArg(view.ArgsJSON, "command")
+		if parsed, err := policy.ParseShellCommandWithHome(cmd, m.realHomeDir); err == nil && (parsed.Simple || parsed.CompoundSimple) && parsed.Canonical != "" {
+			return parsed.Canonical
+		}
+		return strings.TrimSpace(cmd)
+	}
+	if _, pat, _ := m.approvalEligibility(view); pat != "" {
+		return pat
+	}
+	return strings.TrimSpace(view.ArgsJSON)
+}
+
+func (m *Manager) countPriorApprovals(ctx context.Context, view store.ApprovalView) int {
+	key := m.approvalRepeatKey(view)
+	if key == "" {
+		return 0
+	}
+	all, err := m.store.ListSessionApprovals(ctx, view.SessionID)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, a := range all {
+		if a.ID == view.ID || a.Decision != store.ApprovalApprovedOnce || a.ToolName != view.ToolName {
+			continue
+		}
+		if m.approvalRepeatKey(a) == key {
+			count++
+		}
+	}
+	return count
 }
 
 func webFetchApprovalEligibility(argsJSON string) (bool, string) {

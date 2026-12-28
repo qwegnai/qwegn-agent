@@ -94,6 +94,7 @@ type ApprovalDTO struct {
 	Decision          string             `json:"decision"`
 	CanApproveSession bool               `json:"can_approve_session"`
 	ApprovalScopes    []ApprovalScopeDTO `json:"approval_scopes,omitempty"`
+	PriorApprovals    int                `json:"prior_approvals,omitempty"`
 	HostApproval      bool               `json:"host_approval"`
 	RiskSummary       string             `json:"risk_summary"`
 	GuardVerdict      string             `json:"guard_verdict"`
@@ -227,6 +228,7 @@ func ToApprovalDTO(a store.ApprovalView) ApprovalDTO {
 		ArgsPreview:       a.ArgsPreview,
 		Decision:          string(a.Decision),
 		CanApproveSession: a.CanApproveSession,
+		PriorApprovals:    a.PriorApprovals,
 		HostApproval:      IsHostApprovalReason(a.GuardReason),
 		RiskSummary:       a.RiskSummary,
 		GuardVerdict:      string(a.GuardVerdict),

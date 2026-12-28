@@ -25,13 +25,14 @@ func TestSubcommandAllowScopeDerivation(t *testing.T) {
 		{"kubectl delete pod web", "kubectl delete", true},
 		{"go test ./...", "go test", true},
 		{"make ci", "make ci", true},
-		{"git push origin main && echo done", "", false}, // compound
-		{"rm -rf /", "", false},                          // hard red-line
-		{"git", "", false},                               // no positional subcommand
-		{"rm -rf foo bar", "", false},                    // flat binary
-		{"curl -X POST https://example.com", "", false},  // flat binary + flag value
-		{`python3 -c "print(1)"`, "", false},             // flat binary
-		{"rsync -av src dst", "", false},                 // non-subcommand CLI in subcommandAwareCLIs
+		{"git push origin main && echo done", "git push", true}, // literal && with read-only tail
+		{"git push origin main | cat", "", false},               // piped compound
+		{"rm -rf /", "", false},                                 // hard red-line
+		{"git", "", false},                                      // no positional subcommand
+		{"rm -rf foo bar", "", false},                           // flat binary
+		{"curl -X POST https://example.com", "", false},         // flat binary + flag value
+		{`python3 -c "print(1)"`, "", false},                    // flat binary
+		{"rsync -av src dst", "", false},                        // non-subcommand CLI in subcommandAwareCLIs
 		{"git -C /other/repo push origin main", "", false},
 		{"kubectl -n prod get pods", "", false},
 		{"kubectl --namespace=prod get pods", "kubectl get", true},
@@ -150,7 +151,7 @@ func TestEvaluatorAskModeSubcommandScopes(t *testing.T) {
 		}
 	})
 
-	t.Run("compound command with mutating part gets no scopes", func(t *testing.T) {
+	t.Run("literal && chain with read-only + mutating part exposes exact and subcommand scopes", func(t *testing.T) {
 		t.Parallel()
 		eval, _ := newEval(t)
 		res, err := eval.Evaluate(t.Context(), EvalRequest{
@@ -162,13 +163,136 @@ func TestEvaluatorAskModeSubcommandScopes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Evaluate: %v", err)
 		}
-		if res.Decision != DecisionAsk {
-			t.Fatalf("mutating compound command got %+v, want ask", res)
+		if res.Decision != DecisionAsk || !res.CanApproveSession {
+			t.Fatalf("literal && command got %+v, want ask with CanApproveSession=true", res)
 		}
-		if len(res.ApprovalScopes) != 0 {
-			t.Fatalf("compound command must not offer session scopes, got %+v", res.ApprovalScopes)
+		if len(res.ApprovalScopes) != 2 ||
+			res.ApprovalScopes[0].Level != "exact" || res.ApprovalScopes[0].Pattern != "git status && git push origin main" ||
+			res.ApprovalScopes[1].Level != "subcommand" || res.ApprovalScopes[1].Pattern != "git push" {
+			t.Fatalf("ApprovalScopes = %+v, want exact + subcommand git push", res.ApprovalScopes)
 		}
 	})
+
+	t.Run("literal && chain with two mutating subcommands exposes exact scope only", func(t *testing.T) {
+		t.Parallel()
+		eval, _ := newEval(t)
+		res, err := eval.Evaluate(t.Context(), EvalRequest{
+			Mode:     config.ModeAsk,
+			ToolName: "run_shell",
+			Mutating: true,
+			Command:  "make ci && git push origin main",
+		})
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if res.Decision != DecisionAsk || !res.CanApproveSession {
+			t.Fatalf("two-mutating && command got %+v, want ask with CanApproveSession=true", res)
+		}
+		if len(res.ApprovalScopes) != 1 || res.ApprovalScopes[0].Level != "exact" {
+			t.Fatalf("ApprovalScopes = %+v, want exact only", res.ApprovalScopes)
+		}
+	})
+
+	t.Run("piped, redirected, or || compound gets no scopes", func(t *testing.T) {
+		t.Parallel()
+		eval, _ := newEval(t)
+		for _, cmd := range []string{
+			"git status | cat && git push origin main",
+			"echo a > out.txt && git push origin main",
+			"git status || git push origin main",
+		} {
+			res, err := eval.Evaluate(t.Context(), EvalRequest{
+				Mode:     config.ModeAsk,
+				ToolName: "run_shell",
+				Mutating: true,
+				Command:  cmd,
+			})
+			if err != nil {
+				t.Fatalf("Evaluate(%q): %v", cmd, err)
+			}
+			if res.Decision != DecisionAsk || res.CanApproveSession || len(res.ApprovalScopes) != 0 {
+				t.Fatalf("%q got %+v, want ask with no scopes", cmd, res)
+			}
+		}
+	})
+}
+
+func TestMatchCompoundSessionAllowModes(t *testing.T) {
+	t.Parallel()
+
+	newEval := func(t *testing.T) *Evaluator {
+		t.Helper()
+		s := config.DefaultSettings("/tmp/settings.json")
+		s.Locked.AllowFullAccess = true
+		s.Locked.AllowUnsandboxedExec = true
+		g := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.9}}
+		eval, err := NewEvaluator(stubSettings{s: s}, g)
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		return eval
+	}
+
+	modes := []struct {
+		name  string
+		mode  config.ApprovalMode
+		scope config.ExecutionScope
+	}{
+		{"ask", config.ModeAsk, config.ScopeSandbox},
+		{"sandbox-auto", config.ModeSandboxAuto, config.ScopeSandbox},
+		{"host", config.ModeSandboxAuto, config.ScopeHost},
+		{"full-access", config.ModeFullAccess, config.ScopeHost},
+	}
+
+	for _, m := range modes {
+		t.Run(m.name+"/subcommand+readonly allows", func(t *testing.T) {
+			t.Parallel()
+			eval := newEval(t)
+			res, err := eval.Evaluate(t.Context(), EvalRequest{
+				Mode:                    m.mode,
+				ExecutionScope:          m.scope,
+				ToolName:                "run_shell",
+				Mutating:                true,
+				Command:                 "git status && git push origin main",
+				SessionAllowSubcommands: []string{"git push"},
+			})
+			if err != nil || res.Decision != DecisionAllow {
+				t.Fatalf("mode %s got (%+v, %v), want allow", m.name, res, err)
+			}
+		})
+
+		t.Run(m.name+"/exact compound rule allows", func(t *testing.T) {
+			t.Parallel()
+			eval := newEval(t)
+			res, err := eval.Evaluate(t.Context(), EvalRequest{
+				Mode:              m.mode,
+				ExecutionScope:    m.scope,
+				ToolName:          "run_shell",
+				Mutating:          true,
+				Command:           "make ci && git push origin main",
+				SessionAllowRules: []string{"make ci && git push origin main"},
+			})
+			if err != nil || res.Decision != DecisionAllow {
+				t.Fatalf("mode %s exact got (%+v, %v), want allow", m.name, res, err)
+			}
+		})
+
+		t.Run(m.name+"/destructive git flag rejected", func(t *testing.T) {
+			t.Parallel()
+			eval := newEval(t)
+			res, err := eval.Evaluate(t.Context(), EvalRequest{
+				Mode:                    m.mode,
+				ExecutionScope:          m.scope,
+				ToolName:                "run_shell",
+				Mutating:                true,
+				Command:                 "git status && git push --force origin main",
+				SessionAllowSubcommands: []string{"git push"},
+			})
+			if err != nil || res.Decision != DecisionAsk {
+				t.Fatalf("mode %s force push got (%+v, %v), want ask", m.name, res, err)
+			}
+		})
+	}
 }
 
 func TestEvaluatorFullAccessHonorsSessionRules(t *testing.T) {

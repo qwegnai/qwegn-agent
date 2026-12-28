@@ -297,6 +297,7 @@ func (m *Manager) awaitToolApproval(
 	if view, gErr := m.store.GetApprovalView(ctx, ap.ID); gErr == nil {
 		view.CanApproveSession = evalRes.CanApproveSession
 		view.ApprovalScopes = toStoreScopes(evalRes.ApprovalScopes)
+		view.PriorApprovals = m.countPriorApprovals(ctx, view)
 		view.RiskSummary = vault.SanitizeApprovalDisplay(risk)
 		dto := ToApprovalDTO(view)
 		dto.ArgsPreview = vault.SanitizeApprovalDisplay(dto.ArgsPreview)

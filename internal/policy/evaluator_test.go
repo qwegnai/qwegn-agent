@@ -87,15 +87,26 @@ func TestEvaluator_ModesAndGuardDegradation(t *testing.T) {
 			t.Fatalf("simple allow got (%+v, %v, guardCalls=%d), want allow with 0 calls", res, err, g.calls)
 		}
 
-		// Compound command cannot match allowlist and falls through to guard -> ask (CanApproveSession=false).
+		// Literal && chain skips disk tool_rules.allow (guard still called) but can offer session scopes.
 		res, err = eval.Evaluate(t.Context(), EvalRequest{
 			Mode:     config.ModeSandboxAuto,
 			ToolName: "run_shell",
 			Mutating: true,
 			Command:  "go test ./... && echo done",
 		})
-		if err != nil || res.Decision != DecisionAsk || g.calls != 1 || res.CanApproveSession {
-			t.Fatalf("compound command got (%+v, %v, guardCalls=%d), want ask with CanApproveSession=false", res, err, g.calls)
+		if err != nil || res.Decision != DecisionAsk || g.calls != 1 || !res.CanApproveSession {
+			t.Fatalf("literal && compound got (%+v, %v, guardCalls=%d), want ask with CanApproveSession=true", res, err, g.calls)
+		}
+
+		// Piped compound cannot offer session scopes.
+		res, err = eval.Evaluate(t.Context(), EvalRequest{
+			Mode:     config.ModeSandboxAuto,
+			ToolName: "run_shell",
+			Mutating: true,
+			Command:  "go test ./... | cat",
+		})
+		if err != nil || res.Decision != DecisionAsk || g.calls != 2 || res.CanApproveSession {
+			t.Fatalf("piped compound got (%+v, %v, guardCalls=%d), want ask with CanApproveSession=false", res, err, g.calls)
 		}
 	})
 

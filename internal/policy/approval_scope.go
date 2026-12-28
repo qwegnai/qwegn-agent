@@ -151,18 +151,74 @@ func longestCuratedSubcommandScope(prog string, positional []string) string {
 	return best
 }
 
+func simpleCallToParsed(call SimpleShellCall) ParsedShell {
+	var callArgs []string
+	if len(call.Args) > 1 {
+		callArgs = call.Args[1:]
+	}
+	return ParsedShell{
+		Simple:    true,
+		Program:   call.Program,
+		Args:      call.Args,
+		Canonical: call.Canonical,
+		Commands:  []string{call.Program},
+		Calls:     []ShellCall{{Bin: call.Program, Args: callArgs}},
+	}
+}
+
+func canApproveShellParsed(parsed ParsedShell) bool {
+	return (parsed.Simple || parsed.CompoundSimple) && parsed.RedLineHit == "" && parsed.Canonical != ""
+}
+
+func compoundSubcommandScope(parsed ParsedShell) (string, bool) {
+	seen := make(map[string]struct{})
+	only := ""
+	for _, call := range parsed.SimpleCalls {
+		subParsed := simpleCallToParsed(call)
+		if IsReadOnlyShellAST(call.Canonical, subParsed) {
+			continue
+		}
+		sub, ok := SubcommandAllowScope(subParsed)
+		if !ok {
+			return "", false
+		}
+		if _, dup := seen[sub]; dup {
+			continue
+		}
+		seen[sub] = struct{}{}
+		only = sub
+		if len(seen) > 1 {
+			return "", false
+		}
+	}
+	if len(seen) != 1 {
+		return "", false
+	}
+	return only, true
+}
+
 // SubcommandAllowScope derives the subcommand scope pattern for a strictly
-// simple parsed command of a curated subcommand-structured CLI. It returns
-// ok=false for compound commands, red-lines, flat binaries, leading
-// value-taking flags, destructive git flags, or when no valid positional
-// subcommand token exists.
+// simple parsed command of a curated subcommand-structured CLI, or for a
+// compound-simple (&& / ;) chain containing exactly one unique non-read-only
+// subcommand. It returns ok=false for red-lines, flat binaries, leading
+// value-taking flags, destructive git flags, piped/redirected compounds, or
+// compounds with 0 or >=2 distinct mutating subcommands.
 //
 // For subcommand-aware CLIs (see subcommandAwareCLIs) the longest curated
 // prefix wins, so `gh pr view 123` yields "gh pr view" rather than "gh pr".
 // For every other structured CLI the scope is program + first positional token,
 // e.g. `git push origin main` -> "git push".
 func SubcommandAllowScope(parsed ParsedShell) (pattern string, ok bool) {
-	if !parsed.Simple || parsed.RedLineHit != "" || len(parsed.Args) == 0 {
+	if parsed.RedLineHit != "" {
+		return "", false
+	}
+	if !parsed.Simple {
+		if parsed.CompoundSimple {
+			return compoundSubcommandScope(parsed)
+		}
+		return "", false
+	}
+	if len(parsed.Args) == 0 {
 		return "", false
 	}
 	prog := strings.ToLower(filepath.Base(strings.TrimSpace(parsed.Args[0])))
@@ -180,6 +236,34 @@ func SubcommandAllowScope(parsed ParsedShell) (pattern string, ok bool) {
 		return "", false
 	}
 	return prog + " " + positional[0], true
+}
+
+// MatchCompoundSessionAllow reports whether a compound-simple (&& / ;) chain
+// is fully authorized by session allow rules: either an exact compound rule
+// matches parsed.Canonical, or every literal call in parsed.SimpleCalls is
+// covered by an exact rule, a subcommand rule, or (when allowReadOnlyParts is
+// true) the strict AST read-only proof.
+func MatchCompoundSessionAllow(sessionExact, sessionSubs []string, parsed ParsedShell, allowReadOnlyParts bool) bool {
+	if !parsed.CompoundSimple || parsed.RedLineHit != "" || len(parsed.SimpleCalls) < 2 {
+		return false
+	}
+	if matchSimpleAllow(sessionExact, parsed.Canonical) != "" {
+		return true
+	}
+	for _, call := range parsed.SimpleCalls {
+		if matchSimpleAllow(sessionExact, call.Canonical) != "" {
+			continue
+		}
+		subParsed := simpleCallToParsed(call)
+		if MatchSubcommandAllow(sessionSubs, subParsed) != "" {
+			continue
+		}
+		if allowReadOnlyParts && IsReadOnlyShellAST(call.Canonical, subParsed) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // MatchSubcommandAllow returns the matching subcommand scope pattern for a

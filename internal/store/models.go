@@ -421,6 +421,7 @@ type ApprovalView struct {
 	ArgsPreview       string
 	CanApproveSession bool
 	ApprovalScopes    []ApprovalScopeEntry // user-selectable session-approval scopes (exact/subcommand)
+	PriorApprovals    int                  // count of prior approved_once decisions for the same target in this session
 	GuardVerdict      GuardVerdict
 	GuardConfidence   *float64
 	GuardReason       *string

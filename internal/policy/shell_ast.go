@@ -17,16 +17,26 @@ type ShellCall struct {
 	Args []string
 }
 
+// SimpleShellCall is one strictly literal CallExpr extracted from a simple or
+// compound-simple (&& / ;) command with zero redirects, pipes, or expansions.
+type SimpleShellCall struct {
+	Program   string
+	Args      []string
+	Canonical string
+}
+
 // ParsedShell captures POSIX AST analysis for red-line checks and simple-command allow-glob gating.
 type ParsedShell struct {
-	Simple       bool
-	Program      string
-	Args         []string
-	Canonical    string
-	Commands     []string    // Unwrapped binary basenames across the full AST.
-	Calls        []ShellCall // Same invocations with arguments, for subcommand-aware risk classification.
-	RedLineHit   string      // Non-empty when a local hard red-line matched.
-	RejectReason string      // Non-empty when Simple == false.
+	Simple         bool
+	CompoundSimple bool
+	Program        string
+	Args           []string
+	Canonical      string
+	Commands       []string          // Unwrapped binary basenames across the full AST.
+	Calls          []ShellCall       // Same invocations with arguments, for subcommand-aware risk classification.
+	SimpleCalls    []SimpleShellCall // Strictly literal calls when CompoundSimple is true.
+	RedLineHit     string            // Non-empty when a local hard red-line matched.
+	RejectReason   string            // Non-empty when Simple == false.
 }
 
 // ParseShellCommand parses command with LangPOSIX (falling back to LangBash for deny inspection)
@@ -63,6 +73,7 @@ func ParseShellCommandWithHome(command, realHomeDir string) (ParsedShell, error)
 		res.Commands, res.Calls, res.RedLineHit = inspectAST(file, trimmed, realHomeDir)
 		if posixOK {
 			extractSimpleCommand(file, &res)
+			populateCompoundSimple(file, &res)
 		}
 	} else {
 		res.RedLineHit = detectRawRedLine(trimmed, realHomeDir)
@@ -70,6 +81,13 @@ func ParseShellCommandWithHome(command, realHomeDir string) (ParsedShell, error)
 
 	if res.RedLineHit == "" {
 		res.RedLineHit = detectRawRedLine(trimmed, realHomeDir)
+	}
+	if res.RedLineHit != "" {
+		res.CompoundSimple = false
+		res.SimpleCalls = nil
+		if !res.Simple {
+			res.Canonical = ""
+		}
 	}
 	return res, nil
 }
@@ -197,6 +215,77 @@ func extractSimpleCommand(file *syntax.File, out *ParsedShell) {
 	out.Program = filepath.Base(argv[0])
 	out.Args = argv
 	out.Canonical = strings.Join(argv, " ")
+}
+
+func populateCompoundSimple(file *syntax.File, res *ParsedShell) {
+	if res.Simple || res.RedLineHit != "" {
+		return
+	}
+	calls, ok := extractCompoundSimpleCalls(file)
+	if !ok {
+		return
+	}
+	res.CompoundSimple = true
+	res.SimpleCalls = calls
+	canonicals := make([]string, len(calls))
+	for i, c := range calls {
+		canonicals[i] = c.Canonical
+	}
+	res.Canonical = strings.Join(canonicals, " && ")
+}
+
+func extractCompoundSimpleCalls(file *syntax.File) ([]SimpleShellCall, bool) {
+	if len(file.Stmts) < 1 {
+		return nil, false
+	}
+	var calls []SimpleShellCall
+	for _, stmt := range file.Stmts {
+		if !collectLiteralAndCalls(stmt, &calls) {
+			return nil, false
+		}
+	}
+	return calls, len(calls) >= 2
+}
+
+func collectLiteralAndCalls(stmt *syntax.Stmt, calls *[]SimpleShellCall) bool {
+	if stmt == nil || stmt.Background || stmt.Negated || len(stmt.Redirs) > 0 || stmt.Cmd == nil {
+		return false
+	}
+	switch cmd := stmt.Cmd.(type) {
+	case *syntax.BinaryCmd:
+		if cmd.Op != syntax.AndStmt {
+			return false
+		}
+		return collectLiteralAndCalls(cmd.X, calls) && collectLiteralAndCalls(cmd.Y, calls)
+	case *syntax.CallExpr:
+		call, ok := extractStrictLiteralCall(cmd)
+		if !ok {
+			return false
+		}
+		*calls = append(*calls, call)
+		return true
+	default:
+		return false
+	}
+}
+
+func extractStrictLiteralCall(cmd *syntax.CallExpr) (SimpleShellCall, bool) {
+	if len(cmd.Assigns) > 0 || len(cmd.Args) == 0 {
+		return SimpleShellCall{}, false
+	}
+	argv := make([]string, 0, len(cmd.Args))
+	for _, word := range cmd.Args {
+		lit, reason := extractStrictLiteralWord(word)
+		if reason != "" {
+			return SimpleShellCall{}, false
+		}
+		argv = append(argv, lit)
+	}
+	return SimpleShellCall{
+		Program:   filepath.Base(argv[0]),
+		Args:      argv,
+		Canonical: strings.Join(argv, " "),
+	}, true
 }
 
 func extractStrictLiteralWord(word *syntax.Word) (string, string) {

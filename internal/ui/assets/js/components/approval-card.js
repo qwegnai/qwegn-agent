@@ -133,6 +133,13 @@ export function renderApprovalCard(approval, ctx) {
 
   const actionButtons = [];
   const actionsWrap = h("div", { className: "agent-approval-actions" });
+  const priorCount = Number.isInteger(approval.prior_approvals) ? approval.prior_approvals : 0;
+  const nudgeEl = isPending && approval.can_approve_session === true && priorCount >= 2
+    ? h("p", {
+        className: "agent-approval-nudge",
+        text: `Approved ${priorCount}\u00d7 this session \u2014 save a session rule to stop re-prompting.`,
+      })
+    : null;
 
   function renderResolvedState(decision) {
     window.clearInterval(timerId);
@@ -185,8 +192,8 @@ export function renderApprovalCard(approval, ctx) {
     }
   }
 
-  function makeActionButton(label, decision, className, scope = "") {
-    const btn = h("button", {
+  function makeActionButton(label, decision, className, scope = "", title = "") {
+    const props = {
       type: "button",
       className,
       dataset: { approvalDecision: decision, approvalScope: scope },
@@ -200,7 +207,9 @@ export function renderApprovalCard(approval, ctx) {
           submitDecision(decision, scope);
         },
       },
-    });
+    };
+    if (title) props.title = title;
+    const btn = h("button", props);
     actionButtons.push(btn);
     return btn;
   }
@@ -209,17 +218,23 @@ export function renderApprovalCard(approval, ctx) {
     const approveOnceLabel = approval.host_approval === true ? "Approve Once (Outside Sandbox)" : "Approve Once";
     actionsWrap.appendChild(makeActionButton(approveOnceLabel, "approve_once", "btn btn-primary btn-sm"));
     if (approval.can_approve_session === true) {
-      actionsWrap.appendChild(makeActionButton("Approve Session", "approve_session", "btn btn-sm"));
-      const subScope = Array.isArray(approval.approval_scopes)
-        ? approval.approval_scopes.find((s) => s && s.level === "subcommand" && s.pattern)
-        : null;
+      const scopes = Array.isArray(approval.approval_scopes) ? approval.approval_scopes : [];
+      const exactScope = scopes.find((s) => s && s.level === "exact" && s.pattern) || null;
+      const subScope = scopes.find((s) => s && s.level === "subcommand" && s.pattern) || null;
+      const promotedCls = priorCount >= 2 ? " is-promoted" : "";
       if (subScope) {
+        const exactTitle = exactScope
+          ? `Allow "${exactScope.pattern}" for this session`
+          : "Allow this exact command for this session";
+        actionsWrap.appendChild(makeActionButton("Approve Exact", "approve_session", "btn btn-sm", "", exactTitle));
         actionsWrap.appendChild(makeActionButton(
-          `Always Approve \u201C${subScope.pattern}\u201D This Session`,
+          `Allow \u201C${subScope.pattern}\u201D \u00b7 Session`,
           "approve_session",
-          "btn btn-sm",
+          `btn btn-sm${promotedCls}`,
           "subcommand"
         ));
+      } else {
+        actionsWrap.appendChild(makeActionButton("Approve Session", "approve_session", `btn btn-sm${promotedCls}`));
       }
     }
     actionsWrap.appendChild(makeActionButton("Deny", "deny", "btn btn-danger btn-sm"));
@@ -261,6 +276,7 @@ export function renderApprovalCard(approval, ctx) {
     riskEl,
     h("div", { className: "agent-guard-row" }, guardBadges),
     payloadEl,
+    nudgeEl,
     actionsWrap,
     submittingHintEl
   );
