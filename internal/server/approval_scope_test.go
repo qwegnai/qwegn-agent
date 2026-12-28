@@ -64,3 +64,58 @@ func TestSessionAllowRulesListIncludesScopeLevel(t *testing.T) {
 		t.Fatalf("scope_level = %v, want subcommand", body.Rules[0]["scope_level"])
 	}
 }
+
+func TestResolveApprovalRejectsInvalidPersist(t *testing.T) {
+	t.Parallel()
+
+	env := newServerTestEnv(t, 4)
+	resp := env.doReq(t, http.MethodPost, "/v1/agent/approvals/ap_missing", `{"decision":"approve_session","persist":"global"}`, nil)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestWorkspaceAllowRulesListAndDelete(t *testing.T) {
+	t.Parallel()
+
+	env := newServerTestEnv(t, 4)
+	repoA := t.TempDir()
+	sess, err := env.st.CreateSession(t.Context(), store.Session{Title: "ws-rules", WorkspacePath: repoA, ApprovalMode: config.ModeAsk})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := env.st.AddWorkspaceAllowRule(t.Context(), store.WorkspaceAllowRule{
+		ID: "ws_rule_1", WorkspacePath: repoA, ToolName: "run_shell", Pattern: "git push", ScopeLevel: store.ScopeSubcommand,
+	}); err != nil {
+		t.Fatalf("AddWorkspaceAllowRule: %v", err)
+	}
+
+	resp := env.doReq(t, http.MethodGet, "/v1/agent/sessions/"+sess.ID+"/workspace-allow-rules", "", nil)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", resp.StatusCode)
+	}
+	var body struct {
+		WorkspacePath string           `json:"workspace_path"`
+		Rules         []map[string]any `json:"rules"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode list body: %v", err)
+	}
+	if len(body.Rules) != 1 || body.Rules[0]["id"] != "ws_rule_1" || body.Rules[0]["scope_level"] != "subcommand" {
+		t.Fatalf("rules = %+v, want single ws_rule_1 subcommand rule", body.Rules)
+	}
+
+	delResp := env.doReq(t, http.MethodDelete, "/v1/agent/sessions/"+sess.ID+"/workspace-allow-rules/ws_rule_1", "", nil)
+	defer func() { _ = delResp.Body.Close() }()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE status = %d, want 200", delResp.StatusCode)
+	}
+
+	missResp := env.doReq(t, http.MethodDelete, "/v1/agent/sessions/"+sess.ID+"/workspace-allow-rules/ws_rule_1", "", nil)
+	defer func() { _ = missResp.Body.Close() }()
+	if missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("second DELETE status = %d, want 404", missResp.StatusCode)
+	}
+}

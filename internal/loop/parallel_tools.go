@@ -87,7 +87,7 @@ func findParallelBatchEnd(items []preparedToolCall, start int) int {
 
 func (m *Manager) prepareStepWave(ctx context.Context, run *activeRun, sess store.Session, toolCalls []engine.ToolCall, userGoal string) []preparedToolCall {
 	prepared := make([]preparedToolCall, len(toolCalls))
-	rules, _ := m.store.ListSessionAllowRules(ctx, sess.ID)
+	rules := m.loadEffectiveAllowRules(ctx, run, sess)
 
 	evalIndices := make([]int, 0, len(toolCalls))
 	evalReqs := make([]policy.EvalRequest, 0, len(toolCalls))

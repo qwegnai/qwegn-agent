@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -270,6 +271,105 @@ WHERE id = ? AND session_id = ?`, ruleID, sessionID)
 	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("store: delete session_allow_rule rows: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// NormalizeWorkspaceRulePath canonicalizes a workspace path for durable
+// workspace_allow_rules scoping (Clean + best-effort EvalSymlinks).
+func NormalizeWorkspaceRulePath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(trimmed)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return cleaned
+}
+
+// AddWorkspaceAllowRule inserts a workspace-scoped allow rule. On duplicate
+// (workspace_path, tool_name, pattern), an exact rule is upgraded to subcommand
+// while an existing subcommand rule is never downgraded back to exact.
+func (s *Store) AddWorkspaceAllowRule(ctx context.Context, rule WorkspaceAllowRule) error {
+	wsPath := NormalizeWorkspaceRulePath(rule.WorkspacePath)
+	if wsPath == "" {
+		return errors.New("store: workspace_path is required for workspace_allow_rule")
+	}
+	if rule.ID == "" {
+		rule.ID = NewID()
+	}
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = s.nowFn().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO workspace_allow_rules (id, workspace_path, tool_name, pattern, scope_level, created_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(workspace_path, tool_name, pattern) DO UPDATE SET
+  scope_level = CASE
+    WHEN excluded.scope_level = 'subcommand' THEN 'subcommand'
+    ELSE workspace_allow_rules.scope_level
+  END`,
+		rule.ID, wsPath, rule.ToolName, rule.Pattern,
+		normalizeScopeLevel(rule.ScopeLevel), rule.CreatedAt.UnixMilli(),
+	)
+	if err != nil {
+		return fmt.Errorf("store: insert workspace_allow_rule: %w", err)
+	}
+	return nil
+}
+
+// ListWorkspaceAllowRules lists all workspace-scoped allow rules for workspacePath.
+func (s *Store) ListWorkspaceAllowRules(ctx context.Context, workspacePath string) ([]WorkspaceAllowRule, error) {
+	wsPath := NormalizeWorkspaceRulePath(workspacePath)
+	if wsPath == "" {
+		return []WorkspaceAllowRule{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, workspace_path, tool_name, pattern, scope_level, created_at
+FROM workspace_allow_rules
+WHERE workspace_path = ?
+ORDER BY created_at ASC`, wsPath)
+	if err != nil {
+		return nil, fmt.Errorf("store: list workspace_allow_rules: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	rules := make([]WorkspaceAllowRule, 0)
+	for rows.Next() {
+		var r WorkspaceAllowRule
+		var createdMS int64
+		if err := rows.Scan(&r.ID, &r.WorkspacePath, &r.ToolName, &r.Pattern, &r.ScopeLevel, &createdMS); err != nil {
+			return nil, fmt.Errorf("store: scan workspace_allow_rule: %w", err)
+		}
+		r.CreatedAt = timeFromMS(createdMS)
+		rules = append(rules, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate workspace_allow_rules: %w", err)
+	}
+	return rules, nil
+}
+
+// DeleteWorkspaceAllowRule revokes one workspace-scoped allow rule belonging to workspacePath.
+func (s *Store) DeleteWorkspaceAllowRule(ctx context.Context, workspacePath, ruleID string) error {
+	wsPath := NormalizeWorkspaceRulePath(workspacePath)
+	if wsPath == "" {
+		return ErrNotFound
+	}
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM workspace_allow_rules
+WHERE id = ? AND workspace_path = ?`, ruleID, wsPath)
+	if err != nil {
+		return fmt.Errorf("store: delete workspace_allow_rule %s: %w", ruleID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: delete workspace_allow_rule rows: %w", err)
 	}
 	if n == 0 {
 		return ErrNotFound

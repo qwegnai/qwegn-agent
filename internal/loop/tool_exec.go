@@ -124,8 +124,29 @@ func (m *Manager) emitPolicyEvalWarnings(sessID, toolName string, evalReq policy
 	}
 }
 
-func (m *Manager) buildPolicyEvalRequest(ctx context.Context, run *activeRun, sess store.Session, tool tools.Tool, tc engine.ToolCall, userGoal string) policy.EvalRequest {
+func (m *Manager) loadEffectiveAllowRules(ctx context.Context, run *activeRun, sess store.Session) []store.SessionAllowRule {
 	rules, _ := m.store.ListSessionAllowRules(ctx, sess.ID)
+	if (run != nil && run.unattended) || strings.TrimSpace(sess.WorkspacePath) == "" {
+		return rules
+	}
+	wsRules, err := m.store.ListWorkspaceAllowRules(ctx, sess.WorkspacePath)
+	if err != nil || len(wsRules) == 0 {
+		return rules
+	}
+	merged := make([]store.SessionAllowRule, 0, len(rules)+len(wsRules))
+	merged = append(merged, rules...)
+	for _, r := range wsRules {
+		merged = append(merged, store.SessionAllowRule{
+			ToolName:   r.ToolName,
+			Pattern:    r.Pattern,
+			ScopeLevel: r.ScopeLevel,
+		})
+	}
+	return merged
+}
+
+func (m *Manager) buildPolicyEvalRequest(ctx context.Context, run *activeRun, sess store.Session, tool tools.Tool, tc engine.ToolCall, userGoal string) policy.EvalRequest {
+	rules := m.loadEffectiveAllowRules(ctx, run, sess)
 	return m.buildPolicyEvalRequestWithRules(run, sess, tool, tc, rules, userGoal)
 }
 

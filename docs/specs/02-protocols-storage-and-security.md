@@ -80,7 +80,7 @@ Matches Qwegn's OpenAI-compatible `{"error": {...}}` envelope (`QWHttpServer+Rou
 | `POST` | `/v1/agent/sessions/:id/stop` | `200` | Explicit cancellation of active LLM stream, pending approval, and Seatbelt shell |
 | `POST` | `/v1/agent/sessions/:id/compact` | `200` | Trigger manual atomic-group compaction while session is idle/paused |
 | `GET` | `/v1/agent/sessions/:id/events` | `200` | Live SSE stream with `Last-Event-ID` / `?after=` replay from 1,024-event RAM ring |
-| `POST` | `/v1/agent/approvals/:id` | `200` | Resolve pending approval (`approve_once`, `approve_session` with optional `scope`, `deny`) |
+| `POST` | `/v1/agent/approvals/:id` | `200` | Resolve pending approval (`approve_once`, `approve_session` with optional `scope` and `persist`, `deny`) |
 | `POST` | `/v1/agent/tool-runs/:id/undo` | `200` | Hash-checked Undo for completed `edit_file` run (`{ "force": false }`) |
 | `GET` | `/v1/agent/blobs/:sha256` | `200` | Fetch raw blob (`?offset=&limit=`) for full tool output viewer or media preview |
 | `GET` | `/ui/agent/*` | `200` | Serve Go `embed.FS` Agent UI (`manifest.json`, `agent.js`, `agent.css`, sub-modules) |
@@ -417,7 +417,7 @@ Response `200`:
 
 #### `POST /v1/agent/approvals/:id` & `POST /v1/agent/tool-runs/:id/undo` & `GET /v1/agent/blobs/:sha256`
 
-* **`POST /v1/agent/approvals/:id`** request: `{ "decision": "approve_once" | "approve_session" | "deny", "scope"?: "exact" | "subcommand" }`.
+* **`POST /v1/agent/approvals/:id`** request: `{ "decision": "approve_once" | "approve_session" | "deny", "scope"?: "exact" | "subcommand", "persist"?: "session" | "workspace" }`.
   * Maps imperative request to durable DB state: `approve_once -> approved_once`, `approve_session -> approved_session`, `deny -> denied`. Rejects `approve_session` with `400 INVALID_REQUEST` if `can_approve_session == false`. `scope` applies to `approve_session` only (omitted = `exact`): `subcommand` persists the generalized subcommand pattern (e.g. `git push` for `git push origin main`) with `scope_level = 'subcommand'`; unknown scopes and non-derivable subcommand scopes reject with `400 INVALID_REQUEST`.
   * **Atomic SQLite arbiter (zero race with expiry timer):** Both `POST /v1/agent/approvals/:id` and the expiry timer compete via one conditional SQL update inside `BEGIN IMMEDIATE`:
     `UPDATE approvals SET decision = ?, decided_at = ? WHERE id = ? AND decision = 'pending' AND expires_at >= ?` (human click) vs `... WHERE id = ? AND decision = 'pending' AND expires_at < ?` (expiry). Only the transaction with `rowsAffected == 1` wins. If `rowsAffected == 0`, re-read `approvals.decision`: return `409 APPROVAL_EXPIRED` if `'expired'` or past `expires_at`, else `409 APPROVAL_ALREADY_RESOLVED`. `ApprovalBroker` delivers outcomes over a buffered-1 channel (`make(chan ApprovalOutcome, 1)`) and calls `timer.Stop()` on resolution/cancel (zero deadlock, zero `goleak`).
@@ -1070,3 +1070,10 @@ Verified against `QWHttpServer+Cognitive.swift:21-34,160-171` and `QWCognitiveRa
 - Subcommand scope derivation (`SubcommandAllowScope`) applies the same curated CLI, leading-flag, and destructive-flag guards on `parsed.Simple` with no red-line hit; for subcommand-aware CLIs the longest curated prefix wins (`gh pr view 123` -> `gh pr view`), otherwise program + first valid `[a-z][a-z0-9_-]*` positional token (`git push origin main` -> `git push`).
 - `AddSessionAllowRule` upserts on `(session_id, tool_name, pattern)`, upgrading `exact` -> `subcommand` without downgrading an existing `subcommand` rule back to `exact`.
 - `GET /v1/agent/sessions/:id/allow-rules` surfaces `scope_level` per rule; the Settings drawer "Active session approvals" list renders a `· subcommand scope` tag.
+
+## Schema v12 Addendum — Workspace-Scoped Persistent Approval Grants
+- `CurrentSchemaVersion = 12`: adds `workspace_allow_rules (id, workspace_path, tool_name, pattern, scope_level, created_at, UNIQUE(workspace_path, tool_name, pattern))` indexed by `(workspace_path, created_at ASC)`.
+- `workspace_path` is canonicalized via `NormalizeWorkspaceRulePath` (`filepath.Clean` + best-effort `filepath.EvalSymlinks`). Rules saved in one repo never apply to another repo and are never promoted to global `~/.qwg/agent/settings.json`.
+- `POST /v1/agent/approvals/:id` accepts optional `persist`: `"session"` (default) or `"workspace"` (only valid with `approve_session`, rejected on automation-origin sessions). When `"workspace"`, the loop persists both the session rule and the durable `workspace_allow_rules` row (upgrading `exact` -> `subcommand` on conflict without downgrading).
+- Unattended automation runs (`run.unattended == true`) never load `workspace_allow_rules`.
+- `GET /v1/agent/sessions/:id/workspace-allow-rules` and `DELETE /v1/agent/sessions/:id/workspace-allow-rules/:ruleId` list and revoke workspace grants bound to that session's canonical `workspace_path`.

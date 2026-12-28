@@ -41,6 +41,8 @@ type SessionStore interface {
 	SweepUnreferencedBlobs(ctx context.Context, createdBefore time.Time) ([]string, error)
 	ListSessionAllowRules(ctx context.Context, sessionID string) ([]store.SessionAllowRule, error)
 	DeleteSessionAllowRule(ctx context.Context, sessionID, ruleID string) error
+	ListWorkspaceAllowRules(ctx context.Context, workspacePath string) ([]store.WorkspaceAllowRule, error)
+	DeleteWorkspaceAllowRule(ctx context.Context, workspacePath, ruleID string) error
 }
 
 // LoopController is the narrow agent loop contract required by HTTP and SSE handlers.
@@ -49,7 +51,7 @@ type LoopController interface {
 	ContinuePaused(ctx context.Context, sessionID string, extraSteps int) (loop.TurnInfo, error)
 	StopSession(ctx context.Context, sessionID string) (bool, error)
 	CompactNow(ctx context.Context, sessionID string, keepTailCount int) (store.Compaction, bool, error)
-	ResolveApproval(ctx context.Context, approvalID string, decision store.ApprovalStatus, scope string) (store.ApprovalView, error)
+	ResolveApproval(ctx context.Context, approvalID string, decision store.ApprovalStatus, scope, persist string) (store.ApprovalView, error)
 	AnswerQuestion(ctx context.Context, questionID, answer, selectedOption string) (store.UserQuestion, error)
 	ResolveSecretRequest(ctx context.Context, sessionID, reqID string, res loop.SecretRequestResolution) (store.SecretRequest, error)
 	GrantSessionSecret(sessionID, name string)

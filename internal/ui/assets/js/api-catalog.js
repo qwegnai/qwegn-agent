@@ -59,5 +59,9 @@ export function createCatalogApiMethods(requestJson) {
       requestJson("GET", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/allow-rules`),
     deleteSessionAllowRule: (sessionId, ruleId) =>
       requestJson("DELETE", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/allow-rules/${encodeURIComponent(ruleId)}`),
+    listWorkspaceAllowRules: (sessionId) =>
+      requestJson("GET", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/workspace-allow-rules`),
+    deleteWorkspaceAllowRule: (sessionId, ruleId) =>
+      requestJson("DELETE", `/v1/agent/sessions/${encodeURIComponent(sessionId)}/workspace-allow-rules/${encodeURIComponent(ruleId)}`),
   };
 }

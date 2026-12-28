@@ -193,16 +193,13 @@ func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var req struct {
-		Decision string `json:"decision"`
-		Scope    string `json:"scope"`
-	}
-	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &req) {
-		return
-	}
+type resolveApprovalBody struct {
+	Decision string `json:"decision"`
+	Scope    string `json:"scope"`
+	Persist  string `json:"persist"`
+}
 
+func parseResolveApprovalBody(req resolveApprovalBody) (store.ApprovalStatus, string) {
 	var status store.ApprovalStatus
 	switch req.Decision {
 	case "approve_once":
@@ -212,21 +209,38 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 	case "deny":
 		status = store.ApprovalDenied
 	default:
-		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "decision must be approve_once, approve_session, or deny.", nil)
-		return
+		return "", "decision must be approve_once, approve_session, or deny."
 	}
 	if req.Scope != "" && req.Scope != store.ScopeExact && req.Scope != store.ScopeSubcommand {
-		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "scope must be exact or subcommand.", nil)
+		return "", "scope must be exact or subcommand."
+	}
+	if req.Persist != "" && req.Persist != store.PersistSession && req.Persist != store.PersistWorkspace {
+		return "", "persist must be session or workspace."
+	}
+	return status, ""
+}
+
+func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req resolveApprovalBody
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &req) {
+		return
+	}
+	status, msg := parseResolveApprovalBody(req)
+	if msg != "" {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", msg, nil)
 		return
 	}
 
-	resolved, err := s.loop.ResolveApproval(r.Context(), id, status, req.Scope)
+	resolved, err := s.loop.ResolveApproval(r.Context(), id, status, req.Scope, req.Persist)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
 			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "APPROVAL_NOT_FOUND", "Approval not found.", nil)
 		case errors.Is(err, loop.ErrApproveSessionNotAllowed):
 			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "approve_session is not permitted for this tool call.", nil)
+		case errors.Is(err, loop.ErrInvalidTurnInput):
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", err.Error(), nil)
 		case errors.Is(err, loop.ErrApprovalExpired), errors.Is(err, store.ErrApprovalExpired):
 			writeAPIError(w, r, http.StatusConflict, "conflict_error", "APPROVAL_EXPIRED", "Approval has expired.", nil)
 		case errors.Is(err, store.ErrApprovalAlreadyResolved):

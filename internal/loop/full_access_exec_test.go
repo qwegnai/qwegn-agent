@@ -136,7 +136,7 @@ func TestFullAccess_ApprovedDestructiveRunsHostWithFullAccessEnv(t *testing.T) {
 	if err != nil || len(snap.PendingApprovals) != 1 {
 		t.Fatalf("expected 1 pending approval, got %d (err=%v)", len(snap.PendingApprovals), err)
 	}
-	if _, err := mgr.ResolveApproval(t.Context(), snap.PendingApprovals[0].ID, store.ApprovalApprovedOnce, ""); err != nil {
+	if _, err := mgr.ResolveApproval(t.Context(), snap.PendingApprovals[0].ID, store.ApprovalApprovedOnce, "", ""); err != nil {
 		t.Fatalf("ResolveApproval: %v", err)
 	}
 	waitForSessionStatus(t, st, sess.ID, store.SessionIdle)

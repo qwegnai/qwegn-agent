@@ -182,9 +182,10 @@ export function createAgentApi(bridge = null) {
     );
   }
 
-  function resolveApproval(approvalId, decision, sessionId = "", scope = "") {
+  function resolveApproval(approvalId, decision, sessionId = "", scope = "", persist = "") {
     const body = { decision };
     if (scope) body.scope = scope;
+    if (persist) body.persist = persist;
     return requestJson(
       "POST",
       `/v1/agent/approvals/${encodeURIComponent(approvalId)}`,

@@ -473,7 +473,7 @@ func TestApprovalGateAndStopIsolation(t *testing.T) {
 	if !ap.CanApproveSession {
 		t.Fatal("expected edit_file approval to allow approve_session")
 	}
-	if _, err := h.mgr.ResolveApproval(t.Context(), ap.ID, store.ApprovalApprovedOnce, ""); err != nil {
+	if _, err := h.mgr.ResolveApproval(t.Context(), ap.ID, store.ApprovalApprovedOnce, "", ""); err != nil {
 		t.Fatalf("ResolveApproval: %v", err)
 	}
 	waitForSessionStatus(t, h.st, h.sess.ID, store.SessionIdle)
@@ -726,7 +726,7 @@ func TestStopSessionCancelsPendingApprovalAndRepeatedErrorsPause(t *testing.T) {
 	if snap.PendingApprovals[0].CanApproveSession {
 		t.Fatal("compound shell command must have can_approve_session=false")
 	}
-	if _, err := h1.mgr.ResolveApproval(t.Context(), snap.PendingApprovals[0].ID, store.ApprovalApprovedSession, ""); !errors.Is(err, loop.ErrApproveSessionNotAllowed) {
+	if _, err := h1.mgr.ResolveApproval(t.Context(), snap.PendingApprovals[0].ID, store.ApprovalApprovedSession, "", ""); !errors.Is(err, loop.ErrApproveSessionNotAllowed) {
 		t.Fatalf("expected ErrApproveSessionNotAllowed, got %v", err)
 	}
 

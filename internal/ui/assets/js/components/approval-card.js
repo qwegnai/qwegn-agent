@@ -140,6 +140,16 @@ export function renderApprovalCard(approval, ctx) {
         text: `Approved ${priorCount}\u00d7 this session. Save a session rule to stop re-prompting.`,
       })
     : null;
+  const persistInput = isPending && approval.can_approve_session === true && !isAutoDryRun
+    ? h("input", { type: "checkbox", className: "agent-approval-persist-input" })
+    : null;
+  const persistRow = persistInput
+    ? h(
+        "div",
+        { className: "agent-approval-persist-row" },
+        h("label", { className: "agent-approval-persist" }, persistInput, " Save for this repo")
+      )
+    : null;
 
   function renderResolvedState(decision) {
     window.clearInterval(timerId);
@@ -163,9 +173,11 @@ export function renderApprovalCard(approval, ctx) {
       btn.setAttribute("aria-disabled", "true");
       btn.setAttribute("aria-describedby", submittingHintId);
     }
+    if (persistInput) persistInput.disabled = true;
 
     try {
-      const resp = await ctx.api.resolveApproval(approval.id, decision, approval.session_id || "", scope || "");
+      const persist = decision === "approve_session" && persistInput?.checked ? "workspace" : "";
+      const resp = await ctx.api.resolveApproval(approval.id, decision, approval.session_id || "", scope || "", persist);
       const updated = resp?.approval || { ...approval, decision: mapWireDecision(decision) };
       ctx.store.updateApproval(updated);
       const label = RESOLVED_META[updated.decision]?.label || updated.decision;
@@ -186,6 +198,7 @@ export function renderApprovalCard(approval, ctx) {
         btn.removeAttribute("aria-disabled");
         btn.removeAttribute("aria-describedby");
       }
+      if (persistInput) persistInput.disabled = false;
       const msg = err?.message || "Failed to submit approval decision.";
       ctx.bridge?.showToast?.(msg, true);
       announce(ctx.rootEl, msg, "assertive");
@@ -277,6 +290,7 @@ export function renderApprovalCard(approval, ctx) {
     h("div", { className: "agent-guard-row" }, guardBadges),
     payloadEl,
     nudgeEl,
+    persistRow,
     actionsWrap,
     submittingHintEl
   );

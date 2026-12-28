@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"database/sql"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -190,5 +191,105 @@ func TestAddSessionAllowRuleUpgradesExactToSubcommandOnly(t *testing.T) {
 	}
 	if len(rules) != 1 || rules[0].ScopeLevel != store.ScopeSubcommand {
 		t.Fatalf("subcommand rule was downgraded: %+v", rules)
+	}
+}
+
+func TestWorkspaceAllowRulesRoundTripAndUpgrade(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	st, err := store.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	if err := st.AddWorkspaceAllowRule(t.Context(), store.WorkspaceAllowRule{
+		ID: "ws_1", WorkspacePath: repoA, ToolName: "run_shell", Pattern: "git push", ScopeLevel: store.ScopeExact,
+	}); err != nil {
+		t.Fatalf("AddWorkspaceAllowRule exact: %v", err)
+	}
+	if err := st.AddWorkspaceAllowRule(t.Context(), store.WorkspaceAllowRule{
+		WorkspacePath: repoA, ToolName: "run_shell", Pattern: "git push", ScopeLevel: store.ScopeSubcommand,
+	}); err != nil {
+		t.Fatalf("AddWorkspaceAllowRule upgrade: %v", err)
+	}
+	if err := st.AddWorkspaceAllowRule(t.Context(), store.WorkspaceAllowRule{
+		WorkspacePath: repoA, ToolName: "run_shell", Pattern: "git push", ScopeLevel: store.ScopeExact,
+	}); err != nil {
+		t.Fatalf("AddWorkspaceAllowRule exact re-insert: %v", err)
+	}
+
+	rulesA, err := st.ListWorkspaceAllowRules(t.Context(), repoA)
+	if err != nil || len(rulesA) != 1 || rulesA[0].ScopeLevel != store.ScopeSubcommand {
+		t.Fatalf("repoA rules = (%+v, %v), want single subcommand rule", rulesA, err)
+	}
+	rulesB, err := st.ListWorkspaceAllowRules(t.Context(), repoB)
+	if err != nil || len(rulesB) != 0 {
+		t.Fatalf("repoB rules = (%+v, %v), want empty", rulesB, err)
+	}
+
+	if err := st.DeleteWorkspaceAllowRule(t.Context(), repoB, rulesA[0].ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-repo delete err = %v, want ErrNotFound", err)
+	}
+	if err := st.DeleteWorkspaceAllowRule(t.Context(), repoA, rulesA[0].ID); err != nil {
+		t.Fatalf("DeleteWorkspaceAllowRule: %v", err)
+	}
+	if err := st.DeleteWorkspaceAllowRule(t.Context(), repoA, rulesA[0].ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("repeat delete err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestMigrationV12AddsWorkspaceAllowRules(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	st, err := store.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	rawURI := (&url.URL{Scheme: "file", Path: filepath.Join(dir, "state.db")}).String()
+	rawDB, err := sql.Open("sqlite", rawURI)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	_, err = rawDB.ExecContext(t.Context(), `
+DROP TABLE IF EXISTS workspace_allow_rules;
+PRAGMA user_version = 11;`)
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("downgrade to v11: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	st2, err := store.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("store.Open v11->v12: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	if _, err := os.Stat(filepath.Join(dir, "state.db.v11.bak")); err != nil {
+		t.Fatalf("expected v11 backup file before upgrade: %v", err)
+	}
+	ver, err := st2.QuickCheck(t.Context())
+	if err != nil || ver != store.CurrentSchemaVersion {
+		t.Fatalf("QuickCheck after v11->v12 = (%d, %v), want %d", ver, err, store.CurrentSchemaVersion)
+	}
+	repo := t.TempDir()
+	if err := st2.AddWorkspaceAllowRule(t.Context(), store.WorkspaceAllowRule{
+		WorkspacePath: repo, ToolName: "run_shell", Pattern: "git push", ScopeLevel: store.ScopeSubcommand,
+	}); err != nil {
+		t.Fatalf("AddWorkspaceAllowRule after v12 migration: %v", err)
+	}
+	rules, err := st2.ListWorkspaceAllowRules(t.Context(), repo)
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("rules after v12 migration = (%+v, %v), want 1", rules, err)
 	}
 }

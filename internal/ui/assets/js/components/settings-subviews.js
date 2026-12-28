@@ -246,10 +246,42 @@ export function createSettingsSubviews({ api, store, onBack, onOpenVault, onVaul
     emitEnvDelta();
   }
 
+  function renderAllowRuleList(host, rules, emptyText, onRevoke, errMsg) {
+    if (errMsg) {
+      replaceContent(host, [h("p", { className: "agent-field-error", text: errMsg })]);
+      return;
+    }
+    if (rules.length === 0) {
+      replaceContent(host, [h("p", { className: "agent-env-empty", text: emptyText })]);
+      return;
+    }
+    replaceContent(host, [
+      h(
+        "ul",
+        { className: "agent-rule-list", role: "list" },
+        rules.map((r) =>
+          h(
+            "li",
+            { className: "agent-rule-item" },
+            h("code", { className: "mono", text: `${r.tool_name}: ${r.pattern}${r.scope_level === "subcommand" ? " \u00b7 subcommand scope" : ""}` }),
+            h("button", {
+              type: "button",
+              className: "btn btn-danger btn-sm",
+              "aria-label": `Revoke ${r.tool_name} ${r.pattern}`,
+              text: "Revoke",
+              on: { click: () => onRevoke(r) },
+            })
+          )
+        )
+      ),
+    ]);
+  }
+
   async function renderToolsSubview(settings) {
     const tr = settings?.locked?.tool_rules || {};
     const sid = store.getState().activeSessionId;
     const sessionHost = h("div", { className: "agent-field-row" }, h("p", { className: "agent-env-empty", text: sid ? "Loading session allow rules…" : "Open a session to inspect or revoke session allow rules." }));
+    const workspaceHost = h("div", { className: "agent-field-row" }, h("p", { className: "agent-env-empty", text: sid ? "Loading workspace allow rules…" : "Open a session to inspect or revoke workspace allow rules." }));
     replaceContent(toolsView.body, [
       h("p", { className: "agent-locked-note mono" }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("lock")), " Disk tool_rules (deny / ask / allow) are edited in ~/.qwg/agent/settings.json."),
       h("h3", { className: "agent-field-label", text: "Deny rules" }),
@@ -260,48 +292,36 @@ export function createSettingsSubviews({ api, store, onBack, onOpenVault, onVaul
       renderRuleList(tr.allow, "No default allow rules."),
       h("h3", { className: "agent-field-label", text: "Active session approvals" }),
       sessionHost,
+      h("h3", { className: "agent-field-label", text: "Workspace approvals (this repo)" }),
+      workspaceHost,
     ]);
     if (!sid) return;
-    try {
-      const res = await api.listSessionAllowRules(sid);
-      const rules = Array.isArray(res?.rules) ? res.rules : [];
-      if (rules.length === 0) {
-        replaceContent(sessionHost, [h("p", { className: "agent-env-empty", text: "No session allow rules saved yet." })]);
-        return;
+    const [sessRes, wsRes] = await Promise.allSettled([
+      api.listSessionAllowRules(sid),
+      api.listWorkspaceAllowRules(sid),
+    ]);
+    const sessRules = sessRes.status === "fulfilled" && Array.isArray(sessRes.value?.rules) ? sessRes.value.rules : [];
+    const sessErr = sessRes.status === "rejected" ? sessRes.reason?.message || "Failed to load session allow rules." : "";
+    renderAllowRuleList(sessionHost, sessRules, "No session allow rules saved yet.", async (r) => {
+      try {
+        await api.deleteSessionAllowRule(sid, r.id);
+        onAnnounce(`Revoked ${r.tool_name} allow rule.`);
+        renderToolsSubview(settings);
+      } catch (err) {
+        onAnnounce(err?.message || "Failed to revoke rule.", "assertive");
       }
-      replaceContent(sessionHost, [
-        h(
-          "ul",
-          { className: "agent-rule-list", role: "list" },
-          rules.map((r) =>
-            h(
-              "li",
-              { className: "agent-rule-item" },
-              h("code", { className: "mono", text: `${r.tool_name}: ${r.pattern}${r.scope_level === "subcommand" ? " \u00b7 subcommand scope" : ""}` }),
-              h("button", {
-                type: "button",
-                className: "btn btn-danger btn-sm",
-                "aria-label": `Revoke ${r.tool_name} ${r.pattern}`,
-                text: "Revoke",
-                on: {
-                  click: async () => {
-                    try {
-                      await api.deleteSessionAllowRule(sid, r.id);
-                      onAnnounce(`Revoked ${r.tool_name} allow rule.`);
-                      renderToolsSubview(settings);
-                    } catch (err) {
-                      onAnnounce(err?.message || "Failed to revoke rule.", "assertive");
-                    }
-                  },
-                },
-              })
-            )
-          )
-        ),
-      ]);
-    } catch (err) {
-      replaceContent(sessionHost, [h("p", { className: "agent-field-error", text: err?.message || "Failed to load session allow rules." })]);
-    }
+    }, sessErr);
+    const wsRules = wsRes.status === "fulfilled" && Array.isArray(wsRes.value?.rules) ? wsRes.value.rules : [];
+    const wsErr = wsRes.status === "rejected" ? wsRes.reason?.message || "Failed to load workspace allow rules." : "";
+    renderAllowRuleList(workspaceHost, wsRules, "No workspace allow rules saved for this repo yet.", async (r) => {
+      try {
+        await api.deleteWorkspaceAllowRule(sid, r.id);
+        onAnnounce(`Revoked workspace ${r.tool_name} allow rule.`);
+        renderToolsSubview(settings);
+      } catch (err) {
+        onAnnounce(err?.message || "Failed to revoke workspace rule.", "assertive");
+      }
+    }, wsErr);
   }
 
   function renderNetworkSubview(settings) {

@@ -57,6 +57,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/mentions/sessions", s.handleMentionSessions)
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/allow-rules", s.handleListSessionAllowRules)
 	mux.HandleFunc("DELETE /v1/agent/sessions/{id}/allow-rules/{ruleId}", s.handleDeleteSessionAllowRule)
+	mux.HandleFunc("GET /v1/agent/sessions/{id}/workspace-allow-rules", s.handleListWorkspaceAllowRules)
+	mux.HandleFunc("DELETE /v1/agent/sessions/{id}/workspace-allow-rules/{ruleId}", s.handleDeleteWorkspaceAllowRule)
 
 	mux.HandleFunc("POST /v1/agent/sessions/{id}/turns", s.handleStartTurn)
 	mux.HandleFunc("GET /v1/agent/sessions/{id}/queue", s.handleListQueue)
@@ -272,6 +274,62 @@ func (s *Server) handleDeleteSessionAllowRule(w http.ResponseWriter, r *http.Req
 			return
 		}
 		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to revoke session allow rule.", nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": ruleID})
+}
+
+func (s *Server) handleListWorkspaceAllowRules(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to load session.", nil)
+		return
+	}
+	rules, err := s.store.ListWorkspaceAllowRules(r.Context(), sess.WorkspacePath)
+	if err != nil {
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to list workspace allow rules.", nil)
+		return
+	}
+	dto := make([]map[string]any, 0, len(rules))
+	for _, rule := range rules {
+		dto = append(dto, map[string]any{
+			"id":             rule.ID,
+			"workspace_path": rule.WorkspacePath,
+			"tool_name":      rule.ToolName,
+			"pattern":        rule.Pattern,
+			"scope_level":    rule.ScopeLevel,
+			"created_at":     loop.FormatTime(rule.CreatedAt),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace_path": store.NormalizeWorkspaceRulePath(sess.WorkspacePath),
+		"rules":          dto,
+	})
+}
+
+func (s *Server) handleDeleteWorkspaceAllowRule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ruleID := r.PathValue("ruleId")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SESSION_NOT_FOUND", "Session not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to load session.", nil)
+		return
+	}
+	if err := s.store.DeleteWorkspaceAllowRule(r.Context(), sess.WorkspacePath, ruleID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "ALLOW_RULE_NOT_FOUND", "Workspace allow rule not found.", nil)
+			return
+		}
+		writeAPIError(w, r, http.StatusInternalServerError, "server_error", "STORE_ERROR", "Failed to revoke workspace allow rule.", nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": ruleID})

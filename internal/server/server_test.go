@@ -148,7 +148,7 @@ func (f *fakeLoop) CompactNow(ctx context.Context, sessionID string, _ int) (sto
 	}, false, nil
 }
 
-func (f *fakeLoop) ResolveApproval(ctx context.Context, approvalID string, decision store.ApprovalStatus, _ string) (store.ApprovalView, error) {
+func (f *fakeLoop) ResolveApproval(ctx context.Context, approvalID string, decision store.ApprovalStatus, _, _ string) (store.ApprovalView, error) {
 	if f.approvalErr != nil {
 		return store.ApprovalView{}, f.approvalErr
 	}

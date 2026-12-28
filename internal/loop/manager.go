@@ -135,6 +135,8 @@ type SessionStore interface {
 	ListPendingUserQuestions(ctx context.Context, sessionID string) ([]store.UserQuestion, error)
 	AddSessionAllowRule(ctx context.Context, rule store.SessionAllowRule) error
 	ListSessionAllowRules(ctx context.Context, sessionID string) ([]store.SessionAllowRule, error)
+	AddWorkspaceAllowRule(ctx context.Context, rule store.WorkspaceAllowRule) error
+	ListWorkspaceAllowRules(ctx context.Context, workspacePath string) ([]store.WorkspaceAllowRule, error)
 	ListSessionApprovals(ctx context.Context, sessionID string) ([]store.ApprovalView, error)
 	CommitCompaction(ctx context.Context, sessionID string, summarizedMsgIDs, droppedMsgIDs []string, c store.Compaction) (store.Compaction, error)
 	LatestCompaction(ctx context.Context, sessionID string) (store.Compaction, bool, error)

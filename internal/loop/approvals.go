@@ -17,7 +17,8 @@ import (
 )
 
 // ResolveApproval atomically records an approval decision in SQLite, persists session allow rules
-// for approve_session when permitted, wakes the waiting tool run, and emits approval.resolved.
+// for approve_session when permitted (and optionally promotes the grant to workspace_allow_rules
+// when persist == store.PersistWorkspace), wakes the waiting tool run, and emits approval.resolved.
 // scope selects the persisted session-allow granularity for approve_session: "" or
 // store.ScopeExact persists the exact canonical pattern; store.ScopeSubcommand persists the
 // subcommand scope from the live eligibility candidates.
@@ -26,8 +27,9 @@ func (m *Manager) ResolveApproval(
 	approvalID string,
 	decision store.ApprovalStatus,
 	scope string,
+	persist string,
 ) (store.ApprovalView, error) {
-	if err := validateApprovalRequest(decision, scope); err != nil {
+	if err := validateApprovalRequest(decision, scope, persist); err != nil {
 		return store.ApprovalView{}, err
 	}
 
@@ -43,6 +45,10 @@ func (m *Manager) ResolveApproval(
 	if err != nil {
 		return store.ApprovalView{}, err
 	}
+	wsPersistPath, err := m.resolveWorkspacePersistPath(ctx, current.SessionID, decision, persist)
+	if err != nil {
+		return store.ApprovalView{}, err
+	}
 
 	resolvedAt := m.nowFn().UTC()
 	resolved, err := m.store.ResolveApproval(ctx, approvalID, decision, resolvedAt)
@@ -53,14 +59,7 @@ func (m *Manager) ResolveApproval(
 	resolved.ApprovalScopes = toStoreScopes(scopes)
 
 	if decision == store.ApprovalApprovedSession && pattern != "" {
-		if addErr := m.store.AddSessionAllowRule(ctx, store.SessionAllowRule{
-			SessionID:  resolved.SessionID,
-			ToolName:   resolved.ToolName,
-			Pattern:    pattern,
-			ScopeLevel: level,
-		}); addErr != nil {
-			m.logger.Warn("failed to persist session_allow_rule", "approval_id", approvalID, "error", addErr)
-		}
+		m.persistApprovedRules(ctx, approvalID, resolved.SessionID, wsPersistPath, resolved.ToolName, pattern, level)
 	}
 
 	m.mu.Lock()
@@ -274,16 +273,59 @@ func exactScopesFor(can bool, pattern string) []policy.ApprovalScope {
 	return []policy.ApprovalScope{{Level: store.ScopeExact, Pattern: pattern}}
 }
 
-// validateApprovalRequest rejects unknown decisions and scopes before any
-// store mutation.
-func validateApprovalRequest(decision store.ApprovalStatus, scope string) error {
+// validateApprovalRequest rejects unknown decisions, scopes, and persist targets
+// before any store mutation.
+func validateApprovalRequest(decision store.ApprovalStatus, scope, persist string) error {
 	if decision != store.ApprovalApprovedOnce && decision != store.ApprovalApprovedSession && decision != store.ApprovalDenied {
 		return fmt.Errorf("%w: invalid approval decision %q", ErrInvalidTurnInput, decision)
 	}
 	if scope != "" && scope != store.ScopeExact && scope != store.ScopeSubcommand {
 		return fmt.Errorf("%w: invalid approval scope %q", ErrInvalidTurnInput, scope)
 	}
+	if persist != "" && persist != store.PersistSession && persist != store.PersistWorkspace {
+		return fmt.Errorf("%w: invalid approval persist %q", ErrInvalidTurnInput, persist)
+	}
 	return nil
+}
+
+func (m *Manager) resolveWorkspacePersistPath(ctx context.Context, sessionID string, decision store.ApprovalStatus, persist string) (string, error) {
+	if decision != store.ApprovalApprovedSession || persist != store.PersistWorkspace {
+		return "", nil
+	}
+	sess, err := m.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return "", err
+	}
+	if sess.Origin == store.SessionOriginAutomation {
+		return "", fmt.Errorf("%w: workspace-persistent approvals are disabled for automation sessions", ErrInvalidTurnInput)
+	}
+	wsPath := strings.TrimSpace(sess.WorkspacePath)
+	if wsPath == "" {
+		return "", fmt.Errorf("%w: workspace_path is required to persist a workspace allow rule", ErrInvalidTurnInput)
+	}
+	return wsPath, nil
+}
+
+func (m *Manager) persistApprovedRules(ctx context.Context, approvalID, sessionID, wsPersistPath, toolName, pattern, level string) {
+	if addErr := m.store.AddSessionAllowRule(ctx, store.SessionAllowRule{
+		SessionID:  sessionID,
+		ToolName:   toolName,
+		Pattern:    pattern,
+		ScopeLevel: level,
+	}); addErr != nil {
+		m.logger.Warn("failed to persist session_allow_rule", "approval_id", approvalID, "error", addErr)
+	}
+	if wsPersistPath == "" {
+		return
+	}
+	if addErr := m.store.AddWorkspaceAllowRule(ctx, store.WorkspaceAllowRule{
+		WorkspacePath: wsPersistPath,
+		ToolName:      toolName,
+		Pattern:       pattern,
+		ScopeLevel:    level,
+	}); addErr != nil {
+		m.logger.Warn("failed to persist workspace_allow_rule", "approval_id", approvalID, "error", addErr)
+	}
 }
 
 // mapResolveStoreError wraps the store expiry sentinel into the loop-level

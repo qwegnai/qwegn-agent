@@ -362,6 +362,7 @@ func (s *Store) applyPendingMigrationsTx(ctx context.Context, tx *sql.Tx, versio
 		{8, applySchemaV9Tx},
 		{9, applySchemaV10Tx},
 		{10, applySchemaV11Tx},
+		{11, applySchemaV12Tx},
 	}
 	for _, st := range steps {
 		if version == st.from {
@@ -739,6 +740,31 @@ func applySchemaV11Tx(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 11"); err != nil {
+		return fmt.Errorf("store: set user_version: %w", err)
+	}
+	return nil
+}
+
+// schemaV12DDL adds workspace_allow_rules for explicit, revocable repo-scoped
+// approval grants bound to a canonical workspace_path.
+const schemaV12DDL = `
+CREATE TABLE IF NOT EXISTS workspace_allow_rules (
+  id             TEXT PRIMARY KEY,
+  workspace_path TEXT NOT NULL,
+  tool_name      TEXT NOT NULL,
+  pattern        TEXT NOT NULL,
+  scope_level    TEXT NOT NULL DEFAULT 'exact' CHECK (scope_level IN ('exact','subcommand')),
+  created_at     INTEGER NOT NULL,
+  UNIQUE(workspace_path, tool_name, pattern)
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_allow_rules_ws ON workspace_allow_rules(workspace_path, created_at ASC);
+`
+
+func applySchemaV12Tx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV12DDL); err != nil {
+		return fmt.Errorf("store: apply v12 schema: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 12"); err != nil {
 		return fmt.Errorf("store: set user_version: %w", err)
 	}
 	return nil
