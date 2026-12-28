@@ -204,7 +204,9 @@ func (s *Store) ListSessionApprovals(ctx context.Context, sessionID string) ([]A
 	return out, nil
 }
 
-// AddSessionAllowRule inserts a session-scoped allow rule, ignoring exact duplicates.
+// AddSessionAllowRule inserts a session-scoped allow rule. On duplicate
+// (session_id, tool_name, pattern), an exact rule is upgraded to subcommand
+// while an existing subcommand rule is never downgraded back to exact.
 func (s *Store) AddSessionAllowRule(ctx context.Context, rule SessionAllowRule) error {
 	if rule.ID == "" {
 		rule.ID = NewID()
@@ -213,8 +215,13 @@ func (s *Store) AddSessionAllowRule(ctx context.Context, rule SessionAllowRule) 
 		rule.CreatedAt = s.nowFn().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-INSERT OR IGNORE INTO session_allow_rules (id, session_id, tool_name, pattern, scope_level, created_at)
-VALUES (?, ?, ?, ?, ?, ?)`,
+INSERT INTO session_allow_rules (id, session_id, tool_name, pattern, scope_level, created_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(session_id, tool_name, pattern) DO UPDATE SET
+  scope_level = CASE
+    WHEN excluded.scope_level = 'subcommand' THEN 'subcommand'
+    ELSE session_allow_rules.scope_level
+  END`,
 		rule.ID, rule.SessionID, rule.ToolName, rule.Pattern,
 		normalizeScopeLevel(rule.ScopeLevel), rule.CreatedAt.UnixMilli(),
 	)

@@ -225,6 +225,7 @@ func (e *Evaluator) classifyBatchShell(state *batchEvalState, idx int, mode conf
 	// commands skip it entirely.
 	if res, ok := fullAccessShellDecision(req, parsed, fullAccess, diskBlocked, explicitAsk); ok {
 		res.ConcurrencySafe = concurrencySafe
+		attachApprovalScopes(&res, parsed)
 		state.results[idx] = res
 		return nil
 	}
@@ -343,6 +344,7 @@ func (e *Evaluator) finalizePendingShell(p pendingShellEval, guardRes EvalResult
 		markFullAccessHostEnv(&res, p.mode == config.ModeFullAccess, p.diskBlocked)
 	}
 	res.ConcurrencySafe = p.concurrencySafe
+	attachApprovalScopes(&res, p.parsed)
 	return res
 }
 

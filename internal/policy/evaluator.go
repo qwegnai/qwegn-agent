@@ -918,6 +918,26 @@ func fullAccessShellDecision(req EvalRequest, parsed ParsedShell, fullAccess, di
 	if !fullAccess || diskBlocked || explicitAsk != "" {
 		return EvalResult{}, false
 	}
+	if parsed.Simple {
+		if hit := matchSimpleAllow(req.SessionAllowRules, parsed.Canonical); hit != "" {
+			return EvalResult{
+				Decision:          DecisionAllow,
+				Reason:            fmt.Sprintf("matched session allow rule %q; allowed outside Seatbelt under Full Access mode", hit),
+				AllowHostExec:     true,
+				FullAccessHostEnv: true,
+				GuardVerdict:      "skipped",
+			}, true
+		}
+		if hit := MatchSubcommandAllow(req.SessionAllowSubcommands, parsed); hit != "" {
+			return EvalResult{
+				Decision:          DecisionAllow,
+				Reason:            fmt.Sprintf("matched session subcommand allow rule %q; allowed outside Seatbelt under Full Access mode", hit),
+				AllowHostExec:     true,
+				FullAccessHostEnv: true,
+				GuardVerdict:      "skipped",
+			}, true
+		}
+	}
 	if hit := matchAutopilotHighRiskShell(req.Command, parsed); hit != "" {
 		return fullAccessAskResult(parsed, fmt.Sprintf("Full Access still requires approval for destructive or irreversible commands (%s)", hit)), true
 	}

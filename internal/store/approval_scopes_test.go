@@ -146,3 +146,49 @@ PRAGMA user_version = 10;`)
 		t.Fatalf("rules after post-migration insert = %+v, want 2", rules)
 	}
 }
+
+func TestAddSessionAllowRuleUpgradesExactToSubcommandOnly(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	st, err := store.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sess, err := st.CreateSession(t.Context(), store.Session{Title: "upgrade", ApprovalMode: config.ModeAsk})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := st.AddSessionAllowRule(t.Context(), store.SessionAllowRule{
+		SessionID: sess.ID, ToolName: "run_shell", Pattern: "git push", ScopeLevel: store.ScopeExact,
+	}); err != nil {
+		t.Fatalf("AddSessionAllowRule exact: %v", err)
+	}
+	if err := st.AddSessionAllowRule(t.Context(), store.SessionAllowRule{
+		SessionID: sess.ID, ToolName: "run_shell", Pattern: "git push", ScopeLevel: store.ScopeSubcommand,
+	}); err != nil {
+		t.Fatalf("AddSessionAllowRule subcommand upgrade: %v", err)
+	}
+	rules, err := st.ListSessionAllowRules(t.Context(), sess.ID)
+	if err != nil {
+		t.Fatalf("ListSessionAllowRules after upgrade: %v", err)
+	}
+	if len(rules) != 1 || rules[0].ScopeLevel != store.ScopeSubcommand {
+		t.Fatalf("rules after upgrade = %+v, want single subcommand rule", rules)
+	}
+
+	if err := st.AddSessionAllowRule(t.Context(), store.SessionAllowRule{
+		SessionID: sess.ID, ToolName: "run_shell", Pattern: "git push", ScopeLevel: store.ScopeExact,
+	}); err != nil {
+		t.Fatalf("AddSessionAllowRule exact re-insert: %v", err)
+	}
+	rules, err = st.ListSessionAllowRules(t.Context(), sess.ID)
+	if err != nil {
+		t.Fatalf("ListSessionAllowRules after re-insert: %v", err)
+	}
+	if len(rules) != 1 || rules[0].ScopeLevel != store.ScopeSubcommand {
+		t.Fatalf("subcommand rule was downgraded: %+v", rules)
+	}
+}
