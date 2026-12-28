@@ -76,12 +76,42 @@ Full Access applies to `run_shell` only and forces Host scope
 `Evaluate` and `EvaluateBatch` share `fullAccessShellDecision`, so single and
 parallel tool batches behave identically.
 
+### 2.2b External MCP evaluation (inner-tool identity + Full Access parity)
+
+`call_mcp_tool` envelopes carry `server_name`/`tool_name`; the evaluator resolves
+that identity (`mcpCallIdentity` over `unwrapMCPServerAndToolName`,
+`internal/policy/automation.go`) before any screening, and the same resolution
+feeds `unwrapMCPToolName` for classification:
+
+1. **Read-only inner tools skip the host rail.** When the resolved inner tool
+   name classifies read-only under `ClassifyMCPToolReadOnly` (curated token
+   lists; unknown names fail closed), the call is allowed directly in every
+   attended mode — no Decision Model call, no approval card, no false denials.
+   Unattended runs apply the same classification: only *mutating* inner tools
+   require explicit `call_mcp_tool:<server>/<tool>` grants (spec 07 §5).
+2. **Full Access parity.** When the session mode is `full-access` with
+   `locked.allow_full_access=true` and `locked.allow_unsandboxed_exec=true`,
+   mutating inner tools skip the per-call Decision rail and run immediately,
+   mirroring `fullAccessShellDecision`. Inner tool names matching the
+   destructive-verb sniff (`matchHighRiskMCPTollName`: delete/kill/push/deploy/
+   publish/send/exec/replay/… fragments) stop on a session-approvable card
+   (`fullAccessMCPAskResult`, pattern `call_mcp_tool:<server>/<tool>`,
+   `HostApprovalRequired: true`); the sniff never calls the Decision sidecar.
+3. **Screening state carries the resolved identity.** `action_kind=mcp_tool`
+   state sets `tool_name` to `server/tool` (spec 04 §5 contract) plus explicit
+   `server` and `tool` keys, so deny reasons and approval cards name the real
+   tool instead of the opaque `call_mcp_tool` wrapper.
+
 ### 2.3 Invariants
 
 * Hard red-lines and disk policy are never bypassed by Full Access.
 * Destructive/irreversible commands always stop for explicit approval.
-* File tools, external MCP calls, web tools, and vault operations keep Host Mode
-  screening (specs 04/05) — Full Access relaxes shell execution only.
+* File tools, web tools, and vault operations keep Host Mode screening
+  (specs 04/05). External MCP calls gain Full Access parity (§2.2b): read-only
+  inner tools skip the host rail in every mode, and mutating inner tools skip
+  the per-call Decision rail under Full Access — hard red-lines, ask rules,
+  the destructive-verb sniff, and RerankScreen output quarantine are never
+  relaxed.
 * The Decision Model remains the gate for everything Full Access does not cover;
   degraded-sidecar fail-closed behavior is unchanged elsewhere.
 
@@ -110,6 +140,12 @@ parallel tool batches behave identically.
 * `internal/policy/subcommand_risk_test.go`: curated subcommand classification for
   gh/kubectl/helm/terraform/launchctl/rsync (read-only vs destructive vs unknown)
   and sniff integration via `matchAutopilotHighRiskShell`.
+* `internal/policy/mcp_parity_test.go`: bridge-envelope identity resolution
+  variants, read-only inner-tool rail skip (zero Decision calls), mutating
+  inner-tool rail screening with resolved `server/tool` state, Full Access MCP
+  parity (non-destructive allow, destructive-verb session-approvable Ask,
+  unlocked/host-lock fail-closed to the rail), unattended read-only allow vs
+  mutating deny-without-grant.
 * `internal/config`: `ValidateErgonomic` full-access gating (locked/unlocked),
   `PatchErgonomic` gates `default_approval_mode=full-access` on the unlocked key
   (disk or same-patch atomic unlock), and the `allow_full_access` toggle

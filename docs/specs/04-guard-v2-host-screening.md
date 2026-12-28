@@ -164,6 +164,11 @@ kinds the state text is built from the structured fields (`Target:`, `Workspace:
 `Diff:`) instead of `Command:`. Because the rubric prefix is a constant, the Sidecar's KV cache
 hits on every call of the same kind.
 
+External MCP calls whose resolved inner tool name (`server_name`/`tool_name` envelope keys or the
+bare `server/tool` ToolName form) classifies read-only under `ClassifyMCPToolReadOnly` never
+reach this screening: the agent allows them directly (spec 06 §2.2b). Screened `mcp_tool` state
+always carries the resolved identity in `tool_name` (`server/tool`).
+
 ## 6. Agent-Side Integration (`qwg-agent`)
 
 No new packages, no DAG changes (`scripts/check_dag.sh` stays green: only `internal/engine`

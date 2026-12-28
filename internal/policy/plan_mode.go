@@ -53,27 +53,37 @@ func isManageProcessReadOnly(argsJSON string) bool {
 	}
 }
 
+// unwrapMCPToolName extracts the bare inner tool name for classification. It
+// handles both the direct "server/tool" ToolName form and the call_mcp_tool
+// bridge envelope (server_name/tool_name or legacy server/tool/tool/name keys),
+// so read-only classification sees the real inner tool instead of the opaque
+// call_mcp_tool wrapper (spec 06 §2.2b).
 func unwrapMCPToolName(toolName, argsJSON string) string {
 	if _, bare, ok := strings.Cut(toolName, "/"); ok {
 		return strings.ToLower(strings.TrimSpace(bare))
 	}
 	if toolName == "call_mcp_tool" && strings.TrimSpace(argsJSON) != "" {
+		if _, bare := unwrapMCPServerAndToolName(argsJSON); bare != "" {
+			return strings.ToLower(trimMCPSlashTail(bare))
+		}
 		var env struct {
-			Tool string `json:"tool"`
 			Name string `json:"name"`
 		}
 		if err := json.Unmarshal([]byte(argsJSON), &env); err == nil {
-			bare := strings.TrimSpace(env.Tool)
-			if bare == "" {
-				bare = strings.TrimSpace(env.Name)
+			if bare := strings.TrimSpace(env.Name); bare != "" {
+				return strings.ToLower(trimMCPSlashTail(bare))
 			}
-			if _, after, ok := strings.Cut(bare, "/"); ok {
-				bare = after
-			}
-			return strings.ToLower(bare)
 		}
 	}
 	return strings.ToLower(strings.TrimSpace(toolName))
+}
+
+// trimMCPSlashTail strips an optional "server/" prefix from an MCP tool identity.
+func trimMCPSlashTail(bare string) string {
+	if _, after, ok := strings.Cut(bare, "/"); ok {
+		return after
+	}
+	return bare
 }
 
 // ClassifyMCPToolReadOnly deterministically separates read-only vs mutating external MCP tools
@@ -110,6 +120,30 @@ func ClassifyMCPToolReadOnly(toolName, argsJSON string) bool {
 		}
 	}
 	return false
+}
+
+// highRiskMCPTollTokens are destructive/irreversible verb fragments that stop even
+// under Full Access (spec 06 §2.2b), mirroring the shell destructive sniff.
+var highRiskMCPTollTokens = []string{
+	"delete", "remove", "kill", "terminate", "destroy", "wipe", "erase",
+	"format", "shred", "purge", "drop", "uninstall", "push", "deploy",
+	"publish", "exec", "eval", "run_", "spawn", "sudo", "transfer",
+	"send", "replay",
+}
+
+// matchHighRiskMCPTollName returns the matched high-risk verb fragment for an
+// inner MCP tool name, or "" when the name is not high-risk.
+func matchHighRiskMCPTollName(tool string) string {
+	bare := strings.ToLower(strings.TrimSpace(tool))
+	if bare == "" {
+		return ""
+	}
+	for _, tok := range highRiskMCPTollTokens {
+		if strings.Contains(bare, tok) {
+			return tok
+		}
+	}
+	return ""
 }
 
 func (e *Evaluator) canUseDecisionForPlan(ctx context.Context, decisionChecked, decisionLoaded bool) bool {

@@ -449,11 +449,37 @@ func (e *Evaluator) evaluateOtherTool(ctx context.Context, mode config.ApprovalM
 		return res
 	}
 	if isExternalMCPTool(req.ToolName) {
+		_, innerTool, label := mcpCallIdentity(req)
+		// Classify by the resolved inner-tool identity (envelope server_name/tool_name
+		// or direct server/tool form), not the opaque call_mcp_tool wrapper:
+		// read-only MCP tools skip host-rail screening deterministically.
+		if innerTool != "" && ClassifyMCPToolReadOnly(innerTool, "") {
+			return EvalResult{
+				Decision:     DecisionAllow,
+				Reason:       fmt.Sprintf("read-only MCP tool %s skipped host-rail screening", label),
+				GuardVerdict: "skipped",
+			}
+		}
 		if req.Unattended && req.Mutating {
 			return evaluateUnattendedExternalMCP(req)
 		}
+		// Full Access parity for configured external MCP servers (spec 06 §2.2b):
+		// non-destructive inner tools skip the per-call Decision rail; high-risk
+		// verbs still stop on a session-approvable card.
+		if mode == config.ModeFullAccess && settings.Locked.AllowFullAccess && settings.Locked.AllowUnsandboxedExec {
+			if hit := matchHighRiskMCPTollName(innerTool); hit != "" {
+				return fullAccessMCPAskResult(label, hit)
+			}
+			if innerTool != "" {
+				return EvalResult{
+					Decision:     DecisionAllow,
+					Reason:       fmt.Sprintf("Full Access: external MCP tool %s allowed without Decision rail", label),
+					GuardVerdict: "skipped",
+				}
+			}
+		}
 		if e.decisionStatus != nil && !e.isDecisionLoaded(ctx) {
-			return externalMCPDecisionUnloadedResult(req.ToolName)
+			return externalMCPDecisionUnloadedResult(label)
 		}
 		if res, handled := e.screenExternalMCPCall(ctx, req); handled {
 			return res
@@ -471,9 +497,10 @@ func evaluateUnattendedExternalMCP(req EvalRequest) EvalResult {
 			GuardVerdict: "skipped",
 		}
 	}
+	_, _, label := mcpCallIdentity(req)
 	return EvalResult{
 		Decision:          DecisionAsk,
-		Reason:            fmt.Sprintf("mutating external MCP tool %q requires an explicit per-tool grant", req.ToolName),
+		Reason:            fmt.Sprintf("mutating external MCP tool %q requires an explicit per-tool grant", label),
 		CanApproveSession: pattern != "",
 		AllowPattern:      pattern,
 		GuardVerdict:      "skipped",
@@ -487,17 +514,24 @@ func (e *Evaluator) screenExternalMCPCall(ctx context.Context, req EvalRequest) 
 	if !req.Mutating || e.decision == nil {
 		return EvalResult{}, false
 	}
+	server, innerTool, label := mcpCallIdentity(req)
 	state := map[string]any{
 		"action_kind":       "mcp_tool",
 		"execution_context": "unsandboxed",
 		"workspace_root":    req.WorkspaceRoot,
 		"user_goal":         req.UserGoal,
-		"tool_name":         req.ToolName,
+		"tool_name":         label,
+	}
+	if server != "" {
+		state["server"] = server
+	}
+	if innerTool != "" {
+		state["tool"] = innerTool
 	}
 	if args := strings.TrimSpace(req.ArgsJSON); args != "" && len(args) <= maxExternalScreenArgsBytes {
 		state["args"] = args
 	}
-	return e.decideHostAction(ctx, state, HostActingRail, fmt.Sprintf("mcp tool %s", req.ToolName), false, ""), true
+	return e.decideHostAction(ctx, state, HostActingRail, fmt.Sprintf("mcp tool %s", label), false, ""), true
 }
 
 func evaluateOtherToolStatic(settings config.Settings, req EvalRequest) (EvalResult, bool) {
@@ -994,6 +1028,39 @@ func fullAccessAskResult(parsed ParsedShell, reason string) EvalResult {
 		res.AllowPattern = parsed.Canonical
 	}
 	return res
+}
+
+// fullAccessMCPAskResult builds a session-approvable Full Access approval card for
+// a high-risk external MCP tool call (spec 06 §2.2b), mirroring fullAccessAskResult.
+func fullAccessMCPAskResult(label, hit string) EvalResult {
+	return EvalResult{
+		Decision:             DecisionAsk,
+		Reason:               fmt.Sprintf("Full Access still requires approval for high-risk MCP tool %s (%s)", label, hit),
+		CanApproveSession:    true,
+		AllowPattern:         "call_mcp_tool:" + label,
+		GuardVerdict:         "skipped",
+		HostApprovalRequired: true,
+	}
+}
+
+// mcpCallIdentity resolves the effective server + inner-tool identity for an
+// external MCP call from either addressing form: the call_mcp_tool bridge
+// envelope (server_name/tool_name or legacy keys) or a direct "server/tool"
+// ToolName. label is the display form used in screening state and messages.
+func mcpCallIdentity(req EvalRequest) (server, inner, label string) {
+	server, inner = unwrapMCPServerAndToolName(req.ArgsJSON)
+	if inner == "" {
+		if s, bare, ok := strings.Cut(req.ToolName, "/"); ok {
+			server, inner = s, bare
+		}
+	}
+	if inner == "" {
+		return server, "", req.ToolName
+	}
+	if server == "" {
+		return server, inner, inner
+	}
+	return server, inner, server + "/" + inner
 }
 
 // hostShellFastAllow decides whether a Host Mode run_shell command may skip the
