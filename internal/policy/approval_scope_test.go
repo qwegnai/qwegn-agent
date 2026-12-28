@@ -73,15 +73,21 @@ func TestMatchSubcommandAllow(t *testing.T) {
 func TestEvaluatorAskModeSubcommandScopes(t *testing.T) {
 	t.Parallel()
 
-	g := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.9}}
-	eval, err := NewEvaluator(stubSettings{s: config.DefaultSettings("/tmp/settings.json")}, g)
-	if err != nil {
-		t.Fatalf("NewEvaluator: %v", err)
+	// newEval builds an isolated Evaluator + stubGuard per subtest: sharing one
+	// guard across parallel subtests races on stubGuard.calls/lastReq.
+	newEval := func(t *testing.T) (*Evaluator, *stubGuard) {
+		t.Helper()
+		g := &stubGuard{resp: engine.GuardResponse{Decision: "confirm", Confidence: 0.9}}
+		eval, err := NewEvaluator(stubSettings{s: config.DefaultSettings("/tmp/settings.json")}, g)
+		if err != nil {
+			t.Fatalf("NewEvaluator: %v", err)
+		}
+		return eval, g
 	}
 
 	t.Run("subcommand allow rule permits sibling invocation", func(t *testing.T) {
 		t.Parallel()
-		g.calls = 0
+		eval, g := newEval(t)
 		res, err := eval.Evaluate(t.Context(), EvalRequest{
 			Mode:                    config.ModeAsk,
 			ToolName:                "run_shell",
@@ -99,6 +105,7 @@ func TestEvaluatorAskModeSubcommandScopes(t *testing.T) {
 
 	t.Run("ask card exposes exact and subcommand scopes", func(t *testing.T) {
 		t.Parallel()
+		eval, _ := newEval(t)
 		res, err := eval.Evaluate(t.Context(), EvalRequest{
 			Mode:     config.ModeAsk,
 			ToolName: "run_shell",
@@ -119,19 +126,23 @@ func TestEvaluatorAskModeSubcommandScopes(t *testing.T) {
 		}
 	})
 
-	t.Run("compound command exposes only exact scope when approvable", func(t *testing.T) {
+	t.Run("compound command with mutating part gets no scopes", func(t *testing.T) {
 		t.Parallel()
+		eval, _ := newEval(t)
 		res, err := eval.Evaluate(t.Context(), EvalRequest{
 			Mode:     config.ModeAsk,
 			ToolName: "run_shell",
 			Mutating: true,
-			Command:  "git status && git diff --stat",
+			Command:  "git status && git push origin main",
 		})
 		if err != nil {
 			t.Fatalf("Evaluate: %v", err)
 		}
-		if res.Decision == DecisionAsk && len(res.ApprovalScopes) > 1 {
-			t.Fatalf("compound command must not offer subcommand scope, got %+v", res.ApprovalScopes)
+		if res.Decision != DecisionAsk {
+			t.Fatalf("mutating compound command got %+v, want ask", res)
+		}
+		if len(res.ApprovalScopes) != 0 {
+			t.Fatalf("compound command must not offer session scopes, got %+v", res.ApprovalScopes)
 		}
 	})
 }
