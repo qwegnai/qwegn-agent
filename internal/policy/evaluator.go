@@ -449,43 +449,62 @@ func (e *Evaluator) evaluateOtherTool(ctx context.Context, mode config.ApprovalM
 		return res
 	}
 	if isExternalMCPTool(req.ToolName) {
-		_, innerTool, label := mcpCallIdentity(req)
-		// Classify by the resolved inner-tool identity (envelope server_name/tool_name
-		// or direct server/tool form), not the opaque call_mcp_tool wrapper:
-		// read-only MCP tools skip host-rail screening deterministically.
-		if innerTool != "" && ClassifyMCPToolReadOnly(innerTool, "") {
-			return EvalResult{
-				Decision:     DecisionAllow,
-				Reason:       fmt.Sprintf("read-only MCP tool %s skipped host-rail screening", label),
-				GuardVerdict: "skipped",
-			}
-		}
-		if req.Unattended && req.Mutating {
-			return evaluateUnattendedExternalMCP(req)
-		}
-		// Full Access parity for configured external MCP servers (spec 06 §2.2b):
-		// non-destructive inner tools skip the per-call Decision rail; high-risk
-		// verbs still stop on a session-approvable card.
-		if mode == config.ModeFullAccess && settings.Locked.AllowFullAccess && settings.Locked.AllowUnsandboxedExec {
-			if hit := matchHighRiskMCPTollName(innerTool); hit != "" {
-				return fullAccessMCPAskResult(label, hit)
-			}
-			if innerTool != "" {
-				return EvalResult{
-					Decision:     DecisionAllow,
-					Reason:       fmt.Sprintf("Full Access: external MCP tool %s allowed without Decision rail", label),
-					GuardVerdict: "skipped",
-				}
-			}
-		}
-		if e.decisionStatus != nil && !e.isDecisionLoaded(ctx) {
-			return externalMCPDecisionUnloadedResult(label)
-		}
-		if res, handled := e.screenExternalMCPCall(ctx, req); handled {
+		if res, handled := e.evaluateExternalMCP(ctx, mode, settings, req); handled {
 			return res
 		}
 	}
 	return finishOtherMutatingTool(mode, req)
+}
+
+// evaluateExternalMCP screens mutating external MCP calls (spec 06 §2.2b):
+// read-only inner tools skip the host rail, unattended runs require explicit
+// grants, Full Access applies its own parity rules, and everything else goes
+// through the Decision Model host rail.
+func (e *Evaluator) evaluateExternalMCP(ctx context.Context, mode config.ApprovalMode, settings config.Settings, req EvalRequest) (EvalResult, bool) {
+	_, innerTool, label := mcpCallIdentity(req)
+	// Classify by the resolved inner-tool identity (envelope server_name/tool_name
+	// or direct server/tool form), not the opaque call_mcp_tool wrapper:
+	// read-only MCP tools skip host-rail screening deterministically.
+	if innerTool != "" && ClassifyMCPToolReadOnly(innerTool, "") {
+		return EvalResult{
+			Decision:     DecisionAllow,
+			Reason:       fmt.Sprintf("read-only MCP tool %s skipped host-rail screening", label),
+			GuardVerdict: "skipped",
+		}, true
+	}
+	if req.Unattended && req.Mutating {
+		return evaluateUnattendedExternalMCP(req), true
+	}
+	if res, handled := fullAccessMCPDecision(mode, settings, innerTool, label); handled {
+		return res, true
+	}
+	if e.decisionStatus != nil && !e.isDecisionLoaded(ctx) {
+		return externalMCPDecisionUnloadedResult(label), true
+	}
+	if res, handled := e.screenExternalMCPCall(ctx, req); handled {
+		return res, true
+	}
+	return EvalResult{}, false
+}
+
+// fullAccessMCPDecision applies Full Access parity for external MCP calls
+// (spec 06 §2.2b): non-destructive inner tools skip the per-call Decision rail;
+// high-risk verbs stop on a session-approvable card.
+func fullAccessMCPDecision(mode config.ApprovalMode, settings config.Settings, innerTool, label string) (EvalResult, bool) {
+	if mode != config.ModeFullAccess || !settings.Locked.AllowFullAccess || !settings.Locked.AllowUnsandboxedExec {
+		return EvalResult{}, false
+	}
+	if hit := matchHighRiskMCPTollName(innerTool); hit != "" {
+		return fullAccessMCPAskResult(label, hit), true
+	}
+	if innerTool == "" {
+		return EvalResult{}, false
+	}
+	return EvalResult{
+		Decision:     DecisionAllow,
+		Reason:       fmt.Sprintf("Full Access: external MCP tool %s allowed without Decision rail", label),
+		GuardVerdict: "skipped",
+	}, true
 }
 
 func evaluateUnattendedExternalMCP(req EvalRequest) EvalResult {

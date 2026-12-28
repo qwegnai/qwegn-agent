@@ -122,21 +122,19 @@ func ClassifyMCPToolReadOnly(toolName, argsJSON string) bool {
 	return false
 }
 
-// highRiskMCPTollTokens are destructive/irreversible verb fragments that stop even
-// under Full Access (spec 06 §2.2b), mirroring the shell destructive sniff.
-var highRiskMCPTollTokens = []string{
-	"delete", "remove", "kill", "terminate", "destroy", "wipe", "erase",
-	"format", "shred", "purge", "drop", "uninstall", "push", "deploy",
-	"publish", "exec", "eval", "run_", "spawn", "sudo", "transfer",
-	"send", "replay",
-}
-
 // matchHighRiskMCPTollName returns the matched high-risk verb fragment for an
-// inner MCP tool name, or "" when the name is not high-risk.
+// inner MCP tool name, or "" when the name is not high-risk. The fragment list
+// mirrors the shell destructive sniff (spec 06 §2.2b).
 func matchHighRiskMCPTollName(tool string) string {
 	bare := strings.ToLower(strings.TrimSpace(tool))
 	if bare == "" {
 		return ""
+	}
+	highRiskMCPTollTokens := []string{
+		"delete", "remove", "kill", "terminate", "destroy", "wipe", "erase",
+		"format", "shred", "purge", "drop", "uninstall", "push", "deploy",
+		"publish", "exec", "eval", "run_", "spawn", "sudo", "transfer",
+		"send", "replay",
 	}
 	for _, tok := range highRiskMCPTollTokens {
 		if strings.Contains(bare, tok) {
