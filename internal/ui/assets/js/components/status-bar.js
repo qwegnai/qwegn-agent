@@ -4,7 +4,7 @@
  * post-mount reconnect/429 quota recovery, and Plain Chat switch.
  */
 
-import { h } from "../dom.js";
+import { h, iconSvg } from "../dom.js";
 import { announce, bindInterestTriggers } from "../platform.js";
 
 const CONNECTION_META = {
@@ -51,7 +51,7 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
     popover: "hint",
     role: "tooltip",
     className: "agent-tooltip",
-    text: "Decision sidecar not loaded; sandbox-auto falls back to ask for shell commands.",
+    text: "Decision Model is not loaded. Sandbox Auto falls back to Ask for shell commands.",
   });
 
   const sidecarWarnBtn = h(
@@ -65,8 +65,9 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
       popovertargetaction: "show",
       "aria-expanded": "false",
     },
-    h("span", { "aria-hidden": "true", text: "⚠" }),
-    " Sidecar Off · Ask Fallback"
+    h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("alert")),
+    h("span", { text: "Decision Model Off" }),
+    h("span", { className: "agent-warn-pill-sub", text: "Ask fallback" })
   );
 
   const loadSidecarBtn = h("button", {
@@ -107,17 +108,11 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
   );
   modeSelect.title = "Session approval mode. Full Access requires locked.allow_full_access=true in ~/.qwg/agent/settings.json (disk opt-in).";
 
-  const autoDiskBadge = h(
-    "span",
-    { id: "agent-auto-disk-badge", className: "knob-pill mono", hidden: true },
-    h("span", { "aria-hidden": "true", text: "🔒" }),
-    " auto (disk)"
-  );
-
   const autoBadgeEl = h("span", {
     id: "agent-status-auto-badge",
     className: "agent-auto-badge",
     dataset: { tone: "muted" },
+    "aria-hidden": "true",
     hidden: true,
     text: "0",
   });
@@ -184,7 +179,6 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
       "div",
       { className: "agent-status-controls" },
       h("span", { className: "agent-mode-control" }, h("label", { for: "agent-mode-select", className: "agent-field-label", text: "Mode" }), modeSelect),
-      autoDiskBadge,
       automationsBtn,
       settingsBtn,
       switchPlainBtn
@@ -267,7 +261,7 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
       sidecarTipEl.textContent =
         state.sidecarWarning?.message ||
         sidecar?.reason ||
-        "Decision sidecar not loaded; sandbox-auto falls back to ask for shell commands.";
+        "Decision Model is not loaded. Sandbox Auto falls back to Ask for shell commands.";
     }
 
     const session = state.activeSession;
@@ -278,13 +272,18 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
     modeSelect.value = mode === "full-access" && !fullAccessAllowed ? "ask" : mode;
     const isBusy = state.modeUpdating || !session;
     modeSelect.disabled = isBusy;
-    autoDiskBadge.hidden = mode !== "auto";
 
     const enabledAutos = Array.from((state.automationsById || new Map()).values()).filter((a) => a.enabled).length;
     const activeAutoRuns = state.automationSummary?.active_runs || 0;
-    autoBadgeEl.textContent = activeAutoRuns > 0 ? `${enabledAutos}·${activeAutoRuns}▶` : String(enabledAutos);
+    autoBadgeEl.textContent = activeAutoRuns > 0 ? `${enabledAutos} / ${activeAutoRuns} active` : String(enabledAutos);
     autoBadgeEl.dataset.tone = activeAutoRuns > 0 || enabledAutos > 0 ? "ok" : "muted";
     autoBadgeEl.hidden = !state.sidebarCollapsed;
+    automationsBtn.setAttribute(
+      "aria-label",
+      state.sidebarCollapsed
+        ? `Automations (${enabledAutos} enabled${activeAutoRuns > 0 ? `, ${activeAutoRuns} running` : ""})`
+        : "Automations"
+    );
   }
 
   function destroy() {

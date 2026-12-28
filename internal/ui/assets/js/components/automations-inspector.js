@@ -3,7 +3,9 @@
  * harvested two-tier grants, and recent runs -> ordered 4-step pipeline.
  */
 
-import { h, replaceContent } from "../dom.js";
+import { h, iconSvg, replaceContent } from "../dom.js";
+
+const TRIGGER_LABELS = { interval: "Interval", cron: "Schedule", fs_watch: "File watch", webhook: "Webhook", oneshot: "One-shot" };
 
 const STEP_LABELS = {
   git_checkpoint: "1. Git Checkpoint",
@@ -121,7 +123,7 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
     h(
       "div",
       { className: "agent-auto-insp-nav" },
-      h("button", { type: "button", className: "btn btn-sm", text: "← Back", on: { click: () => onBack?.() } }),
+      h("button", { type: "button", className: "btn btn-sm", on: { click: () => onBack?.() } }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("chevron-left")), "Back"),
       h("div", { className: "agent-row-actions" }, editBtn, deleteBtn)
     ),
     h("div", { className: "agent-auto-insp-actions" }, dryRunBtn, runNowBtn, enableBtn),
@@ -133,15 +135,27 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
   );
 
   async function load(id) {
-    // Always clear previous run's pipeline view so steps never bleed across automations.
+    // Always clear previous automation & pipeline state so nothing bleeds across selections.
+    current = null;
+    detailData = null;
+    pauseBanner.hidden = true;
     pipelineBody.replaceChildren();
     pipelineNote.hidden = true;
+    replaceContent(headerMeta, [h("span", { className: "agent-auto-menu-sub", text: "Loading automation…" })]);
+    triggerBody.replaceChildren();
+    grantsBody.replaceChildren();
+    runsBody.replaceChildren();
     try {
       detailData = await api.getAutomation(id);
       current = detailData?.automation || null;
       render();
     } catch (err) {
-      bridge?.showToast?.(err?.message || "Failed to load automation.", true);
+      const msg = err?.message || "Failed to load automation.";
+      replaceContent(headerMeta, [
+        h("p", { className: "agent-auto-error-box", role: "alert", text: msg }),
+        h("button", { type: "button", className: "btn btn-sm", text: "Retry", on: { click: () => { void load(id); } } }),
+      ]);
+      bridge?.showToast?.(msg, true);
     }
   }
 
@@ -159,7 +173,7 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
     } catch (_) {}
     replaceContent(headerMeta, [
       h("span", { text: "Name" }), h("strong", { text: current.name }),
-      h("span", { text: "Trigger" }), h("span", { className: "mono", text: current.trigger_type }),
+      h("span", { text: "Trigger" }), h("span", { text: TRIGGER_LABELS[current.trigger_type] || current.trigger_type }),
       h("span", { text: "Policy" }), h("span", { className: "mono", text: `${current.policy_mode} (sandbox)` }),
       h("span", { text: "Secrets" }), h("span", { className: "mono", text: boundSecrets.length ? boundSecrets.join(", ") : "(none)" }),
       h("span", { text: "Workspace" }), h("span", { className: "mono agent-auto-path", title: current.workspace_path || "", text: current.workspace_path || "(none)" }),
@@ -222,7 +236,7 @@ export function createAutomationsInspector({ api, bridge, controller, toolDialog
           on: { click: async () => { await api.deleteAutomationGrant(current.id, g.id); await load(current.id); } },
         }));
           const isSecretGrant = String(g.pattern || "").startsWith("secret:") || g.tool_name === "vault_http" || g.tool_name === "run_shell_with_secrets";
-          const statusLabel = isSecretGrant ? `Secret · ${g.status}` : g.status;
+          const statusLabel = isSecretGrant ? `Secret (${g.status})` : g.status;
           return h(
             "div",
             { className: "agent-auto-card" },

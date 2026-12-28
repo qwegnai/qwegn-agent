@@ -69,7 +69,7 @@ export function renderInlineWarning(w, openKeys, onDismiss) {
     bodyNodes.push(h("p", { className: "agent-filtered-note mono", text: "Open the tool card output above to inspect [QUARANTINED] positions." }));
   }
 
-  return h(
+  const detailsEl = h(
     "details",
     {
       className: "agent-inline-warning is-reviewable",
@@ -82,23 +82,23 @@ export function renderInlineWarning(w, openKeys, onDismiss) {
       "summary",
       { className: "agent-warning-summary" },
       h("span", { className: "agent-warning-summary-left" }, h("span", { "aria-hidden": "true", text: "⚠" }), h("span", { text: summaryLabel })),
-      h(
-        "span",
-        { className: "agent-warning-summary-right" },
-        h("span", { className: "agent-warning-review-cue", text: "Review filtered ▸" }),
-        typeof onDismiss === "function"
-          ? h("button", {
-              type: "button",
-              className: "agent-warning-dismiss-btn",
-              title: "Dismiss warning",
-              "aria-label": `Dismiss warning: ${summaryLabel}`,
-              text: "×",
-              on: { click: (ev) => { ev.preventDefault(); ev.stopPropagation(); onDismiss(w); } },
-            })
-          : null
-      )
+      h("span", { className: "agent-warning-review-cue", text: "Review filtered ▸" })
     ),
     h("div", { className: "agent-filtered-panel" }, bodyNodes)
+  );
+  if (typeof onDismiss !== "function") return detailsEl;
+  return h(
+    "div",
+    { className: "agent-warning-review-row" },
+    detailsEl,
+    h("button", {
+      type: "button",
+      className: "agent-warning-dismiss-btn",
+      title: "Dismiss warning",
+      "aria-label": `Dismiss warning: ${summaryLabel}`,
+      text: "×",
+      on: { click: () => onDismiss(w) },
+    })
   );
 }
 

@@ -4,7 +4,7 @@
  * Environment & Runtime, Model & Context, and Policy File & Engine.
  */
 
-import { h, replaceContent } from "../dom.js";
+import { h, iconSvg, replaceContent } from "../dom.js";
 
 const MAX_PROMPT_BYTES = 32768;
 
@@ -12,7 +12,7 @@ const MODE_OPTIONS = [
   ["read-only", "Read-Only"],
   ["ask", "Ask Every Action"],
   ["sandbox-auto", "Sandbox Auto (Default)"],
-  ["full-access", "Full Access (Unsandboxed — disk opt-in only)"],
+  ["full-access", "Full Access (Unsandboxed, disk opt-in only)"],
 ];
 
 const EFFORT_OPTIONS = [
@@ -97,7 +97,7 @@ function formatLockedValue(key, value) {
   return JSON.stringify(value);
 }
 
-export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSubview, onLoadDecisionModel, onDirtyChange, onSandboxBlocked, onRequestFullAccessConfirm }) {
+export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSubview, onLoadDecisionModel, onDirtyChange, onSandboxBlocked, onAnnounce }) {
   const layoutCards = [
     ["agent-layout-kw", "knowledge_work", "Knowledge Work", "Simplified interface for research, writing, and everyday tasks."],
     ["agent-layout-se", "software_engineering", "Software Engineering", "Full interface for coding, developer tools, and managing agents."],
@@ -127,8 +127,8 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
   const autoNoteEl = h(
     "p",
     { id: "agent-settings-auto-note", className: "agent-locked-note mono", hidden: true },
-    h("span", { "aria-hidden": "true", text: "🔒" }),
-    " Active from disk: auto — select a mode below to downgrade."
+    h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("lock")),
+    " Active from disk: auto. Select a mode below to downgrade."
   );
   const modeSelect = h(
     "select",
@@ -151,7 +151,17 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
     text: "Load Decision Model…",
     on: { click: () => onLoadDecisionModel?.() },
   });
-  // Keep action button outside the aria-describedby container so switch descriptions stay concise.
+  const fullAccessCancelBtn = h("button", { id: "agent-full-access-cancel-btn", type: "button", className: "btn btn-sm", text: "Cancel" });
+  const fullAccessConfirmBtn = h("button", { id: "agent-full-access-confirm-btn", type: "button", className: "btn btn-danger btn-sm", text: "Enable Full Access" });
+  const fullAccessConfirmBar = h(
+    "div",
+    { id: "agent-confirm-full-access", className: "agent-sandbox-lock-banner is-caution agent-inline-confirm", role: "region", "aria-label": "Confirm Full Access", hidden: true },
+    h("p", {
+      className: "agent-sandbox-lock-text",
+      text: "This unlocks locked.allow_full_access. Full Access sessions run outside Seatbelt with no Decision Model rails. Destructive commands still ask for approval, and hard red-lines stay enforced.",
+    }),
+    h("div", { className: "agent-row-actions" }, fullAccessCancelBtn, fullAccessConfirmBtn)
+  );
   const sandboxBannerEl = h("div", { id: "agent-sandbox-lock-banner", className: "agent-sandbox-lock-banner" }, sandboxReasonText);
   const sandboxBannerWrap = h("div", { className: "agent-field-row" }, sandboxBannerEl, loadDecisionBtn);
 
@@ -165,9 +175,9 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
   const netCountBadge = h("span", { id: "agent-net-rules-count", className: "agent-count-badge mono", text: "0" });
   const browserCountBadge = h("span", { id: "agent-browser-rules-count", className: "agent-count-badge mono", text: "0" });
 
-  const openToolsBtn = h("button", { id: "agent-open-tools-btn", type: "button", className: "btn btn-sm", text: "Open", on: { click: (ev) => onOpenSubview("tools", ev.currentTarget) } });
-  const openNetBtn = h("button", { id: "agent-open-net-btn", type: "button", className: "btn btn-sm", text: "Open", on: { click: (ev) => onOpenSubview("network", ev.currentTarget) } });
-  const openBrowserBtn = h("button", { id: "agent-open-browser-btn", type: "button", className: "btn btn-sm", text: "Open", on: { click: (ev) => onOpenSubview("browser", ev.currentTarget) } });
+  const openToolsBtn = h("button", { id: "agent-open-tools-btn", type: "button", className: "btn btn-sm", text: "View rules", on: { click: (ev) => onOpenSubview("tools", ev.currentTarget) } });
+  const openNetBtn = h("button", { id: "agent-open-net-btn", type: "button", className: "btn btn-sm", text: "View rules", on: { click: (ev) => onOpenSubview("network", ev.currentTarget) } });
+  const openBrowserBtn = h("button", { id: "agent-open-browser-btn", type: "button", className: "btn btn-sm", text: "View rules", on: { click: (ev) => onOpenSubview("browser", ev.currentTarget) } });
 
   const advancedDetails = h(
     "details",
@@ -184,7 +194,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
 
   const vaultCountBadge = h("span", { id: "agent-vault-count", className: "agent-count-badge mono", text: "0" });
   const vaultStatusPill = h("span", { id: "agent-vault-status-pill", className: "agent-vault-badge", dataset: { tone: "muted" }, text: "Vault" });
-  const manageVaultBtn = h("button", { id: "agent-open-vault-btn", type: "button", className: "btn btn-primary btn-sm", text: "Manage Vault", on: { click: (ev) => onOpenSubview("vault", ev.currentTarget) } });
+  const manageVaultBtn = h("button", { id: "agent-open-vault-btn", type: "button", className: "btn btn-sm", text: "Manage Vault", on: { click: (ev) => onOpenSubview("vault", ev.currentTarget) } });
   const envCountBadge = h("span", { id: "agent-env-count", className: "agent-count-badge mono", text: "0" });
   const envSummaryEl = h("div", { id: "agent-env-summary", className: "agent-env-empty", text: "No plain environment variables saved yet." });
   const addEnvBtn = h("button", { id: "agent-add-env-btn", type: "button", className: "btn btn-sm", text: "+ Add variable", on: { click: (ev) => onOpenSubview("env", ev.currentTarget, { addNew: true }) } });
@@ -197,7 +207,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
     try { window.localStorage?.setItem("qwg.agent.autoCollapseSucceededTools", autoCollapseToolsInput.checked ? "true" : "false"); } catch (_) {}
     window.dispatchEvent(new CustomEvent("qwg:ui-pref"));
   });
-  const webLockedNoteEl = h("p", { id: "agent-settings-web-locked-note", className: "agent-locked-note mono", hidden: true }, h("span", { "aria-hidden": "true", text: "🔒" }), " Locked off on disk via locked.allow_web_tools=false.");
+  const webLockedNoteEl = h("p", { id: "agent-settings-web-locked-note", className: "agent-locked-note mono", hidden: true }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("lock")), " Locked off on disk via locked.allow_web_tools=false.");
   const webProviderSelect = h("select", { id: "agent-set-web-provider", className: "select select-sm" }, WEB_PROVIDER_OPTIONS.map(([v, t]) => h("option", { value: v, text: t })));
   const webTip = createTipPair(
     "agent-web-help-btn",
@@ -244,6 +254,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
       h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("label", { for: "agent-set-approval-mode", className: "agent-setting-row-title", text: "This computer" }), h("span", { className: "agent-setting-row-desc", text: "Default action posture for new local chats." })), modeSelect),
       h("label", { for: "agent-set-sandbox-enabled", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Enforce Seatbelt Sandbox" }), h("span", { className: "agent-setting-row-desc", text: "Default every chat to the sandbox. Turn off to start new chats in Host Mode (outside Seatbelt), always screened by the Decision Model." })), sandboxSwitch),
       h("label", { for: "agent-set-full-access", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Full Access (Unsandboxed)" }), h("span", { id: "agent-full-access-note", className: "agent-setting-row-desc", text: "Disk policy key locked.allow_full_access. Unlocking it allows Full Access sessions to run commands outside Seatbelt with no Decision Model rails. Destructive commands still require approval; red-lines stay enforced." })), fullAccessSwitch),
+      fullAccessConfirmBar,
       h("label", { for: "agent-set-ask-readonly", className: "agent-switch-row" }, h("span", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Auto-Allow Read-Only Commands in Ask Mode" }), h("span", { className: "agent-setting-row-desc", text: "Skip the approval prompt for commands proven read-only by AST analysis (e.g. git status, ls). Red-lines, deny and ask rules, and sensitive paths still require approval." })), askReadonlySwitch),
       sandboxBannerWrap,
       h("div", { className: "agent-setting-row" }, h("div", { className: "agent-setting-row-copy" }, h("label", { for: "agent-set-remote-mode", className: "agent-setting-row-title", text: "Remote" }), h("span", { id: "agent-remote-note", className: "agent-setting-row-desc", text: "Blocked (403 REMOTE_FORBIDDEN); local loopback/UDS only." })), remoteSelect),
@@ -271,7 +282,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
       "fieldset",
       { className: "agent-settings-group agent-locked-fieldset" },
       h("legend", { text: "Policy File & Engine (Disk-Locked)" }),
-      h("div", { className: "agent-locked-head" }, h("span", { className: "knob-pill mono" }, h("span", { "aria-hidden": "true", text: "🔒" }), " Read-Only"), lockedTip.btn, lockedTip.tip),
+      h("div", { className: "agent-locked-head" }, h("span", { className: "knob-pill mono" }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("lock")), " Read-Only"), lockedTip.btn, lockedTip.tip),
       lockedListEl
     ),
   ];
@@ -294,11 +305,24 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
     onDirtyChange();
   });
 
+  fullAccessCancelBtn.addEventListener("click", () => {
+    fullAccessConfirmBar.hidden = true;
+    fullAccessSwitch.checked = false;
+    fullAccessSwitch.focus();
+    onDirtyChange();
+  });
+  fullAccessConfirmBtn.addEventListener("click", () => {
+    fullAccessConfirmed = true;
+    fullAccessConfirmBar.hidden = true;
+    fullAccessSwitch.checked = true;
+    fullAccessSwitch.focus();
+    onDirtyChange();
+  });
+
   fullAccessSwitch.addEventListener("change", () => {
     if (!fullAccessSwitch.checked) {
       fullAccessConfirmed = true;
-      // Re-locking while full-access is the disk default would fail validation;
-      // downgrade the default-mode select so the save carries a coherent patch.
+      fullAccessConfirmBar.hidden = true;
       if (modeSelect.value === "full-access") modeSelect.value = "sandbox-auto";
       onDirtyChange();
       return;
@@ -307,17 +331,11 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
       onDirtyChange();
       return;
     }
-    // Turning Full Access ON is a security escalation: require explicit confirmation.
-    onRequestFullAccessConfirm?.(
-      () => {
-        fullAccessConfirmed = true;
-        onDirtyChange();
-      },
-      () => {
-        fullAccessSwitch.checked = false;
-        onDirtyChange();
-      }
-    );
+    // Keep switch off until the user confirms inline.
+    fullAccessSwitch.checked = false;
+    fullAccessConfirmBar.hidden = false;
+    fullAccessCancelBtn.focus();
+    onAnnounce?.("Confirm enabling Full Access below or cancel.");
   });
 
   let lastCapState = null;
@@ -376,6 +394,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
 
     fullAccessSwitch.checked = locked.allow_full_access === true;
     fullAccessConfirmed = fullAccessSwitch.checked;
+    fullAccessConfirmBar.hidden = true;
 
     const webAllowed = locked.allow_web_tools !== false;
     webLockedNoteEl.hidden = webAllowed;
@@ -459,7 +478,7 @@ export function buildMainSettingsGroups({ canLoadDecisionModel = false, onOpenSu
     setVaultSummary(vs) {
       if (!vs) return;
       vaultCountBadge.textContent = String(Array.isArray(vs.secrets) ? vs.secrets.length : 0);
-      if (vs.locked) { vaultStatusPill.dataset.tone = "error"; vaultStatusPill.textContent = "🔒 Locked"; }
+      if (vs.locked) { vaultStatusPill.dataset.tone = "error"; vaultStatusPill.textContent = "Locked"; }
       else if (vs.backend === "keychain") { vaultStatusPill.dataset.tone = "ok"; vaultStatusPill.textContent = "Keychain"; }
       else { vaultStatusPill.dataset.tone = "warn"; vaultStatusPill.textContent = "File Key"; }
     },

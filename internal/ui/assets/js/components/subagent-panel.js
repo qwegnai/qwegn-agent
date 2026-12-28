@@ -82,7 +82,7 @@ export function createSubagentPanel({ api, bridge, rootEl }) {
       if (err?.code === "WORKTREE_CONFLICT") {
         forceConflictIds.add(run.id);
         const files = Array.isArray(err?.details?.conflicts) ? err.details.conflicts.join(", ") : "";
-        bridge?.showToast?.(`Conflict on ${files || "parent files"} — click Force Merge to overwrite.`, true);
+        bridge?.showToast?.(`Conflict on ${files || "parent files"}. Click Force Merge to overwrite.`, true);
         btn.textContent = "Force Merge";
       } else {
         bridge?.showToast?.(err?.message || "Failed to merge worktree.", true);
@@ -296,7 +296,7 @@ export function createSubagentPanel({ api, bridge, rootEl }) {
     for (const r of runs) {
       if (r.status === "running" || r.status === "queued") runningCount++;
     }
-    badgeEl.textContent = runningCount > 0 ? `${runningCount} active · ${runs.length} total` : `${runs.length} completed`;
+    badgeEl.textContent = runningCount > 0 ? `${runningCount} active, ${runs.length} total` : `${runs.length} completed`;
 
     const shouldOpen = openBySession.has(currentSessionId) ? openBySession.get(currentSessionId) : runningCount > 0;
     if (detailsEl.open !== shouldOpen) {

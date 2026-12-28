@@ -4,7 +4,7 @@
  * server-gated Approve Session button (can_approve_session), and focus-safe submission.
  */
 
-import { formatCountdown, h } from "../dom.js";
+import { formatCountdown, h, iconSvg } from "../dom.js";
 import { announce } from "../platform.js";
 
 const RESOLVED_META = {
@@ -46,8 +46,8 @@ export function renderApprovalCard(approval, ctx) {
   const headingEl = h(
     "h3",
     { id: titleId, className: "agent-approval-title", tabindex: "-1" },
-    h("span", { "aria-hidden": "true", text: isPending ? "⚠" : "●" }),
-    isPending ? " Approval Required · " : " Approval · ",
+    h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, isPending ? iconSvg("alert") : "●"),
+    isPending ? " Approval Required: " : " Approval: ",
     h("code", { className: "mono", text: approval.tool_name || "tool" })
   );
   const isAutoDryRun = ctx?.store?.getState?.().activeSession?.origin === "automation";
@@ -61,7 +61,7 @@ export function renderApprovalCard(approval, ctx) {
   const verdict = approval.guard_verdict || "skipped";
   const hasConf = typeof approval.guard_confidence === "number" && Number.isFinite(approval.guard_confidence);
   const guardText = hasConf
-    ? ` Guard: ${verdict} · ${approval.guard_confidence.toFixed(2)}`
+    ? ` Guard: ${verdict} (${approval.guard_confidence.toFixed(2)})`
     : verdict === "skipped"
       ? " Guard: not evaluated"
       : ` Guard: ${verdict}`;
@@ -81,8 +81,8 @@ export function renderApprovalCard(approval, ctx) {
       h(
         "span",
         { className: "agent-guard-badge is-host", title: "Approving runs this action outside the Seatbelt sandbox" },
-        h("span", { "aria-hidden": "true", text: "⚠" }),
-        " Host · Outside Sandbox"
+        h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("alert")),
+        " Host (Outside Sandbox)"
       )
     );
   }
@@ -91,8 +91,8 @@ export function renderApprovalCard(approval, ctx) {
       h(
         "span",
         { className: "agent-guard-badge is-degraded" },
-        h("span", { "aria-hidden": "true", text: "⚠" }),
-        " Sidecar Degraded"
+        h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("alert")),
+        " Decision Model Degraded"
       )
     );
   }
@@ -137,7 +137,7 @@ export function renderApprovalCard(approval, ctx) {
   const nudgeEl = isPending && approval.can_approve_session === true && priorCount >= 2
     ? h("p", {
         className: "agent-approval-nudge",
-        text: `Approved ${priorCount}\u00d7 this session \u2014 save a session rule to stop re-prompting.`,
+        text: `Approved ${priorCount}\u00d7 this session. Save a session rule to stop re-prompting.`,
       })
     : null;
 
@@ -228,7 +228,7 @@ export function renderApprovalCard(approval, ctx) {
           : "Allow this exact command for this session";
         actionsWrap.appendChild(makeActionButton("Approve Exact", "approve_session", "btn btn-sm", "", exactTitle));
         actionsWrap.appendChild(makeActionButton(
-          `Allow \u201C${subScope.pattern}\u201D \u00b7 Session`,
+          `Allow \u201C${subScope.pattern}\u201D (Session)`,
           "approve_session",
           `btn btn-sm${promotedCls}`,
           "subcommand"

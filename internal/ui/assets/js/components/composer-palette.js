@@ -38,8 +38,23 @@ export function createComposerPalettes(wrapEl, inputEl, store, api, callbacks) {
   let lastSkillsFetchAt = 0;
   let skillsFetchInFlight = false;
 
-  const popoverEl = h("div", { id: "agent-composer-palette", className: "agent-palette-popover", role: "listbox", hidden: true });
+  const popoverEl = h("div", { id: "agent-composer-palette", className: "agent-palette-popover", role: "listbox", "aria-label": "Composer suggestions", hidden: true });
   wrapEl.insertBefore(popoverEl, wrapEl.firstChild);
+  inputEl.setAttribute("role", "combobox");
+  inputEl.setAttribute("aria-autocomplete", "list");
+  inputEl.setAttribute("aria-controls", "agent-composer-palette");
+  inputEl.setAttribute("aria-expanded", "false");
+
+  const onOutsidePointerDown = (ev) => {
+    if (!mode || popoverEl.hidden) return;
+    if (ev.target instanceof Node && !wrapEl.contains(ev.target)) close();
+  };
+  const onWrapKeydown = (ev) => {
+    if (ev.target === inputEl) return;
+    handleKeydown(ev);
+  };
+  document.addEventListener("pointerdown", onOutsidePointerDown);
+  wrapEl.addEventListener("keydown", onWrapKeydown);
 
   function close() {
     mode = null;
@@ -47,6 +62,25 @@ export function createComposerPalettes(wrapEl, inputEl, store, api, callbacks) {
     currentItems = [];
     popoverEl.hidden = true;
     popoverEl.replaceChildren();
+    inputEl.setAttribute("aria-expanded", "false");
+    inputEl.removeAttribute("aria-activedescendant");
+  }
+
+  function syncActiveOption() {
+    const opts = popoverEl.querySelectorAll('[role="option"]');
+    let activeEl = null;
+    opts.forEach((btn, idx) => {
+      const isAct = idx === selectedIdx;
+      btn.classList.toggle("is-active", isAct);
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+      if (isAct) activeEl = btn;
+    });
+    if (activeEl?.id) {
+      inputEl.setAttribute("aria-activedescendant", activeEl.id);
+      activeEl.scrollIntoView?.({ block: "nearest" });
+    } else {
+      inputEl.removeAttribute("aria-activedescendant");
+    }
   }
 
   function renderPaletteRows(groups) {
@@ -70,8 +104,10 @@ export function createComposerPalettes(wrapEl, inputEl, store, api, callbacks) {
         const btn = h(
           "button",
           {
+            id: `agent-palette-opt-${idx}`,
             type: "button",
             role: "option",
+            "aria-selected": idx === selectedIdx ? "true" : "false",
             className: idx === selectedIdx ? "agent-palette-item is-active" : "agent-palette-item",
             on: { click: () => item.onSelect() },
           },
@@ -86,7 +122,9 @@ export function createComposerPalettes(wrapEl, inputEl, store, api, callbacks) {
       nodes.push(h("div", { className: "agent-palette-desc", text: "No matching items." }));
     }
     popoverEl.hidden = false;
+    inputEl.setAttribute("aria-expanded", "true");
     replaceContent(popoverEl, nodes);
+    syncActiveOption();
   }
 
   function stripTrailingTrigger(sigil) {
@@ -293,17 +331,13 @@ export function createComposerPalettes(wrapEl, inputEl, store, api, callbacks) {
     if (ev.key === "ArrowDown" && currentItems.length > 0) {
       ev.preventDefault();
       selectedIdx = (selectedIdx + 1) % currentItems.length;
-      if (mode === "slash") renderSlash((inputEl.value.match(/\/([^\s]*)$/) || ["", ""])[1]);
-      else if (mode === "mention") renderMention((inputEl.value.match(/@([^\s]*)$/) || ["", ""])[1]);
-      else if (mode === "preset") renderPresets();
+      syncActiveOption();
       return true;
     }
     if (ev.key === "ArrowUp" && currentItems.length > 0) {
       ev.preventDefault();
       selectedIdx = (selectedIdx - 1 + currentItems.length) % currentItems.length;
-      if (mode === "slash") renderSlash((inputEl.value.match(/\/([^\s]*)$/) || ["", ""])[1]);
-      else if (mode === "mention") renderMention((inputEl.value.match(/@([^\s]*)$/) || ["", ""])[1]);
-      else if (mode === "preset") renderPresets();
+      syncActiveOption();
       return true;
     }
     if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && currentItems[selectedIdx]) {
@@ -323,6 +357,8 @@ export function createComposerPalettes(wrapEl, inputEl, store, api, callbacks) {
     handleKeydown,
     destroy() {
       window.clearTimeout(fetchDebounce);
+      document.removeEventListener("pointerdown", onOutsidePointerDown);
+      wrapEl.removeEventListener("keydown", onWrapKeydown);
       popoverEl.remove();
     },
   };

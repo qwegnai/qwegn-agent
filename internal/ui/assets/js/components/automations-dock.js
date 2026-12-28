@@ -140,7 +140,7 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
     const pausedCount = items.filter((a) => a.auto_paused_reason).length;
     countBadge.textContent = `${enabledCount}/${items.length}`;
     countBadge.dataset.tone = activeRuns > 0 ? "running" : (pausedCount > 0 ? "warn" : (enabledCount > 0 ? "ok" : "muted"));
-    countBadge.title = `${enabledCount} of ${items.length} automations enabled${activeRuns > 0 ? ` · ${activeRuns} running` : ""}`;
+    countBadge.title = `${enabledCount} of ${items.length} automations enabled${activeRuns > 0 ? `, ${activeRuns} running` : ""}`;
 
     if (items.length === 0) {
       replaceContent(listEl, [emptyEl]);
@@ -165,7 +165,7 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
       });
 
       const tone = auto.auto_paused_reason ? "error" : (auto.enabled ? "ok" : "warn");
-      const glyph = auto.auto_paused_reason ? "⚠" : (auto.enabled ? "●" : "◇");
+      const glyph = auto.auto_paused_reason ? "!" : (auto.enabled ? "●" : "○");
       const rowBtn = h(
         "button",
         {
@@ -179,6 +179,18 @@ export function createAutomationsDock({ store, controller, onOpenDrawer, onNewMa
       );
       return h("li", { className: "agent-auto-dock-row" }, rowBtn, sw);
     });
+    if (items.length > 6) {
+      rows.push(
+        h("li", { className: "agent-auto-dock-more" },
+          h("button", {
+            type: "button",
+            className: "agent-auto-dock-row-btn agent-auto-menu-sub",
+            text: `+${items.length - 6} more`,
+            on: { click: () => onOpenDrawer?.("") },
+          })
+        )
+      );
+    }
     replaceContent(listEl, rows);
   }
 

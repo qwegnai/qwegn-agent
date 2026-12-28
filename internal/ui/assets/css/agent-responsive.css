@@ -1,0 +1,154 @@
+/* Responsive Shell, Qwegn-Aligned <=900px Off-Canvas Drawer, Coarse-Pointer 44px Targets,
+ * Inline Icons, Warning Review Row, and Horizontal Scroll Edge Cues. */
+
+.agent-inline-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+.agent-warn-pill-sub {
+  font-weight: 500;
+  opacity: 0.9;
+}
+
+.agent-inline-confirm {
+  gap: 8px;
+}
+
+.agent-warning-review-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: var(--agent-warn-bg, rgba(240, 180, 41, 0.13));
+  overflow: hidden;
+}
+
+.agent-warning-review-row > details.agent-inline-warning.is-reviewable {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.agent-warning-review-row > .agent-warning-dismiss-btn {
+  align-self: flex-start;
+  margin: 4px 6px 0 0;
+  min-inline-size: 28px;
+  min-block-size: 28px;
+}
+
+.agent-auto-dock-more {
+  display: flex;
+  justify-content: flex-start;
+  padding: 2px 6px;
+}
+
+/* Horizontal scroll edge-fade cue only when containers narrow */
+@container agent-shell (max-width: 860px) {
+  #agent-root .agent-status-controls {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+  }
+}
+@container agent-main (max-width: 740px) {
+  #agent-root :is(.chat-composer-left, .agent-workspace-picker-btns) {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+  }
+}
+
+/* Off-canvas sidebar backdrop (hidden on desktop) */
+.agent-sidebar-backdrop { display: none; }
+
+/* Tablet breakpoint aligned with Qwegn chat.css (<= 960px) */
+@container agent-shell (max-width: 960px) {
+  #agent-root .agent-body-grid {
+    grid-template-columns: clamp(200px, 24cqw, 230px) minmax(0, 1fr);
+  }
+}
+
+/* Mobile / narrow drawer aligned with Qwegn chat.css (<= 900px) */
+@container agent-shell (max-width: 900px) {
+  #agent-root .agent-body-grid {
+    grid-template-columns: minmax(0, 1fr);
+    position: relative;
+  }
+  #agent-root .agent-collapse-grip { display: none; }
+  #agent-root #agent-expand-sidebar-btn { display: inline-flex !important; }
+  #agent-root .agent-sidebar-slot {
+    position: fixed;
+    inset-block: 0;
+    inset-inline-start: 0;
+    inline-size: min(300px, 86vw);
+    z-index: 60;
+    transform: translateX(-100%);
+    pointer-events: none;
+  }
+  #agent-root .agent-sidebar-slot .agent-sidebar {
+    display: flex !important;
+    block-size: 100dvh;
+    max-block-size: 100dvh;
+    border-inline-end: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.36));
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68);
+  }
+  #agent-root.is-mobile-sidebar-open .agent-sidebar-slot {
+    transform: translateX(0);
+    pointer-events: auto;
+  }
+  #agent-root.is-mobile-sidebar-open .agent-sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: rgba(0, 0, 0, 0.56);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @container agent-shell (max-width: 900px) {
+    #agent-root .agent-sidebar-slot { transition: transform 180ms ease; }
+  }
+}
+
+/* Coarse-pointer accessibility: >= 44px touch targets & 16px inputs (no iOS auto-zoom) */
+@media (pointer: coarse) {
+  #agent-root {
+    --agent-target-min: 44px;
+    --agent-control-h: 44px;
+  }
+  #agent-root :is(input:not([type="checkbox"], [type="radio"]), select, textarea),
+  dialog.agent-drawer-dialog :is(input:not([type="checkbox"], [type="radio"]), select, textarea) {
+    font-size: 16px;
+  }
+  #agent-root :is(
+    .agent-tb-btn,
+    .agent-mode-segment .agent-tb-btn,
+    .agent-auto-filter-chip,
+    .agent-icon-btn,
+    .agent-session-action,
+    .agent-session-del,
+    .agent-project-add-chat,
+    .agent-project-del,
+    .agent-mcp-refresh-btn,
+    .agent-mcp-add-btn,
+    .agent-context-chip-x,
+    .agent-attachment-remove,
+    .agent-warning-dismiss-btn
+  ) {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+  #agent-root .agent-toolbar-group,
+  #agent-root .agent-session-actions,
+  #agent-root .agent-project-actions,
+  #agent-root .agent-auto-chips {
+    gap: 6px;
+  }
+  #agent-root .agent-collapse-grip { display: none; }
+}

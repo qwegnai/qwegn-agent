@@ -30,7 +30,10 @@ export function createMcpManageDialog({ api, store, bridge, rootEl, onReloadAll 
   let busyId = "";
   let mode = "catalog";
   let confirmPresetId = "";
+  let pendingRemoveName = "";
+  let openerEl = null;
 
+  const liveEl = h("p", { className: "sr-only agent-dialog-live", role: "status", "aria-live": "polite", "aria-atomic": "true" });
   const titleEl = h("h1", { id: "agent-mcp-dialog-title", className: "agent-modal-title", text: "MCP Servers" });
   const subEl = h("p", { className: "agent-modal-body" });
   const bodyEl = h("div", { className: "agent-mcp-dialog-body" });
@@ -44,19 +47,29 @@ export function createMcpManageDialog({ api, store, bridge, rootEl, onReloadAll 
       closedby: "closerequest",
       "aria-labelledby": "agent-mcp-dialog-title",
     },
+    liveEl,
     titleEl,
     subEl,
     bodyEl,
     footEl
   );
   (rootEl || document.body).appendChild(dialog);
+  dialog.addEventListener("close", () => {
+    pendingRemoveName = "";
+    if (openerEl?.isConnected) openerEl.focus();
+    openerEl = null;
+  });
 
   const notify = (msg, isError = false) => {
+    liveEl.setAttribute("aria-live", isError ? "assertive" : "polite");
+    liveEl.textContent = "";
+    window.setTimeout(() => { liveEl.textContent = msg; }, 10);
     announce(rootEl, msg, isError ? "assertive" : "polite");
     bridge?.showToast?.(msg, isError);
   };
 
   function showModal() {
+    if (!dialog.open) openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (typeof dialog.showModal === "function") {
       if (!dialog.open) dialog.showModal();
     } else {
@@ -102,10 +115,14 @@ export function createMcpManageDialog({ api, store, bridge, rootEl, onReloadAll 
     }
   }
 
-  async function runServerRemove(srvName) {
+  async function runServerRemove(srvName, confirmed = false) {
     if (!srvName || busyId) return;
-    if (typeof window !== "undefined" && typeof window.confirm === "function") {
-      if (!window.confirm(`Remove MCP server "${srvName}" from ~/.qwg/agent-mcp.json?`)) return;
+    if (!confirmed) {
+      pendingRemoveName = srvName;
+      mode = "remove";
+      renderRemoveConfirm(srvName);
+      showModal();
+      return;
     }
     busyId = srvName;
     renderCurrent();
@@ -113,12 +130,25 @@ export function createMcpManageDialog({ api, store, bridge, rootEl, onReloadAll 
       const res = await api.removeMcpServer(srvName);
       if (Array.isArray(res?.servers)) store.setMcpServers(res.servers, res.presets);
       notify(`Removed MCP server ${srvName}`);
+      pendingRemoveName = "";
+      mode = "catalog";
+      if (dialog.open) closeModal();
     } catch (err) {
       notify(err?.message || `Failed to remove ${srvName}.`, true);
     } finally {
       busyId = "";
       if (dialog.open) renderCurrent();
     }
+  }
+
+  function renderRemoveConfirm(srvName) {
+    titleEl.textContent = `Remove ${srvName}?`;
+    subEl.textContent = `This removes "${srvName}" from ~/.qwg/agent-mcp.json. Local files and the Agent sandbox are unchanged.`;
+    replaceContent(bodyEl, []);
+    replaceContent(footEl, [
+      h("button", { type: "button", className: "btn btn-sm", autofocus: true, text: "Cancel", on: { click: closeModal } }),
+      h("button", { type: "button", className: "btn btn-danger btn-sm", disabled: Boolean(busyId), text: busyId === srvName ? "Removing…" : "Remove Server", on: { click: () => { void runServerRemove(srvName, true); } } }),
+    ]);
   }
 
   async function copyPresetSnippet(preset) {
@@ -129,7 +159,7 @@ export function createMcpManageDialog({ api, store, bridge, rootEl, onReloadAll 
   function renderPrereqBadge(preset) {
     const ok = preset?.prereq_ok !== false;
     const hint = preset?.prereq_hint || preset?.requires || (ok ? "Ready" : "Missing prerequisite");
-    const extra = !ok && preset?.install_hint ? ` — ${preset.install_hint}` : "";
+    const extra = !ok && preset?.install_hint ? `: ${preset.install_hint}` : "";
     return h(
       "div",
       { className: `agent-mcp-prereq ${ok ? "is-ok" : "is-warn"}` },
@@ -183,7 +213,7 @@ export function createMcpManageDialog({ api, store, bridge, rootEl, onReloadAll 
       const statusText = live ? (live.status || "offline") : "available";
       const controls = [];
       if (!live) {
-        controls.push(h("button", { type: "button", className: "btn btn-primary btn-sm", text: isBusy ? "Enabling…" : "Enable", disabled: Boolean(busyId), on: { click: () => { void runPresetEnable(p); } } }));
+        controls.push(h("button", { type: "button", className: "btn btn-sm", text: isBusy ? "Enabling…" : "Enable", disabled: Boolean(busyId), on: { click: () => { void runPresetEnable(p); } } }));
       } else {
         const nextEn = live.enabled === false;
         controls.push(h("button", { type: "button", className: "btn btn-sm", text: isBusy ? "…" : (nextEn ? "Enable" : "Disable"), disabled: Boolean(busyId), on: { click: () => { void runServerToggle(live.name, nextEn); } } }));
@@ -207,12 +237,13 @@ export function createMcpManageDialog({ api, store, bridge, rootEl, onReloadAll 
     replaceContent(bodyEl, rows.length > 0 ? rows : [h("div", { className: "agent-mcp-origin", text: "No curated presets available." })]);
     replaceContent(footEl, [
       h("button", { type: "button", className: "btn btn-sm", text: "Reload Config", disabled: Boolean(busyId), on: { click: () => { void onReloadAll?.(); } } }),
-      h("button", { type: "button", className: "btn btn-primary btn-sm", text: "Close", on: { click: closeModal } }),
+      h("button", { type: "button", className: "btn btn-sm", text: "Close", autofocus: true, on: { click: closeModal } }),
     ]);
   }
 
   function renderCurrent() {
     const state = store.getState();
+    if (mode === "remove" && pendingRemoveName) { renderRemoveConfirm(pendingRemoveName); return; }
     if (mode === "confirm") {
       const p = (state.mcpPresets || []).find((it) => it.id === confirmPresetId);
       if (p) { renderConfirm(p); return; }
@@ -233,6 +264,10 @@ export function createMcpManageDialog({ api, store, bridge, rootEl, onReloadAll 
       confirmPresetId = preset.id;
       renderConfirm(preset);
       showModal();
+    },
+    openRemoveConfirm(srvName) {
+      if (!srvName) return;
+      void runServerRemove(srvName, false);
     },
     destroy() {
       closeModal();

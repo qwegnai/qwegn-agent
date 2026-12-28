@@ -90,16 +90,14 @@
 }
 
 .agent-subagent-role {
-  font-size: 10.5px;
+  font-size: 11px;
   padding: 1px 6px;
-  border-radius: 999px;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
+  border-radius: 4px;
   border: 1px solid var(--border, rgba(255, 255, 255, 0.16));
-  &.is-research { color: #93c5fd; }
-  &.is-coder { color: #fbbf24; }
-  &.is-verifier { color: #34d399; }
-  &.is-challenger { color: #c084fc; }
+  &.is-research { color: var(--accent, #67c8ff); }
+  &.is-coder { color: var(--agent-warn-ink, #fbbf24); }
+  &.is-verifier { color: var(--active, #34d399); }
+  &.is-challenger { color: var(--ink, #f5f7fa); }
 }
 
 .agent-subagent-dep {
@@ -145,11 +143,11 @@
 }
 
 .agent-subagent-wt {
-  font-size: 10.5px;
+  font-size: 11px;
   padding: 1px 6px;
-  border-radius: 999px;
+  border-radius: 4px;
   border: 1px solid rgba(52, 211, 153, 0.35);
-  color: #6ee7b7;
+  color: var(--agent-diff-add-ink, #6ee7b7);
 }
 
 .agent-subagent-diff {
@@ -190,8 +188,7 @@
 }
 
 .agent-subagent-turn-role {
-  color: var(--accent, #60a5fa);
-  text-transform: uppercase;
+  color: var(--accent, #67c8ff);
 }
 
 .agent-subagent-turn-text {

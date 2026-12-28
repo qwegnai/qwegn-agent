@@ -5,8 +5,8 @@
  * Secrets created from a chat are strictly scoped to that session.
  */
 
-import { h, replaceContent } from "../dom.js";
-import { EXPOSURE_MODES, isHTTPMode, modeDefaults, splitCsv, validateVaultName } from "./vault-presets.js";
+import { h, iconSvg, replaceContent } from "../dom.js";
+import { exposureLabel, EXPOSURE_MODES, isHTTPMode, modeDefaults, splitCsv, validateVaultName } from "./vault-presets.js";
 
 function formatTimeShort(raw) {
   if (!raw) return "Never used";
@@ -16,9 +16,9 @@ function formatTimeShort(raw) {
 }
 
 function backendBadgeInfo(state) {
-  if (state.locked) return { tone: "error", label: "🔒 Locked", note: state.status_reason || "Keychain unavailable without interactive unlock." };
-  if (state.backend === "keychain") return { tone: "ok", label: "🛡 macOS Keychain", note: "Master KEK protected by macOS Keychain. Secrets here are shared across sessions & automations." };
-  return { tone: "warn", label: "⚠ File Fallback", note: "Protected by local 0600 key file. Exclude ~/.qwg from Time Machine backups if syncing externally." };
+  if (state.locked) return { tone: "error", icon: "lock", label: "Locked", note: state.status_reason || "Keychain unavailable without interactive unlock." };
+  if (state.backend === "keychain") return { tone: "ok", icon: "shield", label: "macOS Keychain", note: "Master KEK protected by macOS Keychain. Secrets here are shared across sessions & automations." };
+  return { tone: "warn", icon: "alert", label: "File Fallback", note: "Protected by local 0600 key file. Exclude ~/.qwg from Time Machine backups if syncing externally." };
 }
 
 function makeLabeledField(id, labelText, inputEl, hintText = "", errEl = null) {
@@ -29,7 +29,7 @@ function makeLabeledField(id, labelText, inputEl, hintText = "", errEl = null) {
 }
 
 export function createVaultSubview({ api, onBack, onAnnounce, onSummaryChange }) {
-  const backBtn = h("button", { type: "button", className: "btn btn-sm", text: "← Back", on: { click: onBack } });
+  const backBtn = h("button", { type: "button", className: "btn btn-sm", on: { click: onBack } }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("chevron-left")), "Back");
   const heading = h("h2", { id: "vault-title", className: "agent-subview-title", tabindex: "-1", text: "Secrets Vault" });
   const statusBanner = h("div", { id: "agent-vault-status-banner", className: "agent-vault-status", role: "status" });
   const addToggleBtn = h("button", {
@@ -77,7 +77,7 @@ export function createVaultSubview({ api, onBack, onAnnounce, onSummaryChange })
     const info = backendBadgeInfo(vaultState);
     statusBanner.dataset.tone = info.tone;
     replaceContent(statusBanner, [
-      h("span", { className: "agent-vault-badge", dataset: { tone: info.tone }, text: info.label }),
+      h("span", { className: "agent-vault-badge", dataset: { tone: info.tone } }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg(info.icon)), info.label),
       h("span", { className: "agent-vault-status-note", text: info.note }),
     ]);
   }
@@ -89,7 +89,7 @@ export function createVaultSubview({ api, onBack, onAnnounce, onSummaryChange })
       required: true, "aria-invalid": "false",
     });
     const nameErr = h("span", { id: "vault-add-name-err", className: "agent-field-error", hidden: true });
-    const descInput = h("input", { id: "vault-add-desc", type: "text", name: "description", className: "input select-sm", placeholder: "Optional description" });
+    const descInput = h("input", { id: "vault-add-desc", type: "text", name: "description", className: "input select-sm" });
     const modeSel = h("select", { id: "vault-add-mode", className: "select select-sm" },
       EXPOSURE_MODES.map((m) => h("option", { value: m.id, text: m.label, selected: m.id === "http" }))
     );
@@ -100,7 +100,7 @@ export function createVaultSubview({ api, onBack, onAnnounce, onSummaryChange })
       autocorrect: "off", autocapitalize: "none", spellcheck: false, required: true, "aria-invalid": "false",
     });
     const valWrap = makeLabeledField("vault-add-value", "Secret Value * (no reveal)", valInput);
-    const basicUser = h("input", { id: "vault-add-user", type: "text", className: "input mono select-sm", placeholder: "alice@example.com", autocomplete: "off" });
+    const basicUser = h("input", { id: "vault-add-user", type: "text", className: "input mono select-sm", placeholder: "you@example.com", autocomplete: "off" });
     const basicPass = h("input", { id: "vault-add-pass", type: "password", className: "input mono select-sm", placeholder: "Password or API token (never revealed)", autocomplete: "new-password" });
     const basicWrap = h("div", { className: "agent-vault-grid", hidden: true },
       makeLabeledField("vault-add-user", "Username *", basicUser),
@@ -196,7 +196,7 @@ export function createVaultSubview({ api, onBack, onAnnounce, onSummaryChange })
     replaceContent(addHost, [
       h("div", { id: "agent-vault-add-card", className: "agent-vault-card is-form", role: "region", "aria-labelledby": "vault-add-heading" },
         h("h3", { id: "vault-add-heading", className: "agent-vault-card-title", text: "Add Shared Secret (Write-Only)" }),
-        h("p", { className: "agent-vault-hint", text: "Values are encrypted immediately on the daemon and can never be viewed again—not by you, the UI, or the agent." }),
+        h("p", { className: "agent-vault-hint", text: "Values are encrypted immediately on the daemon and can never be viewed again by you, the UI, or the agent." }),
         h("div", { className: "agent-vault-grid" },
           makeLabeledField("vault-add-name", "Name *", nameInput, "", nameErr),
           makeLabeledField("vault-add-desc", "Description", descInput)
@@ -363,7 +363,7 @@ export function createVaultSubview({ api, onBack, onAnnounce, onSummaryChange })
         h("div", { className: "agent-vault-row-main" },
           h("div", { className: "agent-vault-row-title" },
             h("code", { className: "mono agent-vault-name", text: sec.name }),
-            h("span", { className: "agent-vault-badge", dataset: { tone: isHTTPMode(sec.exposure_mode) ? "ok" : "warn" }, text: sec.exposure_mode }),
+            h("span", { className: "agent-vault-badge", dataset: { tone: isHTTPMode(sec.exposure_mode) ? "ok" : "warn" }, text: exposureLabel(sec.exposure_mode) }),
             h("span", { className: "agent-vault-ver mono", text: `v${sec.key_version || 1}` })
           ),
           sec.description ? h("p", { className: "agent-vault-desc", text: sec.description }) : null,

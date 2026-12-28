@@ -47,10 +47,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
   });
 
   const newBtn = h("button", {
-    id: "agent-new-session-btn",
-    type: "button",
-    className: "btn btn-primary btn-sm",
-    title: "New session",
+    id: "agent-new-session-btn", type: "button", className: "btn btn-sm", "aria-label": "New session", title: "New session",
     on: { click: () => { const st = store.getState(); callbacks.onCreateSession(st.activeSession ? (st.activeSession.project_id || "") : (st.activeProjectId || "")); } },
   }, h("span", { className: "agent-btn-icon", "aria-hidden": "true" }, iconSvg("plus")), h("span", { className: "agent-btn-label", text: "+ New" }));
 
@@ -64,21 +61,18 @@ export function createSidebar(container, store, api, bridge, callbacks) {
   const newProjFormEl = projForm.formEl;
 
   const collapseBtn = h("button", {
-    id: "agent-collapse-sidebar-btn",
-    type: "button",
-    className: "agent-icon-btn",
-    "aria-label": "Collapse sessions sidebar",
-    "aria-expanded": "true",
-    "aria-controls": "agent-sidebar",
-    title: "Collapse sessions sidebar",
+    id: "agent-collapse-sidebar-btn", type: "button", className: "agent-icon-btn",
+    "aria-label": "Collapse sessions sidebar", "aria-expanded": "true", "aria-controls": "agent-sidebar", title: "Collapse sessions sidebar",
     on: {
       click: () => {
+        if (callbacks.rootEl?.classList?.contains("is-mobile-sidebar-open")) {
+          callbacks.rootEl.classList.remove("is-mobile-sidebar-open");
+          callbacks.rootEl.querySelector("#agent-expand-sidebar-btn")?.focus();
+          return;
+        }
         store.setSidebarCollapsed(true);
         const expandBtn = callbacks.rootEl.querySelector("#agent-expand-sidebar-btn");
-        if (expandBtn instanceof HTMLElement) {
-          expandBtn.hidden = false;
-          expandBtn.focus();
-        }
+        if (expandBtn instanceof HTMLElement) { expandBtn.hidden = false; expandBtn.focus(); }
       },
     },
   }, iconSvg("panel-left-close"));
@@ -147,7 +141,12 @@ export function createSidebar(container, store, api, bridge, callbacks) {
   const sidebarTitleEl = h("h2", { className: "panel-title", text: "Sessions" });
   const archiveToast = createArchiveToast(callbacks.rootEl);
   const rowCallbacks = {
-    onSelectSession: (id) => callbacks.onSelectSession?.(id),
+    onSelectSession: (id) => {
+      callbacks.onSelectSession?.(id);
+      if (callbacks.rootEl?.classList?.contains("is-mobile-sidebar-open")) {
+        callbacks.rootEl.classList.remove("is-mobile-sidebar-open");
+      }
+    },
     onDeleteSession: (id) => callbacks.onDeleteSession?.(id),
     onArchiveSession: (session) => {
       patchSessionArchived(api, store, session.id, true).then((res) => {
@@ -188,20 +187,13 @@ export function createSidebar(container, store, api, bridge, callbacks) {
       })
     : null;
   const gripBtn = h("button", {
-    id: "agent-collapse-grip-btn",
-    type: "button",
-    className: "agent-collapse-grip",
-    "aria-label": "Collapse sessions sidebar",
-    "aria-controls": "agent-sidebar",
-    title: "Collapse sessions sidebar",
+    id: "agent-collapse-grip-btn", type: "button", className: "agent-collapse-grip",
+    "aria-label": "Collapse sessions sidebar", "aria-controls": "agent-sidebar", title: "Collapse sessions sidebar",
     on: {
       click: () => {
         store.setSidebarCollapsed(true);
         const expandBtn = callbacks.rootEl.querySelector("#agent-expand-sidebar-btn");
-        if (expandBtn instanceof HTMLElement) {
-          expandBtn.hidden = false;
-          expandBtn.focus();
-        }
+        if (expandBtn instanceof HTMLElement) { expandBtn.hidden = false; expandBtn.focus(); }
       },
     },
   }, iconSvg("chevron-left"));
@@ -232,7 +224,16 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     gripBtn
   );
 
-  container.replaceChildren(asideEl);
+  const backdropEl = h("div", { id: "agent-sidebar-backdrop", className: "agent-sidebar-backdrop", "aria-hidden": "true", on: { click: () => callbacks.rootEl?.classList?.remove("is-mobile-sidebar-open") } });
+  const onMobileEsc = (ev) => {
+    if (ev.key === "Escape" && callbacks.rootEl?.classList?.contains("is-mobile-sidebar-open")) {
+      callbacks.rootEl.classList.remove("is-mobile-sidebar-open");
+      const expandBtn = callbacks.rootEl.querySelector("#agent-expand-sidebar-btn");
+      if (expandBtn instanceof HTMLElement) expandBtn.focus();
+    }
+  };
+  callbacks.rootEl?.addEventListener?.("keydown", onMobileEsc);
+  container.replaceChildren(backdropEl, asideEl);
 
   const onFilterInput = () => {
     const q = filterInput.value;
@@ -365,7 +366,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
               )
             )
           ),
-          h("button", { type: "button", className: "agent-project-add-chat", title: "New Chat", text: "+", on: { click: () => callbacks.onCreateSession("") } })
+          h("button", { type: "button", className: "agent-project-add-chat", "aria-label": "New chat", title: "New Chat", text: "+", on: { click: () => callbacks.onCreateSession("") } })
         ),
         h("ul", { className: "agent-project-chats", hidden: quickCollapsed }, quickChats.map((s) => buildSessionItemNode(s, state, { callbacks: rowCallbacks })))
       )
@@ -424,6 +425,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
               h("button", {
                 type: "button",
                 className: "agent-project-add-chat",
+                "aria-label": `New chat in ${proj.name}`,
                 title: `New chat in ${proj.name}`,
                 text: "+",
                 on: { click: () => callbacks.onCreateSession(proj.id) },
@@ -471,6 +473,7 @@ export function createSidebar(container, store, api, bridge, callbacks) {
     },
     destroy() {
       window.clearTimeout(searchDebounce);
+      callbacks.rootEl?.removeEventListener?.("keydown", onMobileEsc);
       filterInput.removeEventListener("input", onFilterInput);
       archiveToast.destroy();
       projectPages.destroy();

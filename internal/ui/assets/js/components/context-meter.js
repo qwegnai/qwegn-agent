@@ -154,7 +154,7 @@ export function createContextMeter(container, store, api, bridge, callbacks) {
       const res = await api.compactSession(session.id);
       store.applyCompactionResult(res);
       if (res?.noop) {
-        const msg = "Nothing to compact — no additional token savings available.";
+        const msg = "Nothing to compact: no additional token savings available.";
         bridge?.showToast?.(msg, false);
         announce(callbacks.rootEl, msg);
       } else {
@@ -167,7 +167,7 @@ export function createContextMeter(container, store, api, bridge, callbacks) {
       // stopped: detached work continues server-side and reaches the UI via SSE.
       const serverSide = err?.status === undefined || err.status >= 500;
       const msg = serverSide
-        ? "Connection to the agent was interrupted — compaction continues server-side and the meter updates automatically."
+        ? "Connection to the agent was interrupted. Compaction continues server-side and the meter updates automatically."
         : (err?.message || "Compaction failed.");
       bridge?.showToast?.(msg, !serverSide);
       announce(callbacks.rootEl, msg, serverSide ? "polite" : "assertive");
@@ -229,7 +229,7 @@ export function createContextMeter(container, store, api, bridge, callbacks) {
       const budgetText = formatTokens(budget, bridge);
       meterEl.value = pct;
       meterEl.setAttribute("aria-valuetext", `${usedText} of ${budgetText} tokens (${pct}%)`);
-      readoutEl.textContent = `${usedText} / ${budgetText} · ${pct}%`;
+      readoutEl.textContent = `${usedText} / ${budgetText} (${pct}%)`;
       warnBadgeEl.hidden = pct < highPct;
     }
 
@@ -259,12 +259,12 @@ export function createContextMeter(container, store, api, bridge, callbacks) {
             h(
               "div",
               { className: "agent-compaction-meta mono" },
-              `Through seq #${c.covers_through_seq} · ${beforeStr} -> ${afterStr} tok · ${c.archived_count || 0} archived`,
+              `Through seq #${c.covers_through_seq}  ${beforeStr} -> ${afterStr} tok  ${c.archived_count || 0} archived`,
               h("span", {
                 className: c.fallback_used
                   ? "agent-compaction-pill is-fallback"
                   : "agent-compaction-pill is-sidecar",
-                text: c.fallback_used ? "Deterministic Fallback" : "Sidecar",
+                text: c.fallback_used ? "Deterministic Fallback" : "Decision Model",
               }),
               h("span", {
                 className: "agent-compaction-time",

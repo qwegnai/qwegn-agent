@@ -31,7 +31,7 @@ const SCROLL_LATCH_PX = 48;
 
 const EFFORT_CHOICES = [
   ["inherit", "Default"], ["auto", "Auto"], ["off", "Off"],
-  ["xhigh", "Extra High"], ["high", "High"], ["medium", "Medium"], ["low", "Low"],
+  ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra High"],
 ];
 
 const HISTORY_REASONS = new Set(["init", "hydrate", "session", "transcript", "tool", "approval", "question", "warning", "error", "turn-end"]);
@@ -289,7 +289,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     return built.el;
   }
 
-  const renderDeps = { api, bridge, reasoningOpenById, buildToolCardOpts, buildToolCardNode, mountApprovalNode };
+  const renderDeps = { api, bridge, rootEl: callbacks.rootEl, reasoningOpenById, buildToolCardOpts, buildToolCardNode, mountApprovalNode };
 
   async function triggerUndoLastTurn() {
     if (undoingTurn) return;
@@ -340,14 +340,14 @@ export function createTranscript(container, store, api, bridge, callbacks) {
       prevVisibleRole = msg.role;
       const roleLabel = isUser ? "You" : msg.role === "tool" ? "Tool" : "Agent";
       const head = isContinuation ? [] : [h("span", { className: "agent-msg-role", text: roleLabel })];
-      if (msg.compaction_state === "summarized") head.push(h("span", { className: "agent-compacted-badge", text: "Compacted · in summary" }));
-      else if (msg.compaction_state === "dropped") head.push(h("span", { className: "agent-compacted-badge", text: "Compacted · archived" }));
+      if (msg.compaction_state === "summarized") head.push(h("span", { className: "agent-compacted-badge", text: "Compacted (in summary)" }));
+      else if (msg.compaction_state === "dropped") head.push(h("span", { className: "agent-compacted-badge", text: "Compacted (archived)" }));
       if (msg._optimistic) head.push(h("span", { className: "agent-pending-badge", text: "Sending…" }));
 
       const isFinalAssistant = msg.role === "assistant" && finalAssistantIds.has(msg.id);
       const msgText = (msg.parts || []).filter((p) => p.kind === "text" && p.text_body).map((p) => p.text_body).join("\n\n");
       if (isFinalAssistant && msgText && typeof bridge?.openDecisionsWithPrefill === "function") {
-        head.push(h("button", { type: "button", className: "btn btn-sm agent-decisions-btn", text: "Decisions →", on: { click: () => bridge.openDecisionsWithPrefill(msgText, []) } }));
+        head.push(h("button", { type: "button", className: "btn btn-sm agent-decisions-btn", text: "Decisions", on: { click: () => bridge.openDecisionsWithPrefill(msgText, []) } }));
       }
 
       const parts = renderMessagePartsGrouped(msg, state, renderDeps, mountedRunIds, mountedApprovalIds);
@@ -420,7 +420,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
     stopBtn.hidden = !isActiveTurn;
     sendBtn.hidden = false;
     sendBtn.textContent = isActiveTurn ? "Queue" : "Send";
-    sendBtn.title = isArchived ? "Archived — unarchive to continue" : isActiveTurn ? "Enter to queue · ⌘+Enter to steer after current tool" : "Send message";
+    sendBtn.title = isArchived ? "Archived. Unarchive to continue" : isActiveTurn ? "Enter to queue, Cmd+Enter to steer after current tool" : "Send message";
     sendBtn.disabled = !session || isArchived || sendingSessionIds.has(session.id) || !hasInput;
     effortSelect.disabled = !session;
     effortSelect.value = session?.params?.reasoning_effort || "inherit";

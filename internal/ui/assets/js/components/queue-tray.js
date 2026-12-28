@@ -73,7 +73,7 @@ export function createQueueTray({ api, store, bridge, rootEl, onEditItem }) {
                 return resp;
               }, "Failed to edit queued message."),
             },
-          }, "✎"),
+          }, iconSvg("edit")),
           h("button", {
             type: "button",
             className: "agent-icon-btn agent-queue-del-btn",

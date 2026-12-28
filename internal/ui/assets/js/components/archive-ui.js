@@ -102,8 +102,8 @@ export function createArchivedBanner(opts) {
     if (isArchived) {
       const when = session.archived_at ? formatRelativeTime(session.archived_at) : "";
       textEl.textContent = when
-        ? `This conversation was archived ${when} — unarchive to continue.`
-        : "This conversation is archived — unarchive to continue.";
+        ? `This conversation was archived ${when}. Unarchive to continue.`
+        : "This conversation is archived. Unarchive to continue.";
     }
   }
 

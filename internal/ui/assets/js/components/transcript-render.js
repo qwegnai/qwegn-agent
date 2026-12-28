@@ -7,6 +7,7 @@ import { createCopyIconButton, formatDuration, h, iconSvg, isValidSha256, replac
 import { announce, safeSetRenderedHtml } from "../platform.js";
 import { computeTurnDurationsByMsgId, findFinalAssistantMsgIds } from "../store-live.js";
 import { isApprovalPending } from "./approval-dock.js";
+import { confirmOverwriteDialog, openMediaLightbox } from "./media-lightbox.js";
 import { isCompactReadTool, renderToolBurstGroup, renderToolCard } from "./tool-card.js";
 
 export { computeTurnDurationsByMsgId, findFinalAssistantMsgIds };
@@ -15,37 +16,6 @@ const DATA_MEDIA_RE = /^data:(image\/(?:png|jpeg|webp|gif)|video\/(?:mp4|webm));
 const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "video/mp4", "video/webm"]);
 const MAX_ATTACHMENTS = 8;
 const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
-
-let mediaLightboxEl = null;
-
-function openMediaLightbox(src, mime, name) {
-  if (!mediaLightboxEl || !mediaLightboxEl.isConnected) {
-    const stageEl = h("div", { className: "agent-media-lightbox-stage" });
-    const dlg = h(
-      "dialog",
-      {
-        id: "agent-media-lightbox",
-        className: "agent-dialog agent-media-lightbox",
-        closedby: "any",
-        "aria-labelledby": "agent-media-lightbox-name",
-      },
-      h("p", { id: "agent-media-lightbox-name", className: "agent-media-lightbox-name mono", text: name || "Media" }),
-      stageEl,
-      h("form", { method: "dialog", className: "agent-modal-foot" }, h("button", { type: "submit", value: "close", className: "btn btn-sm", text: "Close" }))
-    );
-    dlg.addEventListener("close", () => stageEl.replaceChildren());
-    document.body.appendChild(dlg);
-    mediaLightboxEl = dlg;
-  }
-  mediaLightboxEl.querySelector("#agent-media-lightbox-name").textContent = name || "Media";
-  const stage = mediaLightboxEl.querySelector(".agent-media-lightbox-stage");
-  stage.replaceChildren(
-    mime.startsWith("video/")
-      ? h("video", { src, controls: true, autoplay: true, muted: true, playsinline: true, "aria-label": name })
-      : h("img", { src, alt: name || "" })
-  );
-  mediaLightboxEl.showModal();
-}
 
 function encodeOneAttachment(file) {
   return new Promise((resolve, reject) => {
@@ -149,7 +119,7 @@ export function renderEmptyConversationStage(rootEl, emptyStageEl, composerInput
       branch ? h("span", { className: "agent-project-branch-pill", text: `⎇ ${branch}` }) : null,
       h("span", { className: "mono agent-empty-project-path", title: cwd, text: cwd })
     ),
-    h("h1", { className: "agent-empty-heading", text: sess ? `Start a session in ${projName}` : "Start a new Qwegn Agent session" }),
+    h("h2", { className: "agent-empty-heading", text: sess ? `Start a session in ${projName}` : "Start a new Qwegn Agent session" }),
     h(
       "div",
       { className: "agent-starter-row" },
@@ -161,6 +131,7 @@ export function renderEmptyConversationStage(rootEl, emptyStageEl, composerInput
           on: {
             click: () => {
               composerInput.value = promptText;
+              composerInput.dispatchEvent(new Event("input", { bubbles: true }));
               composerInput.focus();
             },
           },
@@ -194,7 +165,7 @@ function renderMessagePart(msg, part, state, deps, mountedRunIds, mountedApprova
     return h(
       "details",
       {
-        className: "agent-compact-pill md-thinking agent-reasoning-details",
+        className: "agent-compact-pill agent-reasoning-details",
         open: deps.reasoningOpenById.has(partKey) ? true : null,
         on: { toggle: (ev) => (ev.currentTarget?.open ? deps.reasoningOpenById.add(partKey) : deps.reasoningOpenById.delete(partKey)) },
       },
@@ -204,7 +175,6 @@ function renderMessagePart(msg, part, state, deps, mountedRunIds, mountedApprova
         h(
           "span",
           { className: "agent-compact-pill-left" },
-          h("span", { className: "agent-pill-glyph is-reasoning", "aria-hidden": "true", text: "✦" }),
           h("span", { className: "agent-pill-name", text: "Thought" }),
           snippet ? h("span", { className: "agent-pill-preview mono", text: snippet }) : null
         ),
@@ -227,7 +197,7 @@ function renderMessagePart(msg, part, state, deps, mountedRunIds, mountedApprova
         mountedApprovalIds.add(appr.id);
         slot.appendChild(
           isApprovalPending(appr)
-            ? h("div", { className: "agent-approval-pinned-note" }, h("span", { "aria-hidden": "true", text: "⚠" }), " Approval required — review above composer")
+            ? h("div", { className: "agent-approval-pinned-note" }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("alert")), " Approval required: review above composer")
             : deps.mountApprovalNode(appr)
         );
       }
@@ -255,14 +225,14 @@ function renderMessagePart(msg, part, state, deps, mountedRunIds, mountedApprova
     if (!src) return null;
     const isVideo = mime.startsWith("video/");
     const thumb = isVideo
-      ? h("video", { src, muted: true, playsinline: true, preload: "metadata", "aria-label": name })
-      : h("img", { src, alt: name, loading: "lazy" });
+      ? h("video", { src, width: "144", height: "96", muted: true, playsinline: true, preload: "metadata", "aria-label": name })
+      : h("img", { src, width: "144", height: "96", alt: name, loading: "lazy" });
     return h("button", {
       type: "button",
       className: "agent-media-thumb",
       "aria-label": `Open preview for ${name}`,
       title: "Click to enlarge",
-      on: { click: () => openMediaLightbox(src, mime, name) },
+      on: { click: () => openMediaLightbox(src, mime, name, deps.rootEl) },
     }, thumb);
   }
   if (kind === "error") {
@@ -326,7 +296,7 @@ export function formatTurnStatusText(session, liveTurn, messages, questionsById)
     : session.max_steps
       ? `${modePrefix} (step ${session.step_count || 1}/${session.max_steps})…`
       : `${modePrefix} (step ${session.step_count || 1})…`;
-  return { base, elapsed, text: elapsed ? `${base} · ${elapsed}` : base };
+  return { base, elapsed, text: elapsed ? `${base} (${elapsed})` : base };
 }
 
 /**
@@ -454,7 +424,7 @@ export async function executeUndoLastTurn({ api, store, bridge, rootEl, composer
   } catch (err) {
     if (!force && err?.code === "UNDO_DRIFT_CONFLICT") {
       const rel = err?.details?.rel_path || "Workspace file";
-      if (window.confirm(`${rel} changed outside this edit. Undo anyway and overwrite?`)) {
+      if (await confirmOverwriteDialog(rootEl, rel)) {
         return executeUndoLastTurn({ api, store, bridge, rootEl, composerInput, callbacks, setRefs, setBusy, force: true });
       }
       return;
@@ -472,14 +442,14 @@ export function createLiveTurnArticle(reasoningOpenById, isContinuation = false)
   const reasoningDetails = h(
     "details",
     {
-      className: "agent-compact-pill md-thinking agent-reasoning-details",
+      className: "agent-compact-pill agent-reasoning-details",
       open: reasoningOpenById.has("live-turn") ? true : null,
       on: { toggle: (ev) => (ev.currentTarget?.open ? reasoningOpenById.add("live-turn") : reasoningOpenById.delete("live-turn")) },
     },
     h(
       "summary",
       { className: "agent-compact-pill-summary" },
-      h("span", { className: "agent-compact-pill-left" }, h("span", { className: "agent-pill-glyph is-reasoning", "aria-hidden": "true", text: "✦" }), h("span", { className: "agent-pill-name", text: "Thinking…" })),
+      h("span", { className: "agent-compact-pill-left" }, h("span", { className: "agent-pill-name", text: "Thinking…" })),
       h("span", { className: "agent-compact-pill-right" }, h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: "▸" }))
     ),
     reasoningBody

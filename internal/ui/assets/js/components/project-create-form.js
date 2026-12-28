@@ -128,7 +128,9 @@ export function createProjectCreateForm({ store, api, bridge, onCreateSession })
   const formEl = h(
     "div",
     { id: "agent-new-project-form", className: "agent-new-project-form", hidden: true },
+    h("label", { for: "agent-new-project-name", className: "agent-field-label", text: "Project name" }),
     nameInput,
+    h("label", { for: "agent-new-project-path", className: "agent-field-label", text: "Working directory" }),
     h("div", { className: "agent-new-project-path-row" }, pathInput, browseBtn),
     errorEl,
     h(
@@ -148,6 +150,7 @@ export function createProjectCreateForm({ store, api, bridge, onCreateSession })
     id: "agent-new-project-btn",
     type: "button",
     className: "btn btn-sm",
+    "aria-label": "New project",
     title: "Create project with shared working directory",
     on: {
       click: () => {

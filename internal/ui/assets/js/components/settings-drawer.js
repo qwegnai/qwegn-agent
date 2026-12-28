@@ -11,8 +11,6 @@ import { buildMainSettingsGroups } from "./settings-groups.js";
 import { createSettingsSubviews } from "./settings-subviews.js";
 
 export function createSettingsDrawer(container, store, api, bridge, callbacks) {
-  let fullAccessConfirmOnConfirm = null;
-  let fullAccessConfirmOnCancel = null;
   let snapshot = null;
   let isDirty = false;
   let saving = false;
@@ -136,12 +134,7 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
       formErrorEl.textContent = reason;
       announceLocal(reason, "assertive");
     },
-    onRequestFullAccessConfirm: (onConfirm, onCancel) => {
-      fullAccessConfirmOnConfirm = onConfirm;
-      fullAccessConfirmOnCancel = onCancel;
-      fullAccessConfirmDialog.returnValue = "";
-      fullAccessConfirmDialog.showModal();
-    },
+    onAnnounce: announceLocal,
   });
 
   const mainViewEl = h("div", { id: "agent-settings-main-view", className: "agent-settings-view", dataset: { active: "true" } }, ...mainGroups.groups);
@@ -178,33 +171,6 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
 
   container.replaceChildren(dialogEl);
   bindInterestTriggers(dialogEl);
-
-  // Full Access escalation confirmation (nested modal inside the drawer dialog).
-  const fullAccessConfirmDialog = h(
-    "dialog",
-    {
-      id: "agent-confirm-full-access",
-      className: "agent-dialog agent-confirm-full-access-dialog",
-      closedby: "closerequest",
-      "aria-labelledby": "agent-confirm-full-access-title",
-    },
-    h("h1", { id: "agent-confirm-full-access-title", className: "agent-modal-title", text: "Enable Full Access?" }),
-    h("p", {
-      className: "agent-modal-body",
-      text: "This unlocks the disk policy key locked.allow_full_access. Full Access sessions run commands outside Seatbelt with no Decision Model rails. Destructive commands (rm -rf, git push, sudo) still raise approval cards, and hard red-lines stay enforced. Any local process can change this key through the settings API.",
-    }),
-    h(
-      "form",
-      { method: "dialog", className: "agent-modal-foot" },
-      h("button", { type: "submit", value: "cancel", className: "btn btn-sm", autofocus: true, text: "Cancel" }),
-      h("button", { type: "submit", value: "confirm", className: "btn btn-danger btn-sm", text: "Enable Full Access" })
-    )
-  );
-  dialogEl.appendChild(fullAccessConfirmDialog);
-  fullAccessConfirmDialog.addEventListener("close", () => {
-    if (fullAccessConfirmDialog.returnValue === "confirm") fullAccessConfirmOnConfirm?.();
-    else fullAccessConfirmOnCancel?.();
-  });
 
   const probePopover = document.createElement("div");
   probePopover.popover = "hint";
@@ -262,9 +228,16 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
     return patch;
   }
 
+  function syncSaveBtnState() {
+    const blocked = !isDirty || saving || envDelta.hasErrors;
+    saveBtn.disabled = blocked;
+    saveBtn.setAttribute("aria-disabled", blocked ? "true" : "false");
+  }
+
   function recomputeDirty() {
     isDirty = Object.keys(buildChangedPatch()).length > 0 || envDelta.hasErrors;
     if (!isDirty) setDirtyBarVisible(false);
+    syncSaveBtnState();
   }
 
   function populateFromSettings(settings) {
@@ -279,6 +252,7 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
     touched.clear();
     isDirty = false;
     setDirtyBarVisible(false);
+    syncSaveBtnState();
   }
 
   async function refreshOnOpen() {
@@ -350,7 +324,7 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
     }
 
     saving = true;
-    saveBtn.setAttribute("aria-disabled", "true");
+    syncSaveBtnState();
     saveBtn.textContent = "Saving…";
     formErrorEl.hidden = true;
     try {
@@ -373,11 +347,23 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
       announceLocal(msg, "assertive");
     } finally {
       saving = false;
-      saveBtn.removeAttribute("aria-disabled");
       saveBtn.textContent = "Save Agent Settings";
+      syncSaveBtnState();
     }
   };
   formEl.addEventListener("submit", onSubmit);
+
+  const onDialogKeydown = (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
+      ev.preventDefault();
+      if (activeView !== "vault" && isDirty && !saving && !envDelta.hasErrors) {
+        if (typeof formEl.requestSubmit === "function") formEl.requestSubmit(saveBtn);
+        else onSubmit(ev);
+      }
+    }
+  };
+  dialogEl.addEventListener("keydown", onDialogKeydown);
+  syncSaveBtnState();
 
   const observer = new MutationObserver(() => {
     if (dialogEl.open && !isDirty) refreshOnOpen();
@@ -405,6 +391,7 @@ export function createSettingsDrawer(container, store, api, bridge, callbacks) {
       observer.disconnect();
       for (const cleanup of tipCleanups) cleanup();
       dialogEl.removeEventListener("cancel", onCancel);
+      dialogEl.removeEventListener("keydown", onDialogKeydown);
       discardBtn.removeEventListener("click", onDiscard);
       keepBtn.removeEventListener("click", onKeep);
       formEl.removeEventListener("submit", onSubmit);

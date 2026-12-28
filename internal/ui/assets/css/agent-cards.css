@@ -22,7 +22,7 @@
 
 .agent-tool-card {
   container: agent-card / inline-size;
-  border: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.24));
+  border: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.36));
   border-radius: var(--radius-sm, 6px);
   background: var(--bg-card, #14171d);
   min-inline-size: 0;
@@ -284,15 +284,16 @@ dialog.agent-drawer-dialog:modal {
 .agent-settings-group {
   margin: 0;
   min-inline-size: 0;
-  padding: 12px;
-  border-radius: var(--radius-md, 8px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.015);
+  padding: 14px 0 4px;
+  border: 0;
+  border-block-start: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  background: transparent;
   display: flex;
   flex-direction: column;
   gap: 10px;
 
-  & legend { padding-inline: 6px; font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--agent-ink-muted, #8b94a5); }
+  &:first-child { padding-block-start: 0; border-block-start: 0; }
+  & legend { padding: 0; margin-block-end: 8px; font-size: 12px; font-weight: 600; color: var(--ink-secondary, #a0a8b6); }
 }
 
 .agent-locked-note {
@@ -323,7 +324,7 @@ dialog.agent-drawer-dialog:modal {
   block-size: var(--agent-target-min, 24px);
   padding: 0;
   border-radius: 999px;
-  border: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.24));
+  border: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.36));
   background: var(--bg-card, #14171d);
   color: var(--ink, #f5f7fa);
   font-size: 11px;
@@ -431,8 +432,8 @@ dialog.agent-drawer-dialog:modal {
 }
 
 /* Media attachments: small thumbnail button + click-to-enlarge lightbox modal. */
-.agent-media-thumb { display: inline-flex; padding: 0; border: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.18)); border-radius: 8px; background: transparent; cursor: zoom-in; overflow: hidden; }
-.agent-media-thumb img, .agent-media-thumb video { display: block; max-block-size: 96px; max-inline-size: 160px; object-fit: cover; }
+.agent-media-thumb { display: inline-flex; padding: 0; border: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.36)); border-radius: 8px; background: var(--bg-elevated, #0e1014); cursor: zoom-in; overflow: hidden; }
+.agent-media-thumb img, .agent-media-thumb video { display: block; inline-size: 144px; block-size: 96px; aspect-ratio: 3 / 2; object-fit: cover; }
 .agent-media-lightbox { padding: 16px; }
-.agent-media-lightbox-name { margin: 0 0 8px; font-size: 12px; color: #9aa3b2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-media-lightbox-name { margin: 0 0 8px; font-size: 12px; color: var(--agent-ink-muted, #8b94a5); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-media-lightbox-stage img, .agent-media-lightbox-stage video { display: block; max-inline-size: min(88vw, 1280px); max-block-size: 78vh; object-fit: contain; border-radius: 8px; }

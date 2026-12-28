@@ -44,8 +44,6 @@ export function createPlanPanel(callbacks = {}) {
     {
       className: "agent-plan-summary",
       title: "Click to expand or collapse the plan checklist",
-      role: "button",
-      "aria-expanded": "false",
     },
     h("span", { className: "agent-plan-summary-left" }, titleEl, activePreviewEl),
     h("span", { className: "agent-plan-summary-right" }, countEl, barEl, chevEl)
@@ -81,7 +79,6 @@ export function createPlanPanel(callbacks = {}) {
       on: {
         toggle: () => {
           chevEl.textContent = detailsEl.open ? "▾" : "▸";
-          summaryEl.setAttribute("aria-expanded", String(detailsEl.open));
           if (!programmaticToggle && currentSessionId) {
             openBySession.set(currentSessionId, Boolean(detailsEl.open));
           }
@@ -115,8 +112,9 @@ export function createPlanPanel(callbacks = {}) {
     exitPlanBtn.disabled = busy;
     if (isPlanMode) {
       hintEl.textContent = busy
-        ? "Plan approval unlocks when the current turn finishes or is Stopped."
-        : "Approve to execute the plan, send it as a /goal, or exit Plan mode.";
+        ? "Plan approval unlocks when the current turn finishes or is stopped."
+        : "";
+      hintEl.hidden = !busy;
     }
 
     let doneCount = 0;
@@ -131,7 +129,7 @@ export function createPlanPanel(callbacks = {}) {
     countEl.textContent = `${doneCount}/${items.length}`;
     fillEl.style.inlineSize = `${pct}%`;
     barEl.setAttribute("aria-valuenow", String(pct));
-    activePreviewEl.textContent = activeTitle ? `· ${activeTitle}` : "";
+    activePreviewEl.textContent = activeTitle;
     activePreviewEl.hidden = detailsEl.open || !activeTitle;
 
     const shouldOpen = openBySession.has(sessId) ? openBySession.get(sessId) : doneCount < items.length;
@@ -141,7 +139,6 @@ export function createPlanPanel(callbacks = {}) {
       chevEl.textContent = shouldOpen ? "▾" : "▸";
       programmaticToggle = false;
     }
-    summaryEl.setAttribute("aria-expanded", String(detailsEl.open));
     detailsEl.hidden = false;
 
     replaceContent(

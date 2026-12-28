@@ -56,7 +56,7 @@ export async function toggleSessionPlanMode({ store, api, bridge, rootEl, forceE
     const resp = await api.patchSession(sess.id, { approval_mode: nextApproval, params: nextParams });
     if (resp?.session) store.upsertSessionSummary(resp.session);
     if (!quiet) {
-      const msg = nextOn ? `Plan mode enabled (read-only · return: ${returnMode})` : `Plan mode exited (mode: ${nextApproval})`;
+      const msg = nextOn ? `Plan mode enabled (read-only, return: ${returnMode})` : `Plan mode exited (mode: ${nextApproval})`;
       announce(rootEl, msg);
       bridge?.showToast?.(msg, false);
     }
@@ -83,8 +83,8 @@ export async function activateGoalMode({ store, api, bridge, rootEl, quiet = fal
     const resp = await api.patchSession(sess.id, { approval_mode: nextMode, params: nextParams });
     if (resp?.session) store.upsertSessionSummary(resp.session);
     if (!quiet) {
-      const upgraded = prevMode !== nextMode ? ` · mode: Sandbox Auto` : "";
-      const msg = `Goal mode enabled (breakdown checklist · verified & supervised${upgraded})`;
+      const upgraded = prevMode !== nextMode ? ", mode: Sandbox Auto" : "";
+      const msg = `Goal mode enabled (breakdown checklist, verified and supervised${upgraded})`;
       announce(rootEl, msg);
       bridge?.showToast?.(msg, false);
     }
@@ -175,7 +175,7 @@ export async function toggleSessionAutopilot({ store, api, bridge, rootEl }) {
       ? (modeNote ? `Autopilot disabled (${modeNote})` : "Autopilot disabled for this chat")
       : modeNote
         ? `Autopilot enabled (${modeNote})`
-        : "Autopilot enabled (unlimited steps & time · runs until goal complete · verified & supervised)";
+        : "Autopilot enabled (unlimited steps and time, runs until goal complete, verified and supervised)";
     announce(rootEl, msg);
     bridge?.showToast?.(msg, false);
   } catch (err) {
@@ -353,7 +353,7 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
     "aria-label": "Host Mode: run outside the Seatbelt sandbox",
     title: "Toggle Host Mode (/host): file edits and shell commands may run on the live host; every outside-workspace action is screened by the Decision Model",
     on: { click: () => { if (!isAriaDisabled(hostBtn)) onToggleHost?.(); } },
-  }, h("span", { "aria-hidden": "true", text: "⚠" }), h("span", { text: "Host" }));
+  }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("alert")), h("span", { text: "Host" }));
 
   const presetLabelEl = h("span", { text: "Coding Agent ▾" });
   const presetBtn = h("button", {
@@ -431,7 +431,7 @@ export function createComposerToolbar({ inputId, onOpenSlash, onOpenMention, onA
         : cap.reason;
       hostBtn.setAttribute(
         "aria-label",
-        hostOn ? "Host Mode is on — actions may run outside the Seatbelt sandbox" : "Host Mode: run outside the Seatbelt sandbox"
+        hostOn ? "Host Mode is on: actions may run outside the Seatbelt sandbox" : "Host Mode: run outside the Seatbelt sandbox"
       );
       setAriaDisabled(hostBtn, noSession || !cap.allowed);
 

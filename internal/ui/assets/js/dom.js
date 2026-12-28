@@ -252,7 +252,7 @@ export function capPreviewText(text) {
   const tail = decoder.decode(bytes.subarray(bytes.byteLength - 3584));
   const omitted = bytes.byteLength - 7680;
   return {
-    text: `${head}\n… [${formatBytes(omitted)} omitted — open View Full Output] …\n${tail}`,
+    text: `${head}\n… [${formatBytes(omitted)} omitted: open View Full Output] …\n${tail}`,
     truncated: true,
   };
 }
@@ -274,7 +274,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 /**
  * Builds a small CSP-safe monochrome 14x14 SVG icon.
- * @param {"copy" | "check" | "undo" | "globe" | "paperclip" | "slash" | "at" | "autopilot" | "plan" | "folder" | "folder-open" | "chat" | "arrow-up" | "trash" | "external-link" | "archive" | "unarchive" | "panel-left-close" | "panel-left-open" | "plus" | "folder-plus" | "chevron-left" | "chevron-right"} name
+ * @param {"copy" | "check" | "undo" | "globe" | "paperclip" | "slash" | "at" | "autopilot" | "plan" | "folder" | "folder-open" | "chat" | "arrow-up" | "trash" | "external-link" | "archive" | "unarchive" | "panel-left-close" | "panel-left-open" | "plus" | "folder-plus" | "chevron-left" | "chevron-right" | "lock" | "shield" | "alert" | "edit"} name
  * @returns {SVGSVGElement}
  */
 export function iconSvg(name) {
@@ -306,7 +306,21 @@ export function iconSvg(name) {
     add("circle", { cx: "12", cy: "12", r: "4" });
     add("path", { d: "M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" });
   } else if (name === "autopilot") {
-    add("path", { d: "M13 2 3 14h8l-1 8 10-12h-8l1-8z" });
+    add("path", { d: "M17 2l4 4-4 4" });
+    add("path", { d: "M3 11v-1a4 4 0 0 1 4-4h14" });
+    add("path", { d: "M7 22l-4-4 4-4" });
+    add("path", { d: "M21 13v1a4 4 0 0 1-4 4H3" });
+  } else if (name === "lock") {
+    add("rect", { x: "4", y: "11", width: "16", height: "10", rx: "2" });
+    add("path", { d: "M8 11V7a4 4 0 0 1 8 0v4" });
+  } else if (name === "shield") {
+    add("path", { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" });
+  } else if (name === "alert") {
+    add("path", { d: "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" });
+    add("path", { d: "M12 9v4M12 17h.01" });
+  } else if (name === "edit") {
+    add("path", { d: "M12 20h9" });
+    add("path", { d: "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" });
   } else if (name === "plan") {
     add("path", { d: "M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01" });
   } else if (name === "folder") {

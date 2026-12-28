@@ -18,6 +18,8 @@ function parseAutomationPayload(run) {
   }
 }
 
+const TRIGGER_LABELS = { interval: "Interval", cron: "Schedule", fs_watch: "File watch", webhook: "Webhook", oneshot: "One-shot" };
+
 function renderAutomationCard(run, state, opts = {}) {
   const embedded = parseAutomationPayload(run);
   if (!embedded || !embedded.id) return renderToolCard(run, opts);
@@ -25,7 +27,7 @@ function renderAutomationCard(run, state, opts = {}) {
   const live = state.automationsById instanceof Map ? state.automationsById.get(embedded.id) : null;
   const auto = live || embedded;
   const tone = auto.auto_paused_reason ? "error" : (auto.enabled ? "ok" : "warn");
-  const statusLabel = auto.auto_paused_reason ? "⚠ Auto-Paused" : (auto.enabled ? "● Active" : "◇ Disabled · Draft");
+  const statusLabel = auto.auto_paused_reason ? "Auto-Paused" : (auto.enabled ? "Active" : "Draft");
 
   const dryRunBtn = h("button", {
     type: "button",
@@ -79,7 +81,7 @@ function renderAutomationCard(run, state, opts = {}) {
     h(
       "div",
       { className: "agent-auto-card-meta" },
-      h("span", { text: `Trigger: ${auto.trigger_type}` }),
+      h("span", { text: `Trigger: ${TRIGGER_LABELS[auto.trigger_type] || auto.trigger_type}` }),
       h("span", { text: `Policy: ${auto.policy_mode}` }),
       auto.workspace_path ? h("span", { className: "mono agent-auto-path", title: auto.workspace_path, text: auto.workspace_path }) : null
     ),

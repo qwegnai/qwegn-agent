@@ -25,27 +25,23 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
   let lastDatalistKey = "";
 
   const expandSidebarBtn = h("button", {
-    id: "agent-expand-sidebar-btn",
-    type: "button",
-    className: "agent-icon-btn",
-    "aria-label": "Expand sessions sidebar",
-    "aria-expanded": "false",
-    "aria-controls": "agent-sidebar",
-    title: "Expand sessions sidebar",
-    hidden: true,
+    id: "agent-expand-sidebar-btn", type: "button", className: "agent-icon-btn",
+    "aria-label": "Expand sessions sidebar", "aria-expanded": "false", "aria-controls": "agent-sidebar", title: "Expand sessions sidebar", hidden: true,
     on: {
       click: () => {
+        if (typeof window !== "undefined" && (callbacks.rootEl?.clientWidth || window.innerWidth) <= 900) {
+          callbacks.rootEl.classList.add("is-mobile-sidebar-open");
+          callbacks.rootEl.querySelector("#agent-collapse-sidebar-btn")?.focus();
+          return;
+        }
         store.setSidebarCollapsed(false);
         expandSidebarBtn.hidden = true;
-        const collapseBtn = callbacks.rootEl.querySelector("#agent-collapse-sidebar-btn");
-        if (collapseBtn instanceof HTMLElement) {
-          collapseBtn.focus();
-        }
+        callbacks.rootEl.querySelector("#agent-collapse-sidebar-btn")?.focus();
       },
     },
   }, iconSvg("panel-left-open"));
 
-  const headingEl = h("h2", {
+  const headingEl = h("h1", {
     id: "agent-main-heading",
     className: "sr-only",
     text: "Agent Conversation",
@@ -146,8 +142,8 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
   const authBtn = h("button", {
     id: "agent-vault-auth-btn",
     type: "button",
-    className: "btn btn-primary btn-sm",
-    text: "Authorize for Engine Vault",
+    className: "btn btn-sm",
+    text: "Authorize Memory Pack",
   });
 
   const vaultAuthBanner = h(
@@ -156,14 +152,14 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
       id: "agent-vault-auth-banner",
       className: "agent-vault-auth-banner",
       role: "region",
-      "aria-label": "Engine Vault authorization",
+      "aria-label": "Memory Pack authorization",
       hidden: true,
     },
     h(
       "span",
       { className: "agent-banner-text" },
-      h("span", { "aria-hidden": "true", text: "⚠" }),
-      " Workspace not authorized in Qwegn Engine for Vault v2 / .qwcache."
+      h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("alert")),
+      " Workspace not authorized in Qwegn Engine for Memory Pack (.qwcache)."
     ),
     authBtn
   );
@@ -402,7 +398,7 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     } finally {
       authorizing = false;
       authBtn.removeAttribute("aria-disabled");
-      authBtn.textContent = "Authorize for Engine Vault";
+      authBtn.textContent = "Authorize Memory Pack";
     }
   };
   authBtn.addEventListener("click", onAuthorizeVault);

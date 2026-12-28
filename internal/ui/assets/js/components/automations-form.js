@@ -5,6 +5,7 @@
 
 import { h } from "../dom.js";
 import { createSegmentedRadios } from "./settings-groups.js";
+import { exposureLabel } from "./vault-presets.js";
 
 const TRIGGER_OPTIONS = [
   ["auto-trig-interval", "interval", "Interval"],
@@ -31,8 +32,8 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
     )
   );
 
-  const nameInput = h("input", { type: "text", className: "input select-sm", placeholder: "e.g. Run Go tests on change" });
-  const wsInput = h("input", { type: "text", className: "input select-sm mono", placeholder: "Workspace directory" });
+  const nameInput = h("input", { id: "agent-auto-name", type: "text", className: "input select-sm", placeholder: "e.g. Run Go tests on change" });
+  const wsInput = h("input", { id: "agent-auto-ws", type: "text", className: "input select-sm mono" });
   const trigLabel = h("span", { id: "agent-auto-trig-label", className: "agent-field-label", text: "Trigger Type" });
   const trigSeg = createSegmentedRadios("agent-auto-trig-type", TRIGGER_OPTIONS, "agent-auto-trig-label");
   const cfgInput = h("textarea", { rows: "3", className: "input mono", placeholder: '{"every":"5m"}' });
@@ -64,7 +65,7 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
         syncUnscreenedHookGuard();
         markDirty();
       });
-      return h("label", { className: "agent-auto-secret-chip" }, cb, h("code", { className: "mono", text: s.name }), h("span", { className: "agent-vault-badge", dataset: { tone: "muted" }, text: s.exposure_mode }));
+      return h("label", { className: "agent-auto-secret-chip" }, cb, h("code", { className: "mono", text: s.name }), h("span", { className: "agent-vault-badge", dataset: { tone: "muted" }, text: exposureLabel(s.exposure_mode) }));
     });
     secretsListEl.replaceChildren(...nodes);
   }
@@ -159,7 +160,7 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
           const parts = ["✓ Valid draft"];
           if (Array.isArray(res.next_fire_times) && res.next_fire_times.length > 0) parts.push(`Next: ${res.next_fire_times[0]}`);
           if (res.watched_dir_count) parts.push(`Dirs: ${res.watched_dir_count}`);
-          setPreview(parts.join(" · "));
+          setPreview(parts.join("  "));
         } catch (err) {
           if (err?.name !== "AbortError") setError(err?.message || "Validation failed.");
         }
@@ -217,8 +218,8 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
       "div",
       { className: "agent-auto-form-grid" },
       h("p", { className: "agent-vault-hint", text: "Tip: Use + New Automation (Guided Setup) to describe your schedule and preflight condition in plain English with a Pre-Save Review." }),
-      h("label", null, h("span", { className: "agent-field-label", text: "Name" }), nameInput),
-      h("div", { className: "agent-auto-field-stack" }, h("span", { className: "agent-field-label", text: "Workspace" }), h("div", { className: "agent-auto-input-row" }, wsInput, pickBtn)),
+      h("label", { for: "agent-auto-name" }, h("span", { className: "agent-field-label", text: "Name" }), nameInput),
+      h("div", { className: "agent-auto-field-stack" }, h("label", { for: "agent-auto-ws", className: "agent-field-label", text: "Workspace" }), h("div", { className: "agent-auto-input-row" }, wsInput, pickBtn)),
       h("div", { className: "agent-auto-field-stack" }, trigLabel, trigSeg.groupEl),
       h("label", null, h("span", { className: "agent-field-label", text: "Trigger Config (Advanced JSON)" }), cfgInput),
       h("label", null, h("span", { className: "agent-field-label", text: "Preflight Script (optional)" }), preflightInput),

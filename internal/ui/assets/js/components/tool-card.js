@@ -436,7 +436,11 @@ export function renderToolCard(run, opts) {
     );
   }
 
+  const hasFiltered = rawOutput.includes("[QUARANTINED: prompt injection filtered");
   const bodyNodes = [];
+  if (hasFiltered) {
+    actions.push(h("button", { type: "button", className: "agent-filtered-cue", text: "Review filtered", on: { click: (ev) => jumpToFilteredWarning(ev.currentTarget, run.id) } }));
+  }
   if (actions.length > 0 || run.error_code || run.undone_at || String(run.guard_reason || "").startsWith("[unsandboxed]") || (run.source === "mcp" && run.server_name)) {
     const subMeta = [];
     if (String(run.guard_reason || "").startsWith("[unsandboxed]")) subMeta.push(h("span", { className: "agent-unsandboxed-pill mono", text: "unsandboxed" }));
@@ -462,37 +466,16 @@ export function renderToolCard(run, opts) {
   }
   if (run.tool_name === "run_shell") bodyNodes.push(h("p", { className: "agent-tool-note", text: "Shell filesystem changes cannot be undone automatically." }));
 
-  const leftNodes = [
-    h("span", { className: `agent-pill-glyph is-${status}`, "aria-hidden": "true", text: meta.glyph }),
-    h("code", { className: "agent-pill-name mono", text: run.tool_name || "tool" }),
-  ];
+  const leftNodes = [h("span", { className: `agent-pill-glyph is-${status}`, "aria-hidden": "true", text: meta.glyph }), h("code", { className: "agent-pill-name mono", text: run.tool_name || "tool" })];
   if (targetSummary) leftNodes.push(h("span", { className: "agent-pill-preview mono", text: targetSummary }));
-
   const rightNodes = [];
-  if (rawOutput.includes("[QUARANTINED: prompt injection filtered")) {
-    rightNodes.push(h("button", { type: "button", className: "agent-filtered-cue", title: "Click to inspect filtered prompt-injection content", text: "⚠ Filtered", on: { click: (ev) => { ev.preventDefault(); ev.stopPropagation(); jumpToFilteredWarning(ev.currentTarget, run.id); } } }));
-  }
-  if (run.tool_name === "edit_file" && run.diff_unified) {
-    rightNodes.push(createDiffStatEl(run.diff_unified));
-  }
+  if (hasFiltered) rightNodes.push(h("span", { className: "agent-filtered-cue", text: "Filtered" }));
+  if (run.tool_name === "edit_file" && run.diff_unified) rightNodes.push(createDiffStatEl(run.diff_unified));
   if (duration) rightNodes.push(h("span", { className: "agent-pill-dur mono", text: duration }));
   if (status === "running") rightNodes.push(h("span", { className: "agent-pill-dur", text: "running" }));
   rightNodes.push(h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: "▸" }));
-
-  return h(
-    "details",
-    {
-      className: `agent-compact-pill agent-tool-card is-${status}`,
-      dataset: { toolRunId: run.id, status },
-      open: opts.isOpen ? true : null,
-      on: { toggle: (ev) => opts.onToggleOpen(run.id, Boolean(ev.currentTarget?.open)) },
-    },
-    h(
-      "summary",
-      { className: "agent-compact-pill-summary" },
-      h("span", { className: "agent-compact-pill-left" }, leftNodes),
-      h("span", { className: "agent-compact-pill-right" }, rightNodes)
-    ),
+  return h("details", { className: `agent-compact-pill agent-tool-card is-${status}`, dataset: { toolRunId: run.id, status }, open: opts.isOpen ? true : null, on: { toggle: (ev) => opts.onToggleOpen(run.id, Boolean(ev.currentTarget?.open)) } },
+    h("summary", { className: "agent-compact-pill-summary" }, h("span", { className: "agent-compact-pill-left" }, leftNodes), h("span", { className: "agent-compact-pill-right" }, rightNodes)),
     h("div", { className: "agent-tool-body agent-compact-pill-body" }, bodyNodes)
   );
 }

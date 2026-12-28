@@ -40,7 +40,7 @@ export async function submitComposerOrQueue(opts) {
   const session = store.getState().activeSession;
   if (!session) return;
   if (session.status === "archived") {
-    announce(callbacks?.rootEl, "This conversation is archived — unarchive it to continue.", "assertive");
+    announce(callbacks?.rootEl, "This conversation is archived. Unarchive it to continue.", "assertive");
     return;
   }
 
@@ -169,7 +169,7 @@ export async function executePlanPanelAction({ action, store, api, bridge, rootE
     announce(rootEl, "Plan approved; executing step by step", "assertive");
   } catch (err) {
     const msg = err?.code === "SESSION_BUSY"
-      ? "Session is busy — wait for the current turn to finish (or use Stop) before approving the plan."
+      ? "Session is busy. Wait for the current turn to finish (or use Stop) before approving the plan."
       : err?.message || "Plan action failed.";
     bridge?.showToast?.(msg, true);
     announce(rootEl, msg, "assertive");

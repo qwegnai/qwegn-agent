@@ -3,7 +3,7 @@
  * Tool Permissions, Network Access Rules, Browser Actuation Permissions, and Environment Variables.
  */
 
-import { h, replaceContent } from "../dom.js";
+import { h, iconSvg, replaceContent } from "../dom.js";
 import { createVaultSubview } from "./settings-vault.js";
 
 const FORBIDDEN_ENV_KEYS = new Set([
@@ -27,7 +27,7 @@ function validateEnvKey(key) {
 }
 
 function createSubviewShell(id, title, onBack) {
-  const backBtn = h("button", { type: "button", className: "btn btn-sm", text: "← Back", on: { click: onBack } });
+  const backBtn = h("button", { type: "button", className: "btn btn-sm", on: { click: onBack } }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("chevron-left")), "Back");
   const heading = h("h2", { id: `${id}-title`, className: "agent-subview-title", tabindex: "-1", text: title });
   const body = h("div", { className: "agent-field-row" });
   const root = h(
@@ -217,7 +217,7 @@ export function createSettingsSubviews({ api, store, onBack, onOpenVault, onVaul
 
     const vaultCallout = h("div", { className: "agent-vault-callout" },
       h("span", { text: "Need to store API keys or tokens safely? Use the write-only Secrets Vault instead." }),
-      h("button", { type: "button", className: "btn btn-sm", text: "Open Secrets Vault →", on: { click: () => onOpenVault?.() } })
+      h("button", { type: "button", className: "btn btn-sm", text: "Open Secrets Vault", on: { click: () => onOpenVault?.() } })
     );
     if (rows.length === 0) {
       replaceContent(envView.body, [
@@ -251,7 +251,7 @@ export function createSettingsSubviews({ api, store, onBack, onOpenVault, onVaul
     const sid = store.getState().activeSessionId;
     const sessionHost = h("div", { className: "agent-field-row" }, h("p", { className: "agent-env-empty", text: sid ? "Loading session allow rules…" : "Open a session to inspect or revoke session allow rules." }));
     replaceContent(toolsView.body, [
-      h("p", { className: "agent-locked-note mono" }, h("span", { "aria-hidden": "true", text: "🔒" }), " Disk tool_rules (deny / ask / allow) are edited in ~/.qwg/agent/settings.json."),
+      h("p", { className: "agent-locked-note mono" }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("lock")), " Disk tool_rules (deny / ask / allow) are edited in ~/.qwg/agent/settings.json."),
       h("h3", { className: "agent-field-label", text: "Deny rules" }),
       renderRuleList(tr.deny, "No custom deny rules."),
       h("h3", { className: "agent-field-label", text: "Ask rules" }),
@@ -307,7 +307,7 @@ export function createSettingsSubviews({ api, store, onBack, onOpenVault, onVaul
   function renderNetworkSubview(settings) {
     const l = settings?.locked || {};
     replaceContent(netView.body, [
-      h("p", { className: "agent-locked-note mono" }, h("span", { "aria-hidden": "true", text: "🔒" }), " Network rules are disk-locked in ~/.qwg/agent/settings.json."),
+      h("p", { className: "agent-locked-note mono" }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("lock")), " Network rules are disk-locked in ~/.qwg/agent/settings.json."),
       h("h3", { className: "agent-field-label", text: "Allowed domains (web_domain_allowlist)" }),
       renderRuleList(l.web_domain_allowlist, "All public domains allowed (SSRF still blocked)."),
       h("h3", { className: "agent-field-label", text: "Denied domains (web_domain_denylist)" }),
@@ -321,7 +321,7 @@ export function createSettingsSubviews({ api, store, onBack, onOpenVault, onVaul
   function renderBrowserSubview(settings) {
     const l = settings?.locked || {};
     replaceContent(browserView.body, [
-      h("p", { className: "agent-locked-note mono" }, h("span", { "aria-hidden": "true", text: "🔒" }), " Browser URL rules are disk-locked in ~/.qwg/agent/settings.json."),
+      h("p", { className: "agent-locked-note mono" }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("lock")), " Browser URL rules are disk-locked in ~/.qwg/agent/settings.json."),
       h("div", { className: "agent-drill-row" }, h("div", { className: "agent-setting-row-copy" }, h("span", { className: "agent-setting-row-title", text: "Execute URLs" }), h("span", { className: "agent-setting-row-desc", text: "Allow/deny agent browser actuation access to specific URLs." })), h("span", { className: "agent-count-badge mono", text: String((l.browser_url_allowlist?.length || 0) + (l.browser_url_denylist?.length || 0)) })),
       renderRuleList(l.browser_url_allowlist, "Allowlist empty (all non-denied URLs governed by approval mode)."),
       renderRuleList(l.browser_url_denylist, "No denied browser URLs."),

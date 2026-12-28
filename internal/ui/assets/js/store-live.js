@@ -39,7 +39,7 @@ export function appendLiveOutput(prev, chunk, serverTruncated) {
     entry.truncated = true;
   }
   const omitted = Math.max(0, entry.totalBytes - entry.headBytes.byteLength - entry.tailBytes.byteLength);
-  entry.text = `${utf8Decoder.decode(entry.headBytes)}\n… [${formatBytes(omitted)} omitted — open View Full Output] …\n${utf8Decoder.decode(entry.tailBytes)}`;
+  entry.text = `${utf8Decoder.decode(entry.headBytes)}\n… [${formatBytes(omitted)} omitted: open View Full Output] …\n${utf8Decoder.decode(entry.tailBytes)}`;
   return entry;
 }
 

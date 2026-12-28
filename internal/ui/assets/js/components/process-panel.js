@@ -140,7 +140,7 @@ export function createProcessPanel({ api, bridge, rootEl }) {
     for (const p of procs) {
       if (p.running) runningCount++;
     }
-    badgeEl.textContent = runningCount > 0 ? `${runningCount} running · ${procs.length} total` : `${procs.length} exited`;
+    badgeEl.textContent = runningCount > 0 ? `${runningCount} running, ${procs.length} total` : `${procs.length} exited`;
 
     const shouldOpen = openBySession.has(currentSessionId) ? openBySession.get(currentSessionId) : runningCount > 0;
     if (detailsEl.open !== shouldOpen) {

@@ -29,6 +29,8 @@ export function createMcpPanel(container, store, api, callbacks) {
   let reconnecting = new Set();
   let mutating = new Set();
   let reloadingAll = false;
+  let hasLoaded = false;
+  let loadError = "";
 
   const chevEl = h("span", { className: "agent-pill-chev", text: "▾", "aria-hidden": "true" });
   const summaryNumEl = h("span", { className: "agent-mcp-summary-num", text: "0/0" });
@@ -122,18 +124,21 @@ export function createMcpPanel(container, store, api, callbacks) {
       callbacks?.bridge?.showToast?.(msg, false);
     } catch (err) {
       const msg = err?.message || "Failed to reload MCP servers.";
+      loadError = msg;
       try {
         const cur = await api.listMcpServers();
-        if (Array.isArray(cur?.servers)) store.setMcpServers(cur.servers, cur.presets);
+        if (Array.isArray(cur?.servers)) { loadError = ""; store.setMcpServers(cur.servers, cur.presets); }
       } catch {
         // ignore fallback status fetch failure
       }
       callbacks?.bridge?.showToast?.(msg, true);
       announce(callbacks?.rootEl, msg, "assertive");
     } finally {
+      hasLoaded = true;
       reloadingAll = false;
       refreshBtn.disabled = false;
       refreshBtn.classList.remove("is-reloading");
+      render(store.getState());
     }
   }
 
@@ -177,26 +182,7 @@ export function createMcpPanel(container, store, api, callbacks) {
 
   async function removeServer(srv) {
     if (!srv?.name || mutating.has(srv.name)) return;
-    if (typeof window !== "undefined" && typeof window.confirm === "function") {
-      if (!window.confirm(`Remove MCP server "${srv.name}" from ~/.qwg/agent-mcp.json?`)) return;
-    }
-    mutating.add(srv.name);
-    render(store.getState());
-    try {
-      const res = await api.removeMcpServer(srv.name);
-      if (expandedServerId === srv.id) expandedServerId = null;
-      if (Array.isArray(res?.servers)) store.setMcpServers(res.servers, res.presets);
-      const msg = `Removed MCP server ${srv.name}`;
-      announce(callbacks?.rootEl, msg);
-      callbacks?.bridge?.showToast?.(msg, false);
-    } catch (err) {
-      const msg = err?.message || `Failed to remove ${srv.name}.`;
-      callbacks?.bridge?.showToast?.(msg, true);
-      announce(callbacks?.rootEl, msg, "assertive");
-    } finally {
-      mutating.delete(srv.name);
-      render(store.getState());
-    }
+    mcpDialog.openRemoveConfirm(srv.name);
   }
 
   function renderPresetsSection(servers, presets) {
@@ -244,7 +230,18 @@ export function createMcpPanel(container, store, api, callbacks) {
 
     const presetNode = renderPresetsSection(servers, presets);
     if (servers.length === 0) {
-      replaceContent(listEl, [h("div", { className: "agent-mcp-origin", text: "Checking MCP servers…" }), presetNode]);
+      if (loadError) {
+        replaceContent(listEl, [
+          h("div", { className: "agent-mcp-origin agent-field-error", role: "alert", text: loadError }),
+          h("button", { type: "button", className: "btn btn-sm", text: "Retry", on: { click: () => { loadError = ""; void refreshAllServers(); } } }),
+          presetNode,
+        ]);
+      } else {
+        replaceContent(listEl, [
+          h("div", { className: "agent-mcp-origin", text: hasLoaded ? "No MCP servers configured. Click + to add one." : "Checking MCP servers…" }),
+          presetNode,
+        ]);
+      }
       return;
     }
 
@@ -262,7 +259,7 @@ export function createMcpPanel(container, store, api, callbacks) {
           type: "button",
           className: "agent-mcp-left",
           "aria-expanded": isExpanded ? "true" : "false",
-          title: `${srv.name} (${STATUS_LABEL[st] || st}) — ${srv.note || srv.origin || "MCP server"}`,
+          title: `${srv.name} (${STATUS_LABEL[st] || st}): ${srv.note || srv.origin || "MCP server"}`,
           on: {
             click: () => {
               expandedServerId = expandedServerId === srv.id ? null : srv.id;
@@ -354,6 +351,7 @@ export function createMcpPanel(container, store, api, callbacks) {
 
   return {
     update(state) {
+      if (Array.isArray(state?.mcpServers) && state.mcpServers.length > 0) { hasLoaded = true; loadError = ""; }
       render(state);
     },
     destroy() {

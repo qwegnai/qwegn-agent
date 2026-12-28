@@ -3,7 +3,7 @@
  * Secrets created from a chat session are STRICTLY scoped to that session (scope: "session").
  */
 
-import { h, replaceContent } from "../dom.js";
+import { h, iconSvg, replaceContent } from "../dom.js";
 import { renderSecretEntryCard } from "./secret-entry-card.js";
 import { detectSecretSuggestion, EXPOSURE_MODES, isHTTPMode, modeDefaults, splitCsv, validateVaultName } from "./vault-presets.js";
 
@@ -15,7 +15,7 @@ export function createSecretPasteHint({ composerInput, store, api, bridge, onOpe
   let formOpen = false;
   let activeSuggestion = null;
 
-  const msgEl = h("span", { text: "⚠ Sensitive credential detected. Save as a session-only secret instead of sending in chat?" });
+  const msgEl = h("span", { text: "Sensitive credential detected. Save as a session-only secret instead of sending in chat?" });
   const addBtn = h("button", { type: "button", className: "btn btn-primary btn-sm", text: "+ Add Session Secret" });
   const vaultBtn = h("button", { type: "button", className: "btn btn-sm", text: "Open Vault" });
   const dismissBtn = h("button", { type: "button", className: "btn btn-sm", text: "Dismiss" });
@@ -38,22 +38,22 @@ export function createSecretPasteHint({ composerInput, store, api, bridge, onOpe
   function renderQuickSessionForm(suggestion) {
     const sessionId = store?.getState?.()?.activeSessionId || "";
     const nameInput = h("input", {
-      type: "text", className: "input mono select-sm", value: suggestion?.name || "API_SECRET",
-      "aria-label": "Secret name", autocorrect: "off", autocapitalize: "none", spellcheck: false,
+      id: "secret-paste-name", type: "text", className: "input mono select-sm", value: suggestion?.name || "API_SECRET",
+      autocorrect: "off", autocapitalize: "none", spellcheck: false,
     });
-    const modeSel = h("select", { className: "select select-sm", "aria-label": "Exposure mode" },
-      EXPOSURE_MODES.map((m) => h("option", { value: m.id, text: m.id, selected: m.id === (suggestion?.mode || "http") }))
+    const modeSel = h("select", { id: "secret-paste-mode", className: "select select-sm" },
+      EXPOSURE_MODES.map((m) => h("option", { value: m.id, text: m.short || m.id, selected: m.id === (suggestion?.mode || "http") }))
     );
     const targetInput = h("input", {
-      type: "text", className: "input mono select-sm",
+      id: "secret-paste-target", type: "text", className: "input mono select-sm",
       value: isHTTPMode(suggestion?.mode || "http") ? (suggestion?.hosts || "") : (suggestion?.bins || ""),
-      placeholder: "api.example.com (hosts or binaries)", "aria-label": "Allowed hosts or binaries",
+      placeholder: "api.example.com (hosts or binaries)",
       autocorrect: "off", autocapitalize: "none", spellcheck: false,
     });
     const valInput = h("input", {
-      type: "password", className: "input mono select-sm",
-      value: capturedValue, autocomplete: "new-password", "aria-label": "Secret value (no reveal)",
-      placeholder: "Secret value (blind, never revealed)",
+      id: "secret-paste-value", type: "password", className: "input mono select-sm",
+      value: capturedValue, autocomplete: "new-password",
+      placeholder: "Blind, never revealed",
     });
     const errEl = h("span", { className: "agent-field-error", role: "alert", hidden: true });
     const saveBtn = h("button", { type: "button", className: "btn btn-primary btn-sm", text: "Seal for This Session" });
@@ -107,11 +107,16 @@ export function createSecretPasteHint({ composerInput, store, api, bridge, onOpe
     formHost.hidden = false;
     replaceContent(formHost, [
       h("div", { className: "agent-vault-row-title" },
-        h("span", { className: "agent-vault-badge", dataset: { tone: "warn" }, text: "🔒 Session-Only" }),
+        h("span", { className: "agent-vault-badge", dataset: { tone: "warn" } }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("lock")), "Session-Only"),
         h("span", { className: "agent-vault-hint", text: "Available strictly inside this chat session (deleted with the session)." })
       ),
-      h("div", { className: "agent-secret-paste-grid" }, nameInput, modeSel, targetInput),
-      valInput, errEl,
+      h("div", { className: "agent-secret-paste-grid" },
+        h("div", { className: "agent-vault-field" }, h("label", { for: "secret-paste-name", className: "agent-field-label", text: "Name" }), nameInput),
+        h("div", { className: "agent-vault-field" }, h("label", { for: "secret-paste-mode", className: "agent-field-label", text: "Mode" }), modeSel),
+        h("div", { className: "agent-vault-field" }, h("label", { for: "secret-paste-target", className: "agent-field-label", text: "Targets" }), targetInput)
+      ),
+      h("div", { className: "agent-vault-field" }, h("label", { for: "secret-paste-value", className: "agent-field-label", text: "Secret value" }), valInput),
+      errEl,
       h("div", { className: "agent-row-actions" }, cancelBtn, saveBtn),
     ]);
     nameInput.focus({ preventScroll: true });
@@ -135,7 +140,7 @@ export function createSecretPasteHint({ composerInput, store, api, bridge, onOpe
     const hit = detectSecretSuggestion(text);
     activeSuggestion = hit;
     if (!hit) { el.hidden = true; return; }
-    msgEl.textContent = `⚠ Sensitive ${hit.label} detected. Save as a session-only secret instead of sending in chat?`;
+    msgEl.textContent = `Sensitive ${hit.label} detected. Save as a session-only secret instead of sending in chat?`;
     el.hidden = false;
   };
   const onPaste = (ev) => {
@@ -144,7 +149,7 @@ export function createSecretPasteHint({ composerInput, store, api, bridge, onOpe
     if (hit) {
       dismissed = false;
       activeSuggestion = hit;
-      msgEl.textContent = `⚠ Sensitive ${hit.label} detected. Save as a session-only secret instead of sending in chat?`;
+      msgEl.textContent = `Sensitive ${hit.label} detected. Save as a session-only secret instead of sending in chat?`;
       el.hidden = false;
     }
   };

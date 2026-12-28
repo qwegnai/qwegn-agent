@@ -26,14 +26,14 @@ export function createAttachedFolders({ store, api, bridge, rootEl, onError }) {
     id: "agent-attached-roots",
     className: "agent-attached-roots",
     role: "group",
-    "aria-label": "Folders attached to this session",
+    "aria-labelledby": "agent-attached-roots-label",
     hidden: true,
   });
 
   const rowEl = h(
     "div",
     { className: "agent-workspace-form" },
-    h("label", { className: "agent-field-label", text: "Attached folders" }),
+    h("span", { id: "agent-attached-roots-label", className: "agent-field-label", text: "Attached folders" }),
     listEl
   );
 

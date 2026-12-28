@@ -21,10 +21,18 @@ function shortWorkspace(p) {
   return parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : p;
 }
 
+const TRIGGER_LABELS = {
+  interval: "Interval",
+  cron: "Schedule",
+  fs_watch: "File watch",
+  webhook: "Webhook",
+  oneshot: "One-shot",
+};
+
 function autoStatePill(auto) {
-  if (auto.auto_paused_reason) return { tone: "error", label: "⚠ Auto-Paused" };
-  if (auto.enabled) return { tone: "ok", label: "● Active" };
-  return { tone: "warn", label: "◇ Disabled · Draft" };
+  if (auto.auto_paused_reason) return { tone: "error", label: "Auto-Paused" };
+  if (auto.enabled) return { tone: "ok", label: "Active" };
+  return { tone: "warn", label: "Draft" };
 }
 
 export function createAutomationsDrawer(rootEl, { store, api, bridge, controller, toolDialogs, onSelectSession, onGuideAutomation }) {
@@ -221,7 +229,8 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
         return;
       }
       if (targetView === "list" && prev?.autoId) {
-        const fallback = listContainer.querySelector(`[data-auto-id="${prev.autoId}"]`);
+        const safeId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(prev.autoId) : String(prev.autoId).replace(/"/g, "");
+        const fallback = listContainer.querySelector(`[data-auto-id="${safeId}"]`);
         if (fallback) fallback.focus();
       }
     });
@@ -230,11 +239,15 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
   function renderList(state) {
     const sum = state.automationSummary;
     if (sum) {
-      summaryEl.textContent = `Workers: ${sum.active_runs}/${sum.max_concurrency} · Watches: ${sum.watched_dirs}/${sum.global_watch_budget}${sum.low_power ? " · Low Power" : ""}${sum.interactive_busy ? " · Yielding to chat" : ""}`;
+      const parts = [`Workers ${sum.active_runs}/${sum.max_concurrency}`, `Watches ${sum.watched_dirs}/${sum.global_watch_budget}`];
+      if (sum.low_power) parts.push("Low power");
+      if (sum.interactive_busy) parts.push("Yielding to chat");
+      summaryEl.textContent = parts.join("  ");
     } else {
       summaryEl.textContent = "";
     }
-    const items = Array.from((state.automationsById || new Map()).values())
+    const allItems = Array.from((state.automationsById || new Map()).values());
+    const items = allItems
       .filter((a) => {
         if (activeFilter === "enabled" && !a.enabled) return false;
         if (activeFilter === "disabled" && (a.enabled || a.auto_paused_reason)) return false;
@@ -244,8 +257,22 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
       })
       .sort((a, b) => a.name.localeCompare(b.name));
 
+    if (allItems.length === 0) {
+      replaceContent(listContainer, [
+        h("p", { className: "agent-auto-menu-sub", text: "No automations yet. Create one to run tasks on a schedule or file change." }),
+        h("button", { type: "button", className: "btn btn-sm", text: "Create Automation", on: { click: () => { close(); void onGuideAutomation?.(); } } }),
+      ]);
+      return;
+    }
     if (items.length === 0) {
-      replaceContent(listContainer, [h("p", { className: "agent-auto-menu-sub", text: "No automations match this filter." })]);
+      replaceContent(listContainer, [
+        h("p", { className: "agent-auto-menu-sub", text: "No automations match this filter." }),
+        h("button", { type: "button", className: "btn btn-sm", text: "Clear Filters", on: { click: () => {
+          activeFilter = "all"; searchQuery = ""; searchInput.value = "";
+          for (const c of chipEls) c.btn.setAttribute("aria-pressed", c.key === "all" ? "true" : "false");
+          renderList(store.getState());
+        } } }),
+      ]);
       return;
     }
     replaceContent(listContainer, items.map((a) => {
@@ -267,7 +294,7 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
         h(
           "div",
           { className: "agent-auto-card-meta" },
-          h("span", { text: a.trigger_type }),
+          h("span", { text: TRIGGER_LABELS[a.trigger_type] || a.trigger_type }),
           h("span", { text: a.policy_mode }),
           a.workspace_path ? h("span", { className: "mono agent-auto-path", title: a.workspace_path, text: shortWorkspace(a.workspace_path) }) : null
         )

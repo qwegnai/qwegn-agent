@@ -90,7 +90,7 @@ export async function handleSlashCommand(cmd, { store, api, bridge, callbacks, p
     try {
       const res = await api.compactSession(sess.id);
       store.applyCompactionResult(res);
-      if (res?.noop) bridge?.showToast?.("Nothing to compact — no additional token savings available.", false);
+      if (res?.noop) bridge?.showToast?.("Nothing to compact: no additional token savings available.", false);
     }
     catch (err) { bridge?.showToast?.(err?.message || "Compaction failed.", true); }
     return;

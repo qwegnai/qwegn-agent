@@ -50,7 +50,7 @@ export function buildSessionItemNode(session, state, opts = {}) {
   const titleText = session.title || "Untitled session";
   const metaTitle = archivedMode && session.archived_at
     ? `Archived ${formatRelativeTime(session.archived_at)}`
-    : `${badge.label} · ${formatRelativeTime(session.updated_at)}`;
+    : `${badge.label}, ${formatRelativeTime(session.updated_at)}`;
 
   const selectBtn = h(
     "button",

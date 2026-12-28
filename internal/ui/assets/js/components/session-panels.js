@@ -53,8 +53,8 @@ export function createSessionPanels({ store, api, bridge, rootEl, onOpenAutomati
     if (!isAuto) return;
     const isDryRun = String(sess.title || "").startsWith("[Dry-Run]");
     autoBannerText.textContent = isDryRun
-      ? "Dry-Run Session · Approve actions to harvest automation grants."
-      : "Automation Run · Unattended sandbox execution history.";
+      ? "Dry-Run Session: approve actions to harvest automation grants."
+      : "Automation Run: unattended sandbox execution history.";
   }
 
   return {

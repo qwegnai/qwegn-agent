@@ -4,8 +4,8 @@
  * Supports all 6 exposure modes (http, http_basic, http_hmac, totp, pipe_fd, env).
  */
 
-import { h, replaceContent } from "../dom.js";
-import { isHTTPMode, modeDefaults } from "./vault-presets.js";
+import { h, iconSvg, replaceContent } from "../dom.js";
+import { exposureLabel, isHTTPMode, modeDefaults } from "./vault-presets.js";
 
 function formatCountdown(expiresAt) {
   const expMs = Date.parse(expiresAt || "");
@@ -43,23 +43,28 @@ export function renderSecretEntryCard(req, { sessionId, api, bridge }) {
     if (txt === "0s") window.clearInterval(iv);
   }, 1000);
 
+  const idPrefix = String(req?.id || "sec").replace(/[^A-Za-z0-9_-]/g, "");
+  const valId = `secret-val-${idPrefix}`;
+  const userId = `secret-user-${idPrefix}`;
+  const passId = `secret-pass-${idPrefix}`;
+  const pickId = `secret-pick-${idPrefix}`;
   const errEl = h("p", { className: "agent-field-error", role: "alert", hidden: true });
   const valInput = h("input", {
-    type: "password", className: "input mono select-sm",
+    id: valId, type: "password", className: "input mono select-sm",
     placeholder: reqMode === "totp" ? "otpauth://totp/... or Base32 seed (never revealed)" : `Enter value for ${req.secret_name} (never revealed)`,
     autocomplete: "new-password", autocorrect: "off", autocapitalize: "none", spellcheck: false,
   });
-  const userInput = h("input", { type: "text", className: "input mono select-sm", placeholder: "Username", autocomplete: "off" });
-  const passInput = h("input", { type: "password", className: "input mono select-sm", placeholder: "Password / token (never revealed)", autocomplete: "new-password" });
-  const pickSel = h("select", { className: "select select-sm", "aria-label": "Choose existing Vault secret" },
+  const userInput = h("input", { id: userId, type: "text", className: "input mono select-sm", placeholder: "Username", autocomplete: "off" });
+  const passInput = h("input", { id: passId, type: "password", className: "input mono select-sm", placeholder: "Password / token (never revealed)", autocomplete: "new-password" });
+  const pickSel = h("select", { id: pickId, className: "select select-sm" },
     h("option", { value: "", text: "Loading Vault secrets…" })
   );
   const newPane = h("div", { className: "agent-vault-field" },
-    h("label", { className: "agent-field-label", text: "New Secret Value (session-only, blind, zero reveal)" }),
+    h("label", { for: isBasic ? userId : valId, className: "agent-field-label", text: "New Secret Value (session-only, blind, zero reveal)" }),
     isBasic ? h("div", { className: "agent-vault-grid" }, userInput, passInput) : valInput
   );
   const existingPane = h("div", { className: "agent-vault-field", hidden: true },
-    h("label", { className: "agent-field-label", text: "Select Existing Secret (shared or this session)" }),
+    h("label", { for: pickId, className: "agent-field-label", text: "Select Existing Secret (shared or this session)" }),
     pickSel
   );
 
@@ -155,9 +160,9 @@ export function renderSecretEntryCard(req, { sessionId, api, bridge }) {
   const el = h("div", { className: "agent-secret-card", role: "region", "aria-label": `Secret request for ${req.secret_name}` },
     h("div", { className: "agent-vault-card-head" },
       h("div", { className: "agent-vault-row-title" },
-        h("span", { className: "agent-vault-badge", dataset: { tone: "warn" }, text: "🔒 Secret Required" }),
+        h("span", { className: "agent-vault-badge", dataset: { tone: "warn" } }, h("span", { "aria-hidden": "true", className: "agent-inline-icon" }, iconSvg("lock")), "Secret Required"),
         h("code", { className: "mono agent-vault-name", text: req.secret_name }),
-        h("span", { className: "agent-vault-badge", dataset: { tone: "muted" }, text: reqMode }),
+        h("span", { className: "agent-vault-badge", dataset: { tone: "muted" }, text: exposureLabel(reqMode) }),
         h("span", { className: "agent-vault-badge", dataset: { tone: "muted" }, text: "Session-Only" })
       ),
       timerEl

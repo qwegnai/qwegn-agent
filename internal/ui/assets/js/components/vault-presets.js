@@ -17,12 +17,12 @@ export const RESERVED_KEYS = new Set([
 ]);
 
 export const EXPOSURE_MODES = [
-  { id: "http", label: "HTTPS Bearer / Header (vault_http — recommended)", short: "http", kind: "http", hdrName: "Authorization", hdrFmt: "Bearer {{secret}}" },
-  { id: "http_basic", label: "HTTPS Basic Auth (user + password)", short: "http_basic", kind: "http", hdrName: "Authorization", hdrFmt: "Basic {{basic}}" },
-  { id: "http_hmac", label: "Outbound Webhook HMAC-SHA256 Signing", short: "http_hmac", kind: "http", hdrName: "X-Signature-256", hdrFmt: "sha256={{signature}}" },
-  { id: "totp", label: "2FA / TOTP Seed (RFC 6238)", short: "totp", kind: "totp", hdrName: "", hdrFmt: "" },
-  { id: "pipe_fd", label: "Pipe FD 3 (direct-exec CLI stdin)", short: "pipe_fd", kind: "bin", hdrName: "", hdrFmt: "" },
-  { id: "env", label: "Scoped Env (legacy CLI / stdio MCP)", short: "env", kind: "bin", hdrName: "", hdrFmt: "" },
+  { id: "http", label: "HTTPS Bearer / Header (vault_http, recommended)", short: "HTTPS header", kind: "http", hdrName: "Authorization", hdrFmt: "Bearer {{secret}}" },
+  { id: "http_basic", label: "HTTPS Basic Auth (user + password)", short: "Basic auth", kind: "http", hdrName: "Authorization", hdrFmt: "Basic {{basic}}" },
+  { id: "http_hmac", label: "Outbound Webhook HMAC-SHA256 Signing", short: "HMAC header", kind: "http", hdrName: "X-Signature-256", hdrFmt: "sha256={{signature}}" },
+  { id: "totp", label: "2FA / TOTP Seed (RFC 6238)", short: "TOTP code", kind: "totp", hdrName: "", hdrFmt: "" },
+  { id: "pipe_fd", label: "Pipe FD 3 (direct-exec CLI stdin)", short: "Stdin pipe", kind: "bin", hdrName: "", hdrFmt: "" },
+  { id: "env", label: "Scoped Env (legacy CLI / stdio MCP)", short: "Env var", kind: "bin", hdrName: "", hdrFmt: "" },
 ];
 
 export function isHTTPMode(mode) {
@@ -31,6 +31,10 @@ export function isHTTPMode(mode) {
 
 export function modeDefaults(mode) {
   return EXPOSURE_MODES.find((m) => m.id === mode) || EXPOSURE_MODES[0];
+}
+
+export function exposureLabel(mode) {
+  return EXPOSURE_MODES.find((m) => m.id === mode)?.short || String(mode || "Secret");
 }
 
 export function validateVaultName(name) {
