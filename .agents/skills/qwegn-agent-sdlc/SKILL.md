@@ -29,6 +29,7 @@ Follow this cadence on every `qwegn-agent` task so `main` stays green for `qwegn
    - Keep all Go packages `linux/amd64`-compilable (`make check-cross`): isolate darwin-only syscalls (e.g. `unix.Sysctl`) into `*_darwin.go`/`*_other.go`, keep host-specific tests (e.g. `doctor_test.go`) host-aware without weakening production checks, and place `//go:build ignore` on line 1 of any `.go` helper script under `scripts/`.
    - Keep every file under `internal/ui/assets/` `<= 500` lines (`800` hard cap), 100% offline, zero `innerHTML` (even inside JS comments — `internal/ui/embed_test.go` scans raw asset text), zero inline `on*=` handlers.
    - Write hermetic tests: use `RealHomeDir: filepath.Join(base, "home")`, inject `sandbox.WithHostEnvProvider` or mock `sandbox.Runner`, register shared teardown with `t.Cleanup(...)` when subtests call `t.Parallel()`, canonicalize temp paths via `filepath.EvalSymlinks` on macOS (`/var` -> `/private/var`), and keep `goleak` clean.
+   - When changing policy rule loading or `EvalResult` fields, update both single-tool (`internal/policy/evaluator.go`, `internal/loop/tool_exec.go`) and batch/parallel-wave (`internal/policy/batch.go`, `internal/loop/parallel_tools.go`) paths in the same change.
    - Sync affected `docs/specs/*.md` if protocols, policy modes, storage schemas, or UI contracts changed.
 4. **Run Full Verification Gates Inside the Worktree:**
    - Enable the tracked `.githooks/pre-push` hook once per clone with `make install-hooks` (`core.hooksPath=.githooks`; bypass only via `QWG_SKIP_PRE_PUSH=1`).
@@ -76,3 +77,4 @@ Follow this cadence on every `qwegn-agent` task so `main` stays green for `qwegn
 | `internal/ui/embed_test.go` fails on a JS comment | Never write the literal token `innerHTML` even inside comments under `internal/ui/assets/`. |
 | `internal/ui/embed_test.go` fails on asset `> 500` lines or missing manifest entry | Extract focused sub-modules (e.g., `css/agent-responsive.css`, `js/components/*.js`) so every file stays `<= 500` lines and register every added file in `internal/ui/assets/manifest.json`. |
 | Agent WebUI style/token diverges from host `/ui` | Consume `qwegine` `base.css` `:root` tokens via `var(--token, <fallback>)` (never fork `:root`) and coordinate matching host CSS updates in `qwegine` (`base.css`/`panels.css` + `QWModernWebPlatformParityTests`). |
+| `go test -race ./internal/policy` reports a data race on `stubGuard.calls`/`lastReq` | Construct a fresh `stubGuard` + `Evaluator` inside each `t.Parallel()` subtest instead of sharing one across parallel subtests. |
