@@ -80,7 +80,7 @@ Matches Qwegn's OpenAI-compatible `{"error": {...}}` envelope (`QWHttpServer+Rou
 | `POST` | `/v1/agent/sessions/:id/stop` | `200` | Explicit cancellation of active LLM stream, pending approval, and Seatbelt shell |
 | `POST` | `/v1/agent/sessions/:id/compact` | `200` | Trigger manual atomic-group compaction while session is idle/paused |
 | `GET` | `/v1/agent/sessions/:id/events` | `200` | Live SSE stream with `Last-Event-ID` / `?after=` replay from 1,024-event RAM ring |
-| `POST` | `/v1/agent/approvals/:id` | `200` | Resolve pending approval (`approve_once`, `approve_session`, `deny`) |
+| `POST` | `/v1/agent/approvals/:id` | `200` | Resolve pending approval (`approve_once`, `approve_session` with optional `scope`, `deny`) |
 | `POST` | `/v1/agent/tool-runs/:id/undo` | `200` | Hash-checked Undo for completed `edit_file` run (`{ "force": false }`) |
 | `GET` | `/v1/agent/blobs/:sha256` | `200` | Fetch raw blob (`?offset=&limit=`) for full tool output viewer or media preview |
 | `GET` | `/ui/agent/*` | `200` | Serve Go `embed.FS` Agent UI (`manifest.json`, `agent.js`, `agent.css`, sub-modules) |
@@ -307,6 +307,10 @@ Request: `{ "path": "~/Developer/my-repo" }`. Response `200`:
         "args_preview": "git commit -m 'fix wal'",
         "decision": "pending",
         "can_approve_session": true,
+        "approval_scopes": [
+          { "level": "exact", "pattern": "git commit -m fix wal" },
+          { "level": "subcommand", "pattern": "git commit" }
+        ],
         "risk_summary": "Mutates git repository history",
         "guard_verdict": "confirm",
         "guard_confidence": 0.88,
@@ -342,7 +346,7 @@ Request: `{ "path": "~/Developer/my-repo" }`. Response `200`:
     "ring_oldest_seq": 1
   }
   ```
-* `live_turn` is `null` when `session.status` is not `running` or `awaiting_approval`. For `edit_file` runs, `edit_action == "create"` stores `before_blob_id = null` and `edit_action == "delete"` stores `after_blob_id = null` (distinct from a 0-byte file whose SHA-256 is `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`). `can_approve_session` on `ApprovalDTO` is `true` ONLY when `!guard_red_line` and the tool is `edit_file`, a curated MCP tool, or an AST-simple `run_shell` command (compound/unparseable shell commands set `can_approve_session: false`).
+* `live_turn` is `null` when `session.status` is not `running` or `awaiting_approval`. For `edit_file` runs, `edit_action == "create"` stores `before_blob_id = null` and `edit_action == "delete"` stores `after_blob_id = null` (distinct from a 0-byte file whose SHA-256 is `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`). `can_approve_session` on `ApprovalDTO` is `true` ONLY when `!guard_red_line` and the tool is `edit_file`, a curated MCP tool, or an AST-simple `run_shell` command (compound/unparseable shell commands set `can_approve_session: false`). When `can_approve_session` is true, `approval_scopes` lists the selectable session scopes: `exact` (canonical command text) and, for AST-simple `run_shell`, `subcommand` (e.g. `git commit` for `git commit -m 'fix wal'`).
 
 #### `POST /v1/agent/sessions/import` (`qwg.webui.chats.v1`)
 
@@ -413,11 +417,11 @@ Response `200`:
 
 #### `POST /v1/agent/approvals/:id` & `POST /v1/agent/tool-runs/:id/undo` & `GET /v1/agent/blobs/:sha256`
 
-* **`POST /v1/agent/approvals/:id`** request: `{ "decision": "approve_once" | "approve_session" | "deny" }`.
-  * Maps imperative request to durable DB state: `approve_once -> approved_once`, `approve_session -> approved_session`, `deny -> denied`. Rejects `approve_session` with `400 INVALID_REQUEST` if `can_approve_session == false`.
+* **`POST /v1/agent/approvals/:id`** request: `{ "decision": "approve_once" | "approve_session" | "deny", "scope"?: "exact" | "subcommand" }`.
+  * Maps imperative request to durable DB state: `approve_once -> approved_once`, `approve_session -> approved_session`, `deny -> denied`. Rejects `approve_session` with `400 INVALID_REQUEST` if `can_approve_session == false`. `scope` applies to `approve_session` only (omitted = `exact`): `subcommand` persists the generalized subcommand pattern (e.g. `git push` for `git push origin main`) with `scope_level = 'subcommand'`; unknown scopes and non-derivable subcommand scopes reject with `400 INVALID_REQUEST`.
   * **Atomic SQLite arbiter (zero race with expiry timer):** Both `POST /v1/agent/approvals/:id` and the expiry timer compete via one conditional SQL update inside `BEGIN IMMEDIATE`:
     `UPDATE approvals SET decision = ?, decided_at = ? WHERE id = ? AND decision = 'pending' AND expires_at >= ?` (human click) vs `... WHERE id = ? AND decision = 'pending' AND expires_at < ?` (expiry). Only the transaction with `rowsAffected == 1` wins. If `rowsAffected == 0`, re-read `approvals.decision`: return `409 APPROVAL_EXPIRED` if `'expired'` or past `expires_at`, else `409 APPROVAL_ALREADY_RESOLVED`. `ApprovalBroker` delivers outcomes over a buffered-1 channel (`make(chan ApprovalOutcome, 1)`) and calls `timer.Stop()` on resolution/cancel (zero deadlock, zero `goleak`).
-  * `approve_session` inserts a session-scoped pattern into `session_allow_rules` (ONLY for AST-simple commands, `edit_file`, or curated MCP tool names; never for hard red-lines, never promoted to `settings.json`).
+  * `approve_session` inserts a session-scoped pattern into `session_allow_rules` (ONLY for AST-simple commands, `edit_file`, or curated MCP tool names; never for hard red-lines, never promoted to `settings.json`) with `scope_level` `'exact'` (default) or `'subcommand'` when the request selects the card's subcommand scope.
   * Response `200 OK`: `{ "approval": ApprovalDTO }`.
 * **`POST /v1/agent/tool-runs/:id/undo`** request: empty or `{ "force": false }`.
   * Allowed only when `tool_name == "edit_file"`, `status == "succeeded"`, `undone_at == null`, and session is not busy (returns `409 SESSION_BUSY` if `running`/`awaiting_approval`). Non-`edit_file` runs (including `run_shell`) fail with `409 UNDO_UNSUPPORTED` (`"run_shell filesystem changes cannot be undone automatically."`).
@@ -1058,3 +1062,10 @@ Verified against `QWHttpServer+Cognitive.swift:21-34,160-171` and `QWCognitiveRa
 - `CurrentSchemaVersion = 9`: adds nullable `sessions.archived_at`, backfills existing `status = 'archived'` rows from `updated_at`, and creates partial index `idx_sessions_archived`.
 - `CurrentSchemaVersion = 10` (`internal/store/migrations_v10.go`): rebuilds `agent_runs` expanding `role CHECK (role IN ('research','coder','verifier','challenger'))` (with `PRAGMA foreign_key_check` preserving `agent_edges` references and creating `agent_runs` directly when absent in partial-schema test fixtures).
 - Isolates non-forked subagent system prompts (`sess.ParentSessionID != nil && ForkFromSeq == nil/0`) from parent preset/mode-protocol leakage while retaining role-scoped `CacheSalt` (`parentSalt + ":role:" + role`) and preset sampling defaults, and adds the built-in `design-challenger` preset.
+
+## Schema v11 Addendum — Session Allow-Rule Scope Levels
+- `CurrentSchemaVersion = 11`: adds `session_allow_rules.scope_level TEXT NOT NULL DEFAULT 'exact' CHECK (scope_level IN ('exact','subcommand'))` (guarded by a `sqlite_master` existence check so partial-schema migration fixtures still pass).
+- `approve_session` may persist a **subcommand-scoped** rule (e.g. `git push` covering every `git push …` invocation) when the approval card exposes an `approval_scopes` entry of level `subcommand` for the pending tool run.
+- Scope matching is token-anchored (`MatchSubcommandAllow` in `internal/policy/approval_scope.go`): the pattern's program must equal the command program and its remaining tokens must be a positional prefix of the command's positional args (flags excluded). Program-only patterns never auto-allow; compound commands never match.
+- Subcommand scope derivation (`SubcommandAllowScope`) requires `parsed.Simple` with no red-line hit; for subcommand-aware CLIs the longest curated prefix wins (`gh pr view 123` -> `gh pr view`), otherwise program + first positional token (`git push origin main` -> `git push`).
+- `GET /v1/agent/sessions/:id/allow-rules` surfaces `scope_level` per rule; the Settings drawer "Active session approvals" list renders a `· subcommand scope` tag.

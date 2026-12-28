@@ -197,6 +197,7 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
 		Decision string `json:"decision"`
+		Scope    string `json:"scope"`
 	}
 	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &req) {
 		return
@@ -214,8 +215,12 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "decision must be approve_once, approve_session, or deny.", nil)
 		return
 	}
+	if req.Scope != "" && req.Scope != store.ScopeExact && req.Scope != store.ScopeSubcommand {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "scope must be exact or subcommand.", nil)
+		return
+	}
 
-	resolved, err := s.loop.ResolveApproval(r.Context(), id, status)
+	resolved, err := s.loop.ResolveApproval(r.Context(), id, status, req.Scope)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):

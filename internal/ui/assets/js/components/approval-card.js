@@ -149,7 +149,7 @@ export function renderApprovalCard(approval, ctx) {
     );
   }
 
-  async function submitDecision(decision) {
+  async function submitDecision(decision, scope) {
     if (submitting) return;
     submitting = true;
     for (const btn of actionButtons) {
@@ -158,7 +158,7 @@ export function renderApprovalCard(approval, ctx) {
     }
 
     try {
-      const resp = await ctx.api.resolveApproval(approval.id, decision, approval.session_id || "");
+      const resp = await ctx.api.resolveApproval(approval.id, decision, approval.session_id || "", scope || "");
       const updated = resp?.approval || { ...approval, decision: mapWireDecision(decision) };
       ctx.store.updateApproval(updated);
       const label = RESOLVED_META[updated.decision]?.label || updated.decision;
@@ -185,11 +185,11 @@ export function renderApprovalCard(approval, ctx) {
     }
   }
 
-  function makeActionButton(label, decision, className) {
+  function makeActionButton(label, decision, className, scope = "") {
     const btn = h("button", {
       type: "button",
       className,
-      dataset: { approvalDecision: decision },
+      dataset: { approvalDecision: decision, approvalScope: scope },
       text: label,
       on: {
         click: (ev) => {
@@ -197,7 +197,7 @@ export function renderApprovalCard(approval, ctx) {
           if (target instanceof HTMLElement && target.getAttribute("aria-disabled") === "true") {
             return;
           }
-          submitDecision(decision);
+          submitDecision(decision, scope);
         },
       },
     });
@@ -210,6 +210,17 @@ export function renderApprovalCard(approval, ctx) {
     actionsWrap.appendChild(makeActionButton(approveOnceLabel, "approve_once", "btn btn-primary btn-sm"));
     if (approval.can_approve_session === true) {
       actionsWrap.appendChild(makeActionButton("Approve Session", "approve_session", "btn btn-sm"));
+      const subScope = Array.isArray(approval.approval_scopes)
+        ? approval.approval_scopes.find((s) => s && s.level === "subcommand" && s.pattern)
+        : null;
+      if (subScope) {
+        actionsWrap.appendChild(makeActionButton(
+          `Always Approve \u201C${subScope.pattern}\u201D This Session`,
+          "approve_session",
+          "btn btn-sm",
+          "subcommand"
+        ));
+      }
     }
     actionsWrap.appendChild(makeActionButton("Deny", "deny", "btn btn-danger btn-sm"));
 

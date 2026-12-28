@@ -18,39 +18,46 @@ import (
 
 // ResolveApproval atomically records an approval decision in SQLite, persists session allow rules
 // for approve_session when permitted, wakes the waiting tool run, and emits approval.resolved.
+// scope selects the persisted session-allow granularity for approve_session: "" or
+// store.ScopeExact persists the exact canonical pattern; store.ScopeSubcommand persists the
+// subcommand scope from the live eligibility candidates.
 func (m *Manager) ResolveApproval(
 	ctx context.Context,
 	approvalID string,
 	decision store.ApprovalStatus,
+	scope string,
 ) (store.ApprovalView, error) {
-	if decision != store.ApprovalApprovedOnce && decision != store.ApprovalApprovedSession && decision != store.ApprovalDenied {
-		return store.ApprovalView{}, fmt.Errorf("%w: invalid approval decision %q", ErrInvalidTurnInput, decision)
+	if err := validateApprovalRequest(decision, scope); err != nil {
+		return store.ApprovalView{}, err
 	}
 
 	current, err := m.store.GetApprovalView(ctx, approvalID)
 	if err != nil {
 		return store.ApprovalView{}, err
 	}
-	canApprove, allowPattern := m.approvalEligibility(current)
+	canApprove, allowPattern, scopes := m.approvalEligibility(current)
 	if decision == store.ApprovalApprovedSession && !canApprove {
 		return store.ApprovalView{}, ErrApproveSessionNotAllowed
+	}
+	pattern, level, err := selectAllowRuleScope(decision, scope, allowPattern, scopes)
+	if err != nil {
+		return store.ApprovalView{}, err
 	}
 
 	resolvedAt := m.nowFn().UTC()
 	resolved, err := m.store.ResolveApproval(ctx, approvalID, decision, resolvedAt)
 	if err != nil {
-		if errors.Is(err, store.ErrApprovalExpired) {
-			return store.ApprovalView{}, fmt.Errorf("%w: %w", ErrApprovalExpired, err)
-		}
-		return store.ApprovalView{}, err
+		return store.ApprovalView{}, mapResolveStoreError(err)
 	}
 	resolved.CanApproveSession = canApprove
+	resolved.ApprovalScopes = toStoreScopes(scopes)
 
-	if decision == store.ApprovalApprovedSession && allowPattern != "" {
+	if decision == store.ApprovalApprovedSession && pattern != "" {
 		if addErr := m.store.AddSessionAllowRule(ctx, store.SessionAllowRule{
-			SessionID: resolved.SessionID,
-			ToolName:  resolved.ToolName,
-			Pattern:   allowPattern,
+			SessionID:  resolved.SessionID,
+			ToolName:   resolved.ToolName,
+			Pattern:    pattern,
+			ScopeLevel: level,
 		}); addErr != nil {
 			m.logger.Warn("failed to persist session_allow_rule", "approval_id", approvalID, "error", addErr)
 		}
@@ -114,8 +121,9 @@ func (m *Manager) SessionSnapshot(ctx context.Context, sessionID string) (Sessio
 		return SessionSnapshot{}, err
 	}
 	for i := range approvals {
-		canApprove, _ := m.approvalEligibility(approvals[i])
+		canApprove, _, scopes := m.approvalEligibility(approvals[i])
 		approvals[i].CanApproveSession = canApprove
+		approvals[i].ApprovalScopes = toStoreScopes(scopes)
 	}
 	compactions, err := m.store.ListCompactions(ctx, sessionID)
 	if err != nil {
@@ -214,40 +222,111 @@ func (m *Manager) ReleaseWorkspaceLock(workspacePath string) {
 	}
 }
 
-func (m *Manager) approvalEligibility(view store.ApprovalView) (bool, string) {
+// approvalEligibility returns (canApproveSession, exact allowPattern, scopes) for a
+// pending approval card. Scopes are re-derived from the persisted args when the
+// live pendingMeta is gone (daemon restart), except for host approval cards which
+// fail closed.
+func (m *Manager) approvalEligibility(view store.ApprovalView) (bool, string, []policy.ApprovalScope) {
 	m.mu.Lock()
 	meta, ok := m.pendingMeta[view.ID]
 	m.mu.Unlock()
 	if ok {
-		return meta.canApproveSession, meta.allowPattern
+		return meta.canApproveSession, meta.allowPattern, meta.scopes
 	}
 	if view.GuardRedLine {
-		return false, ""
+		return false, "", nil
 	}
 	if view.GuardReason != nil && strings.HasPrefix(*view.GuardReason, "[host approval]") {
 		// Host approval cards derive their session-allow pattern from the live
 		// evaluation (pendingMeta). A restarted daemon cannot reconstruct it, so
 		// fail closed instead of persisting a broad tool-level allow rule.
-		return false, ""
+		return false, "", nil
 	}
 	switch view.ToolName {
 	case "edit_file":
-		return editFileApprovalEligibility(view.ArgsJSON)
+		return withExactScope(editFileApprovalEligibility(view.ArgsJSON))
 	case "qwg_vault_mount":
-		return vaultMountApprovalEligibility(view.ArgsJSON)
+		return withExactScope(vaultMountApprovalEligibility(view.ArgsJSON))
 	case "run_shell":
 		return m.shellApprovalEligibility(view.ArgsJSON)
 	case "web_search":
-		return true, "web_search"
+		return withExactScope(true, "web_search")
 	case "web_fetch":
-		return webFetchApprovalEligibility(view.ArgsJSON)
+		return withExactScope(webFetchApprovalEligibility(view.ArgsJSON))
 	case "download_file":
-		return downloadApprovalEligibility(view.ArgsJSON)
+		return withExactScope(downloadApprovalEligibility(view.ArgsJSON))
 	case "call_mcp_tool":
-		return mcpCallApprovalEligibility(view.ArgsJSON)
+		return withExactScope(mcpCallApprovalEligibility(view.ArgsJSON))
 	default:
-		return true, view.ToolName
+		return withExactScope(true, view.ToolName)
 	}
+}
+
+func withExactScope(can bool, pattern string) (bool, string, []policy.ApprovalScope) {
+	return can, pattern, exactScopesFor(can, pattern)
+}
+
+func exactScopesFor(can bool, pattern string) []policy.ApprovalScope {
+	if !can || pattern == "" {
+		return nil
+	}
+	return []policy.ApprovalScope{{Level: store.ScopeExact, Pattern: pattern}}
+}
+
+// validateApprovalRequest rejects unknown decisions and scopes before any
+// store mutation.
+func validateApprovalRequest(decision store.ApprovalStatus, scope string) error {
+	if decision != store.ApprovalApprovedOnce && decision != store.ApprovalApprovedSession && decision != store.ApprovalDenied {
+		return fmt.Errorf("%w: invalid approval decision %q", ErrInvalidTurnInput, decision)
+	}
+	if scope != "" && scope != store.ScopeExact && scope != store.ScopeSubcommand {
+		return fmt.Errorf("%w: invalid approval scope %q", ErrInvalidTurnInput, scope)
+	}
+	return nil
+}
+
+// mapResolveStoreError wraps the store expiry sentinel into the loop-level
+// ErrApprovalExpired while passing other errors through unchanged.
+func mapResolveStoreError(err error) error {
+	if errors.Is(err, store.ErrApprovalExpired) {
+		return fmt.Errorf("%w: %w", ErrApprovalExpired, err)
+	}
+	return err
+}
+
+// selectAllowRuleScope picks the persisted pattern and scope level for an
+// approve_session decision: the exact canonical pattern by default, or the
+// derivable subcommand scope when the request selects it. A non-derivable
+// subcommand request fails closed with ErrApproveSessionNotAllowed.
+func selectAllowRuleScope(decision store.ApprovalStatus, scope, allowPattern string, scopes []policy.ApprovalScope) (string, string, error) {
+	if decision == store.ApprovalApprovedSession && scope == store.ScopeSubcommand {
+		sub, ok := findSubcommandScope(scopes)
+		if !ok {
+			return "", "", ErrApproveSessionNotAllowed
+		}
+		return sub, store.ScopeSubcommand, nil
+	}
+	return allowPattern, store.ScopeExact, nil
+}
+
+func findSubcommandScope(scopes []policy.ApprovalScope) (string, bool) {
+	for _, s := range scopes {
+		if s.Level == store.ScopeSubcommand && s.Pattern != "" {
+			return s.Pattern, true
+		}
+	}
+	return "", false
+}
+
+func toStoreScopes(scopes []policy.ApprovalScope) []store.ApprovalScopeEntry {
+	if len(scopes) == 0 {
+		return nil
+	}
+	out := make([]store.ApprovalScopeEntry, 0, len(scopes))
+	for _, s := range scopes {
+		out = append(out, store.ApprovalScopeEntry{Level: s.Level, Pattern: s.Pattern})
+	}
+	return out
 }
 
 func editFileApprovalEligibility(argsJSON string) (bool, string) {
@@ -265,13 +344,17 @@ func mcpCallApprovalEligibility(argsJSON string) (bool, string) {
 	return false, ""
 }
 
-func (m *Manager) shellApprovalEligibility(argsJSON string) (bool, string) {
+func (m *Manager) shellApprovalEligibility(argsJSON string) (bool, string, []policy.ApprovalScope) {
 	cmd := extractStringArg(argsJSON, "command")
 	parsed, err := policy.ParseShellCommandWithHome(cmd, m.realHomeDir)
 	if err != nil || parsed.RedLineHit != "" || !parsed.Simple {
-		return false, ""
+		return false, "", nil
 	}
-	return true, parsed.Canonical
+	scopes := exactScopesFor(true, parsed.Canonical)
+	if sub, ok := policy.SubcommandAllowScope(parsed); ok && sub != parsed.Canonical {
+		scopes = append(scopes, policy.ApprovalScope{Level: store.ScopeSubcommand, Pattern: sub})
+	}
+	return true, parsed.Canonical, scopes
 }
 
 func webFetchApprovalEligibility(argsJSON string) (bool, string) {

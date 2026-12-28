@@ -291,7 +291,7 @@ func (m *Manager) harvestApprovalGrant(ap store.ApprovalView, add func(toolName,
 	if ap.Decision != store.ApprovalApprovedOnce && ap.Decision != store.ApprovalApprovedSession {
 		return
 	}
-	canApprove, pat := m.approvalEligibility(ap)
+	canApprove, pat, _ := m.approvalEligibility(ap)
 	if !canApprove || pat == "" {
 		return
 	}

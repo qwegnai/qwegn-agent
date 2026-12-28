@@ -131,8 +131,14 @@ func (m *Manager) buildPolicyEvalRequest(ctx context.Context, run *activeRun, se
 
 func (m *Manager) buildPolicyEvalRequestWithRules(run *activeRun, sess store.Session, tool tools.Tool, tc engine.ToolCall, rules []store.SessionAllowRule, userGoal string) policy.EvalRequest {
 	allowPatterns := make([]string, 0, len(rules))
+	allowSubcommands := make([]string, 0)
 	for _, r := range rules {
-		if r.ToolName == tc.Function.Name {
+		if r.ToolName != tc.Function.Name {
+			continue
+		}
+		if r.ScopeLevel == store.ScopeSubcommand {
+			allowSubcommands = append(allowSubcommands, r.Pattern)
+		} else {
 			allowPatterns = append(allowPatterns, r.Pattern)
 		}
 	}
@@ -162,29 +168,30 @@ func (m *Manager) buildPolicyEvalRequestWithRules(run *activeRun, sess store.Ses
 		rootSessionID = grantSessionID
 	}
 	return policy.EvalRequest{
-		SessionID:           sess.ID,
-		RootSessionID:       rootSessionID,
-		Mode:                sess.ApprovalMode,
-		ExecutionScope:      ResolveSessionExecutionScope(sess.ParamsJSON, settings),
-		UserGoal:            userGoal,
-		AdditionalRoots:     ResolveSessionAdditionalRoots(sess.ParamsJSON),
-		WorkspaceRoot:       sess.WorkspacePath,
-		RealHomeDir:         m.realHomeDir,
-		ToolName:            tc.Function.Name,
-		Mutating:            tool.Mutating(),
-		ArgsJSON:            tc.Function.Arguments,
-		Command:             extractStringArg(tc.Function.Arguments, "command"),
-		EditedPath:          editedPath,
-		TargetURL:           extractStringArg(tc.Function.Arguments, "url"),
-		SessionWebEnabled:   sessionWeb,
-		Autopilot:           autopilot,
-		Unattended:          unattended,
-		PlanMode:            ResolveSessionPlanMode(sess.ParamsJSON),
-		VaultWorkspacePath:  extractStringArg(tc.Function.Arguments, "workspace_path"),
-		SessionAllowRules:   allowPatterns,
-		SecretsMeta:         m.snapshotSecretsMeta(context.Background(), rootSessionID),
-		BoundSecrets:        boundSecrets,
-		SessionSecretGrants: m.snapshotSessionSecretGrants(grantSessionID),
+		SessionID:               sess.ID,
+		RootSessionID:           rootSessionID,
+		Mode:                    sess.ApprovalMode,
+		ExecutionScope:          ResolveSessionExecutionScope(sess.ParamsJSON, settings),
+		UserGoal:                userGoal,
+		AdditionalRoots:         ResolveSessionAdditionalRoots(sess.ParamsJSON),
+		WorkspaceRoot:           sess.WorkspacePath,
+		RealHomeDir:             m.realHomeDir,
+		ToolName:                tc.Function.Name,
+		Mutating:                tool.Mutating(),
+		ArgsJSON:                tc.Function.Arguments,
+		Command:                 extractStringArg(tc.Function.Arguments, "command"),
+		EditedPath:              editedPath,
+		TargetURL:               extractStringArg(tc.Function.Arguments, "url"),
+		SessionWebEnabled:       sessionWeb,
+		Autopilot:               autopilot,
+		Unattended:              unattended,
+		PlanMode:                ResolveSessionPlanMode(sess.ParamsJSON),
+		VaultWorkspacePath:      extractStringArg(tc.Function.Arguments, "workspace_path"),
+		SessionAllowRules:       allowPatterns,
+		SessionAllowSubcommands: allowSubcommands,
+		SecretsMeta:             m.snapshotSecretsMeta(context.Background(), rootSessionID),
+		BoundSecrets:            boundSecrets,
+		SessionSecretGrants:     m.snapshotSessionSecretGrants(grantSessionID),
 	}
 }
 
@@ -274,6 +281,7 @@ func (m *Manager) awaitToolApproval(
 	m.pendingMeta[ap.ID] = pendingApprovalMeta{
 		canApproveSession: evalRes.CanApproveSession,
 		allowPattern:      evalRes.AllowPattern,
+		scopes:            evalRes.ApprovalScopes,
 		toolName:          toolRun.ToolName,
 	}
 	m.mu.Unlock()
@@ -288,6 +296,7 @@ func (m *Manager) awaitToolApproval(
 
 	if view, gErr := m.store.GetApprovalView(ctx, ap.ID); gErr == nil {
 		view.CanApproveSession = evalRes.CanApproveSession
+		view.ApprovalScopes = toStoreScopes(evalRes.ApprovalScopes)
 		view.RiskSummary = vault.SanitizeApprovalDisplay(risk)
 		dto := ToApprovalDTO(view)
 		dto.ArgsPreview = vault.SanitizeApprovalDisplay(dto.ArgsPreview)

@@ -361,6 +361,7 @@ func (s *Store) applyPendingMigrationsTx(ctx context.Context, tx *sql.Tx, versio
 		{7, applySchemaV8Tx},
 		{8, applySchemaV9Tx},
 		{9, applySchemaV10Tx},
+		{10, applySchemaV11Tx},
 	}
 	for _, st := range steps {
 		if version == st.from {
@@ -710,6 +711,34 @@ func applySchemaV9Tx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("store: apply v9 schema: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 9"); err != nil {
+		return fmt.Errorf("store: set user_version: %w", err)
+	}
+	return nil
+}
+
+// schemaV11DDL adds the scope_level column to session_allow_rules so approval
+// cards can persist subcommand-scoped session rules alongside exact-canonical ones.
+const schemaV11DDL = `
+ALTER TABLE session_allow_rules ADD COLUMN scope_level TEXT NOT NULL DEFAULT 'exact' CHECK (scope_level IN ('exact','subcommand'));
+`
+
+// applySchemaV11Tx adds scope_level when session_allow_rules exists. Partial
+// legacy test databases may omit intermediate tables (see applySchemaV10Tx's
+// sqlite_master guard), so the ALTER is skipped when the table is absent.
+func applySchemaV11Tx(ctx context.Context, tx *sql.Tx) error {
+	var tableCount int
+	if err := tx.QueryRowContext(
+		ctx,
+		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_allow_rules'",
+	).Scan(&tableCount); err != nil {
+		return fmt.Errorf("store: inspect session_allow_rules before v11 migration: %w", err)
+	}
+	if tableCount > 0 {
+		if _, err := tx.ExecContext(ctx, schemaV11DDL); err != nil {
+			return fmt.Errorf("store: apply v11 schema: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 11"); err != nil {
 		return fmt.Errorf("store: set user_version: %w", err)
 	}
 	return nil

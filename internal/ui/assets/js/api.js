@@ -182,11 +182,13 @@ export function createAgentApi(bridge = null) {
     );
   }
 
-  function resolveApproval(approvalId, decision, sessionId = "") {
+  function resolveApproval(approvalId, decision, sessionId = "", scope = "") {
+    const body = { decision };
+    if (scope) body.scope = scope;
     return requestJson(
       "POST",
       `/v1/agent/approvals/${encodeURIComponent(approvalId)}`,
-      { decision },
+      body,
       { sessionId }
     );
   }

@@ -252,11 +252,12 @@ func (s *Server) handleListSessionAllowRules(w http.ResponseWriter, r *http.Requ
 	dto := make([]map[string]any, 0, len(rules))
 	for _, rule := range rules {
 		dto = append(dto, map[string]any{
-			"id":         rule.ID,
-			"session_id": rule.SessionID,
-			"tool_name":  rule.ToolName,
-			"pattern":    rule.Pattern,
-			"created_at": loop.FormatTime(rule.CreatedAt),
+			"id":          rule.ID,
+			"session_id":  rule.SessionID,
+			"tool_name":   rule.ToolName,
+			"pattern":     rule.Pattern,
+			"scope_level": rule.ScopeLevel,
+			"created_at":  loop.FormatTime(rule.CreatedAt),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"rules": dto})

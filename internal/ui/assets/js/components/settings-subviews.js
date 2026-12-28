@@ -277,7 +277,7 @@ export function createSettingsSubviews({ api, store, onBack, onOpenVault, onVaul
             h(
               "li",
               { className: "agent-rule-item" },
-              h("code", { className: "mono", text: `${r.tool_name}: ${r.pattern}` }),
+              h("code", { className: "mono", text: `${r.tool_name}: ${r.pattern}${r.scope_level === "subcommand" ? " \u00b7 subcommand scope" : ""}` }),
               h("button", {
                 type: "button",
                 className: "btn btn-danger btn-sm",

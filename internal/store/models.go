@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 10
+const CurrentSchemaVersion = 11
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
@@ -317,13 +317,26 @@ type Approval struct {
 	ExpiresAt   time.Time
 }
 
+// Session allow-rule scope levels persisted in session_allow_rules.scope_level.
+const (
+	ScopeExact      = "exact"
+	ScopeSubcommand = "subcommand"
+)
+
 // SessionAllowRule maps 1:1 to the session_allow_rules SQLite table.
 type SessionAllowRule struct {
-	ID        string
-	SessionID string
-	ToolName  string
-	Pattern   string
-	CreatedAt time.Time
+	ID         string
+	SessionID  string
+	ToolName   string
+	Pattern    string
+	ScopeLevel string // "exact" (default) or "subcommand"
+	CreatedAt  time.Time
+}
+
+// ApprovalScopeEntry is the wire-friendly scope candidate attached to an approval view.
+type ApprovalScopeEntry struct {
+	Level   string // "exact" | "subcommand"
+	Pattern string
 }
 
 // Compaction maps 1:1 to the compactions SQLite table.
@@ -407,6 +420,7 @@ type ApprovalView struct {
 	ArgsJSON          string
 	ArgsPreview       string
 	CanApproveSession bool
+	ApprovalScopes    []ApprovalScopeEntry // user-selectable session-approval scopes (exact/subcommand)
 	GuardVerdict      GuardVerdict
 	GuardConfidence   *float64
 	GuardReason       *string

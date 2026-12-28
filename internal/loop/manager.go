@@ -209,6 +209,7 @@ func WithQuestionTTL(d time.Duration) Option {
 type pendingApprovalMeta struct {
 	canApproveSession bool
 	allowPattern      string
+	scopes            []policy.ApprovalScope
 	toolName          string
 }
 

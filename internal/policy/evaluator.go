@@ -62,42 +62,44 @@ type GuardClient interface {
 
 // EvalRequest carries all inputs needed to authorize one tool invocation.
 type EvalRequest struct {
-	SessionID           string
-	RootSessionID       string // Top-level interactive session ID for session-scoped Vault secrets.
-	Mode                config.ApprovalMode
-	ExecutionScope      config.ExecutionScope // Host Mode posture for this session ("sandbox" default).
-	UserGoal            string                // Active turn goal used for intent-vs-action alignment screening.
-	AdditionalRoots     []string              // User-attached extra roots readable/writable without leaving Seatbelt.
-	WorkspaceRoot       string
-	RealHomeDir         string
-	ToolName            string
-	Mutating            bool
-	ArgsJSON            string
-	Command             string // Populated for run_shell.
-	EditedPath          string // Clean relative workspace path for edit_file / download_file.
-	TargetURL           string // Target URL for web_fetch / download_file.
-	SessionWebEnabled   bool   // True when active session has web tools enabled.
-	Autopilot           bool   // True when Autopilot/Goal execution posture is active.
-	Unattended          bool   // True for background automation runs (Seatbelt-only, fail-closed on ask).
-	PlanMode            bool   // True when read-only Plan Mode is active.
-	VaultWorkspacePath  string // Target workspace path for qwg_vault_mount.
-	SessionAllowRules   []string
-	SecretsMeta         map[string]SecretMeta // Non-secret Vault metadata keyed by NAME.
-	BoundSecrets        []string              // Automation-bound secret names (unattended only).
-	SessionSecretGrants []string              // In-RAM session-approved secret names (interactive only).
+	SessionID               string
+	RootSessionID           string // Top-level interactive session ID for session-scoped Vault secrets.
+	Mode                    config.ApprovalMode
+	ExecutionScope          config.ExecutionScope // Host Mode posture for this session ("sandbox" default).
+	UserGoal                string                // Active turn goal used for intent-vs-action alignment screening.
+	AdditionalRoots         []string              // User-attached extra roots readable/writable without leaving Seatbelt.
+	WorkspaceRoot           string
+	RealHomeDir             string
+	ToolName                string
+	Mutating                bool
+	ArgsJSON                string
+	Command                 string // Populated for run_shell.
+	EditedPath              string // Clean relative workspace path for edit_file / download_file.
+	TargetURL               string // Target URL for web_fetch / download_file.
+	SessionWebEnabled       bool   // True when active session has web tools enabled.
+	Autopilot               bool   // True when Autopilot/Goal execution posture is active.
+	Unattended              bool   // True for background automation runs (Seatbelt-only, fail-closed on ask).
+	PlanMode                bool   // True when read-only Plan Mode is active.
+	VaultWorkspacePath      string // Target workspace path for qwg_vault_mount.
+	SessionAllowRules       []string
+	SessionAllowSubcommands []string              // Subcommand-scoped session allow rules (see MatchSubcommandAllow).
+	SecretsMeta             map[string]SecretMeta // Non-secret Vault metadata keyed by NAME.
+	BoundSecrets            []string              // Automation-bound secret names (unattended only).
+	SessionSecretGrants     []string              // In-RAM session-approved secret names (interactive only).
 }
 
 // EvalResult reports the authorization decision, risk/guard telemetry, and approval eligibility.
 type EvalResult struct {
 	Decision              Decision
 	Reason                string
-	ErrorCode             string // "", "GUARD_DENIED", "POLICY_DENIED", "READ_ONLY_MODE"
-	CanApproveSession     bool   // True only when !GuardRedLine and edit_file/MCP/AST-simple run_shell.
-	AllowPattern          string // Canonical pattern persisted on approve_session.
-	AllowHostExec         bool   // True only when the Decision Model cleared the Host Mode rail or the user approved a HOST card.
-	HostApprovalRequired  bool   // True when an Approve click must run outside Seatbelt instead of downgrading to Seatbelt.
-	FullAccessHostEnv     bool   // True when an unlocked Full Access session executes on Host and should inherit user CLI token env vars.
-	SandboxFallbackCode   string // Non-empty when a host-scope request was overridden back to Seatbelt.
+	ErrorCode             string          // "", "GUARD_DENIED", "POLICY_DENIED", "READ_ONLY_MODE"
+	CanApproveSession     bool            // True only when !GuardRedLine and edit_file/MCP/AST-simple run_shell.
+	AllowPattern          string          // Canonical pattern persisted on approve_session.
+	ApprovalScopes        []ApprovalScope // User-selectable session scopes (exact/subcommand) on ask cards.
+	AllowHostExec         bool            // True only when the Decision Model cleared the Host Mode rail or the user approved a HOST card.
+	HostApprovalRequired  bool            // True when an Approve click must run outside Seatbelt instead of downgrading to Seatbelt.
+	FullAccessHostEnv     bool            // True when an unlocked Full Access session executes on Host and should inherit user CLI token env vars.
+	SandboxFallbackCode   string          // Non-empty when a host-scope request was overridden back to Seatbelt.
 	SandboxFallbackReason string
 	GuardVerdict          string // "allow", "confirm", "deny", "skipped"
 	GuardConfidence       float64
@@ -828,6 +830,7 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 	explicitAsk := matchShellRuleSet(settings.Locked.ToolRules.Ask, req.Command, parsed)
 	if res, ok := fullAccessShellDecision(req, parsed, fullAccess, diskBlockedHost, explicitAsk); ok {
 		res.ConcurrencySafe = concurrencySafe
+		attachApprovalScopes(&res, parsed)
 		return res, nil
 	}
 	if allowed, ok := fastShellAllow(mode, settings, req, parsed, wantsHost, diskBlockedHost, explicitAsk, realHome); ok {
@@ -837,12 +840,13 @@ func (e *Evaluator) evaluateRunShell(ctx context.Context, mode config.ApprovalMo
 
 	rail := e.effectiveHostRail(wantsHost, diskBlockedHost)
 	guardRes := e.callGuardWithRail(ctx, req.Command, realHome, rail)
-	res := e.finalizeShellDecision(mode, req.Autopilot, wantsHost, explicitAsk, req.Command, parsed, req.SessionAllowRules, guardRes, rail)
+	res := e.finalizeShellDecision(mode, req.Autopilot, wantsHost, explicitAsk, req.Command, parsed, req.SessionAllowRules, req.SessionAllowSubcommands, guardRes, rail)
 	if res.Decision != DecisionDeny {
 		applySandboxGateToResult(&res, wantsHost, diskBlockedHost, rail)
 		markFullAccessHostEnv(&res, fullAccess, diskBlockedHost)
 	}
 	res.ConcurrencySafe = concurrencySafe
+	attachApprovalScopes(&res, parsed)
 	return res, nil
 }
 
@@ -894,7 +898,7 @@ func fastShellAllow(mode config.ApprovalMode, settings config.Settings, req Eval
 			}, true
 		}
 		if mode == config.ModeSandboxAuto && parsed.Simple {
-			return checkShellFastAllow(settings.Locked.ToolRules.Allow, req.SessionAllowRules, parsed.Canonical)
+			return checkShellFastAllow(settings.Locked.ToolRules.Allow, req.SessionAllowRules, req.SessionAllowSubcommands, parsed)
 		}
 		return EvalResult{}, false
 	}
@@ -964,6 +968,14 @@ func hostShellFastAllow(req EvalRequest, parsed ParsedShell, realHome string) (E
 				GuardVerdict:  "skipped",
 			}, true
 		}
+		if hit := MatchSubcommandAllow(req.SessionAllowSubcommands, parsed); hit != "" {
+			return EvalResult{
+				Decision:      DecisionAllow,
+				Reason:        fmt.Sprintf("matched session subcommand allow rule %q; host execution approved for this session", hit),
+				AllowHostExec: true,
+				GuardVerdict:  "skipped",
+			}, true
+		}
 	}
 	if matchAutopilotHighRiskShell(req.Command, parsed) != "" {
 		return EvalResult{}, false
@@ -1007,22 +1019,43 @@ func checkShellStaticDenies(denyRules []string, rawCmd string, parsed ParsedShel
 	return EvalResult{}, false
 }
 
-func checkShellFastAllow(diskAllow, sessionAllow []string, canonical string) (EvalResult, bool) {
-	if hit := matchSimpleAllow(diskAllow, canonical); hit != "" {
+func checkShellFastAllow(diskAllow, sessionAllow, sessionSubs []string, parsed ParsedShell) (EvalResult, bool) {
+	if hit := matchSimpleAllow(diskAllow, parsed.Canonical); hit != "" {
 		return EvalResult{
 			Decision:     DecisionAllow,
 			Reason:       fmt.Sprintf("simple command matched allow rule %q", hit),
 			GuardVerdict: "skipped",
 		}, true
 	}
-	if hit := matchSimpleAllow(sessionAllow, canonical); hit != "" {
+	if hit := matchSimpleAllow(sessionAllow, parsed.Canonical); hit != "" {
 		return EvalResult{
 			Decision:     DecisionAllow,
 			Reason:       fmt.Sprintf("simple command matched session allow rule %q", hit),
 			GuardVerdict: "skipped",
 		}, true
 	}
+	if hit := MatchSubcommandAllow(sessionSubs, parsed); hit != "" {
+		return EvalResult{
+			Decision:     DecisionAllow,
+			Reason:       fmt.Sprintf("simple command matched session subcommand allow rule %q", hit),
+			GuardVerdict: "skipped",
+		}, true
+	}
 	return EvalResult{}, false
+}
+
+// attachApprovalScopes exposes the user-selectable session-approval scopes on an
+// ask card: the exact canonical command plus, when derivable, the subcommand
+// scope (e.g. "git push" for "git push origin main"). Subcommand scope is only
+// offered for AST-simple, non-red-line commands; it never replaces exact.
+func attachApprovalScopes(res *EvalResult, parsed ParsedShell) {
+	if res.Decision != DecisionAsk || !res.CanApproveSession || res.AllowPattern == "" {
+		return
+	}
+	res.ApprovalScopes = append(res.ApprovalScopes, ApprovalScope{Level: "exact", Pattern: res.AllowPattern})
+	if sub, ok := SubcommandAllowScope(parsed); ok && sub != res.AllowPattern {
+		res.ApprovalScopes = append(res.ApprovalScopes, ApprovalScope{Level: "subcommand", Pattern: sub})
+	}
 }
 
 func (e *Evaluator) finalizeShellDecision(
@@ -1033,6 +1066,7 @@ func (e *Evaluator) finalizeShellDecision(
 	rawCmd string,
 	parsed ParsedShell,
 	sessionAllow []string,
+	sessionSubs []string,
 	guardRes EvalResult,
 	rail float64,
 ) EvalResult {
@@ -1055,7 +1089,7 @@ func (e *Evaluator) finalizeShellDecision(
 
 	switch mode {
 	case config.ModeAsk:
-		return applyAskModeShell(guardRes, parsed, sessionAllow, canApproveSession, allowPattern)
+		return applyAskModeShell(guardRes, parsed, sessionAllow, sessionSubs, canApproveSession, allowPattern)
 
 	case config.ModeAuto:
 		guardRes.Decision = DecisionAllow
@@ -1091,10 +1125,10 @@ func failClosedAsk(guardRes EvalResult, reason string, canApproveSession bool, a
 	return guardRes
 }
 
-// applyAskModeShell resolves run_shell in ask mode: an exact session allow rule
-// permits the command, everything else stops for interactive approval.
-func applyAskModeShell(guardRes EvalResult, parsed ParsedShell, sessionAllow []string, canApproveSession bool, allowPattern string) EvalResult {
-	if parsed.Simple && matchSimpleAllow(sessionAllow, parsed.Canonical) != "" {
+// applyAskModeShell resolves run_shell in ask mode: an exact or subcommand-scoped
+// session allow rule permits the command, everything else stops for interactive approval.
+func applyAskModeShell(guardRes EvalResult, parsed ParsedShell, sessionAllow, sessionSubs []string, canApproveSession bool, allowPattern string) EvalResult {
+	if parsed.Simple && (matchSimpleAllow(sessionAllow, parsed.Canonical) != "" || MatchSubcommandAllow(sessionSubs, parsed) != "") {
 		guardRes.Decision = DecisionAllow
 		guardRes.Reason = "matched session allow rule"
 		return guardRes

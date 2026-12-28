@@ -78,6 +78,7 @@ fail-closed invariant for everything the AST cannot prove.
 * `screenExternalFileOp` and `hostShellFastAllow` consult `req.SessionAllowRules`
   **before** any sidecar/guard call; a matching rule yields `DecisionAllow` with
   `AllowHostExec=true` ("approve once, never re-prompt this target this session").
+* Both matchers also consult **subcommand-scoped** rules (`req.SessionAllowSubcommands`, `scope_level = 'subcommand'`, schema v11): token-anchored positional prefix matching (rule `git push` approves `git push origin main` but never `git pull`; program-only patterns never auto-allow).
 * Disk `tool_rules.allow` rules remain Seatbelt-only; host execution requires an explicit
   per-session approval or the deterministic read-only proof above.
 * `internal/loop/approvals.go`: a host approval card whose live `pendingMeta` is gone

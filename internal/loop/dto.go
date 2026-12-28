@@ -78,25 +78,32 @@ type ToolRunDTO struct {
 	FinishedAt      *string         `json:"finished_at"`
 }
 
+// ApprovalScopeDTO is the wire representation of one selectable session-approval scope.
+type ApprovalScopeDTO struct {
+	Level   string `json:"level"`   // "exact" | "subcommand"
+	Pattern string `json:"pattern"` // Canonical command text or "bin sub" scope.
+}
+
 // ApprovalDTO is the canonical wire representation of one approvals row joined with tool_runs.
 type ApprovalDTO struct {
-	ID                string   `json:"id"`
-	SessionID         string   `json:"session_id"`
-	ToolRunID         string   `json:"tool_run_id"`
-	ToolName          string   `json:"tool_name"`
-	ArgsPreview       string   `json:"args_preview"`
-	Decision          string   `json:"decision"`
-	CanApproveSession bool     `json:"can_approve_session"`
-	HostApproval      bool     `json:"host_approval"`
-	RiskSummary       string   `json:"risk_summary"`
-	GuardVerdict      string   `json:"guard_verdict"`
-	GuardConfidence   *float64 `json:"guard_confidence"`
-	GuardReason       *string  `json:"guard_reason"`
-	GuardRedLine      bool     `json:"guard_red_line"`
-	GuardDegraded     bool     `json:"guard_degraded"`
-	CreatedAt         string   `json:"created_at"`
-	DecidedAt         *string  `json:"decided_at"`
-	ExpiresAt         string   `json:"expires_at"`
+	ID                string             `json:"id"`
+	SessionID         string             `json:"session_id"`
+	ToolRunID         string             `json:"tool_run_id"`
+	ToolName          string             `json:"tool_name"`
+	ArgsPreview       string             `json:"args_preview"`
+	Decision          string             `json:"decision"`
+	CanApproveSession bool               `json:"can_approve_session"`
+	ApprovalScopes    []ApprovalScopeDTO `json:"approval_scopes,omitempty"`
+	HostApproval      bool               `json:"host_approval"`
+	RiskSummary       string             `json:"risk_summary"`
+	GuardVerdict      string             `json:"guard_verdict"`
+	GuardConfidence   *float64           `json:"guard_confidence"`
+	GuardReason       *string            `json:"guard_reason"`
+	GuardRedLine      bool               `json:"guard_red_line"`
+	GuardDegraded     bool               `json:"guard_degraded"`
+	CreatedAt         string             `json:"created_at"`
+	DecidedAt         *string            `json:"decided_at"`
+	ExpiresAt         string             `json:"expires_at"`
 }
 
 // CompactionDTO is the canonical wire representation of one compactions row.
@@ -212,7 +219,7 @@ func IsHostApprovalReason(reason *string) bool {
 
 // ToApprovalDTO converts a store.ApprovalView into a canonical ApprovalDTO.
 func ToApprovalDTO(a store.ApprovalView) ApprovalDTO {
-	return ApprovalDTO{
+	dto := ApprovalDTO{
 		ID:                a.ID,
 		SessionID:         a.SessionID,
 		ToolRunID:         a.ToolRunID,
@@ -231,6 +238,14 @@ func ToApprovalDTO(a store.ApprovalView) ApprovalDTO {
 		DecidedAt:         FormatTimePtr(a.DecidedAt),
 		ExpiresAt:         FormatTime(a.ExpiresAt),
 	}
+	if len(a.ApprovalScopes) > 0 {
+		scopes := make([]ApprovalScopeDTO, 0, len(a.ApprovalScopes))
+		for _, s := range a.ApprovalScopes {
+			scopes = append(scopes, ApprovalScopeDTO{Level: s.Level, Pattern: s.Pattern})
+		}
+		dto.ApprovalScopes = scopes
+	}
+	return dto
 }
 
 // ToCompactionDTO converts a store.Compaction into a canonical CompactionDTO.

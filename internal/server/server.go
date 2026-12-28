@@ -49,7 +49,7 @@ type LoopController interface {
 	ContinuePaused(ctx context.Context, sessionID string, extraSteps int) (loop.TurnInfo, error)
 	StopSession(ctx context.Context, sessionID string) (bool, error)
 	CompactNow(ctx context.Context, sessionID string, keepTailCount int) (store.Compaction, bool, error)
-	ResolveApproval(ctx context.Context, approvalID string, decision store.ApprovalStatus) (store.ApprovalView, error)
+	ResolveApproval(ctx context.Context, approvalID string, decision store.ApprovalStatus, scope string) (store.ApprovalView, error)
 	AnswerQuestion(ctx context.Context, questionID, answer, selectedOption string) (store.UserQuestion, error)
 	ResolveSecretRequest(ctx context.Context, sessionID, reqID string, res loop.SecretRequestResolution) (store.SecretRequest, error)
 	GrantSessionSecret(sessionID, name string)

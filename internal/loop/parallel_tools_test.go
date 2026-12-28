@@ -768,7 +768,7 @@ func TestParallelTools_UnloadedDecisionModelFallbackAndApproval(t *testing.T) {
 	if bg.batchCalls.Load() != 0 || bg.singleCalls.Load() != 0 {
 		t.Fatalf("expected 0 guard calls when Decision Model is unloaded, got batch=%d single=%d", bg.batchCalls.Load(), bg.singleCalls.Load())
 	}
-	if _, err := h.mgr.ResolveApproval(t.Context(), apID, store.ApprovalApprovedOnce); err != nil {
+	if _, err := h.mgr.ResolveApproval(t.Context(), apID, store.ApprovalApprovedOnce, ""); err != nil {
 		t.Fatalf("ResolveApproval: %v", err)
 	}
 	_ = waitForSessionStatus(t, st, h.sess.ID, store.SessionIdle)

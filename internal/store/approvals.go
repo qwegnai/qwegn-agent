@@ -213,9 +213,10 @@ func (s *Store) AddSessionAllowRule(ctx context.Context, rule SessionAllowRule) 
 		rule.CreatedAt = s.nowFn().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-INSERT OR IGNORE INTO session_allow_rules (id, session_id, tool_name, pattern, created_at)
-VALUES (?, ?, ?, ?, ?)`,
-		rule.ID, rule.SessionID, rule.ToolName, rule.Pattern, rule.CreatedAt.UnixMilli(),
+INSERT OR IGNORE INTO session_allow_rules (id, session_id, tool_name, pattern, scope_level, created_at)
+VALUES (?, ?, ?, ?, ?, ?)`,
+		rule.ID, rule.SessionID, rule.ToolName, rule.Pattern,
+		normalizeScopeLevel(rule.ScopeLevel), rule.CreatedAt.UnixMilli(),
 	)
 	if err != nil {
 		return fmt.Errorf("store: insert session_allow_rule: %w", err)
@@ -226,7 +227,7 @@ VALUES (?, ?, ?, ?, ?)`,
 // ListSessionAllowRules lists all session-scoped allow rules for sessionID.
 func (s *Store) ListSessionAllowRules(ctx context.Context, sessionID string) ([]SessionAllowRule, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, session_id, tool_name, pattern, created_at
+SELECT id, session_id, tool_name, pattern, scope_level, created_at
 FROM session_allow_rules
 WHERE session_id = ?
 ORDER BY created_at ASC`, sessionID)
@@ -239,7 +240,7 @@ ORDER BY created_at ASC`, sessionID)
 	for rows.Next() {
 		var r SessionAllowRule
 		var createdMS int64
-		if err := rows.Scan(&r.ID, &r.SessionID, &r.ToolName, &r.Pattern, &createdMS); err != nil {
+		if err := rows.Scan(&r.ID, &r.SessionID, &r.ToolName, &r.Pattern, &r.ScopeLevel, &createdMS); err != nil {
 			return nil, fmt.Errorf("store: scan session_allow_rule: %w", err)
 		}
 		r.CreatedAt = timeFromMS(createdMS)
@@ -267,6 +268,16 @@ WHERE id = ? AND session_id = ?`, ruleID, sessionID)
 		return ErrNotFound
 	}
 	return nil
+}
+
+// normalizeScopeLevel maps empty/unknown scope values to the exact default.
+func normalizeScopeLevel(level string) string {
+	switch level {
+	case "subcommand":
+		return "subcommand"
+	default:
+		return "exact"
+	}
 }
 
 func scanApprovalView(r rowScanner) (ApprovalView, error) {
