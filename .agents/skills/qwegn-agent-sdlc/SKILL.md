@@ -74,3 +74,5 @@ Follow this cadence on every `qwegn-agent` task so `main` stays green for `qwegn
 | `make check-cross` fails for `linux/amd64` | Isolate darwin-only syscalls (e.g. `unix.Sysctl`) in `*_darwin.go`/`*_other.go` and avoid `_darwin.go` suffixes when code has no darwin-only imports. |
 | `check_dag.sh` fails with `unknown or disallowed package 'scripts'` | Add `//go:build ignore` + blank line at the top of any `.go` helper script under `scripts/`. |
 | `internal/ui/embed_test.go` fails on a JS comment | Never write the literal token `innerHTML` even inside comments under `internal/ui/assets/`. |
+| `internal/ui/embed_test.go` fails on asset `> 500` lines or missing manifest entry | Extract focused sub-modules (e.g., `css/agent-responsive.css`, `js/components/*.js`) so every file stays `<= 500` lines and register every added file in `internal/ui/assets/manifest.json`. |
+| Agent WebUI style/token diverges from host `/ui` | Consume `qwegine` `base.css` `:root` tokens via `var(--token, <fallback>)` (never fork `:root`) and coordinate matching host CSS updates in `qwegine` (`base.css`/`panels.css` + `QWModernWebPlatformParityTests`). |
