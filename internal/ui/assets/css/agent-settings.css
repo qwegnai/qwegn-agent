@@ -48,8 +48,8 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 10px;
+  gap: 3px;
+  padding: 8px 10px;
   border-radius: var(--radius-sm, 6px);
   border: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.24));
   background: var(--bg-card, #14171d);
@@ -59,10 +59,27 @@
   &:hover:not(:has(:checked)) { border-color: rgba(255, 255, 255, 0.36); }
   &:has(:checked) { border-color: var(--accent, #67c8ff); background: rgba(103, 200, 255, 0.1); }
   &:has(:focus-visible) { outline: 2px solid var(--accent, #67c8ff); outline-offset: 2px; }
+
+  /* Checked-state indicator dot (top-right), no text exposed to assistive tech. */
+  &::after {
+    content: "";
+    position: absolute;
+    inset-inline-end: 8px;
+    inset-block-start: 8px;
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 50%;
+    background: transparent;
+    transition: background-color 140ms ease;
+  }
+  &:has(:checked)::after { background: var(--accent, #67c8ff); }
 }
 
 .agent-layout-card-title { font-size: 12.5px; font-weight: 700; color: var(--ink, #f5f7fa); }
-.agent-layout-card-desc { font-size: 11px; line-height: 1.35; color: var(--agent-ink-muted, #8b94a5); }
+.agent-layout-card-desc {
+  font-size: 11px; line-height: 1.35; color: var(--agent-ink-muted, #8b94a5);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; text-overflow: ellipsis;
+}
 
 /* Setting Rows & Segmented Radio Pills */
 .agent-setting-row {
