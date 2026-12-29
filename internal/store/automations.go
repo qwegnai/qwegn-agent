@@ -26,6 +26,10 @@ type executableSpecPayload struct {
 	NoAgent                bool                    `json:"no_agent"`
 	CheckpointGit          bool                    `json:"checkpoint_git"`
 	AllowUnscreenedWebhook bool                    `json:"allow_unscreened_webhook"`
+	MaxSteps               int                     `json:"max_steps"`
+	MaxTokensIn            int                     `json:"max_tokens_in"`
+	MaxTokensOut           int                     `json:"max_tokens_out"`
+	MaxAttempts            int                     `json:"max_attempts"`
 	SecretBindings         []SecretBindingSnapshot `json:"secret_bindings,omitempty"`
 }
 
@@ -54,6 +58,10 @@ func ComputeAutomationSpecHash(a Automation) string {
 		NoAgent:                a.NoAgent,
 		CheckpointGit:          a.CheckpointGit,
 		AllowUnscreenedWebhook: a.AllowUnscreenedWebhook,
+		MaxSteps:               a.MaxSteps,
+		MaxTokensIn:            a.MaxTokensIn,
+		MaxTokensOut:           a.MaxTokensOut,
+		MaxAttempts:            a.MaxAttempts,
 		SecretBindings:         snaps,
 	}
 	raw, _ := json.Marshal(payload)
@@ -180,14 +188,15 @@ INSERT INTO automations (
   preflight_script, no_agent, checkpoint_git, allow_unscreened_webhook, secret_bindings_json,
   idle_timeout_sec, retention_runs, max_runs_per_hour, notify_policy, allow_on_battery, webhook_slug,
   webhook_secret_gen, spec_sha256, consecutive_failures, auto_paused_reason, revision,
-  created_at, updated_at
-) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'sandbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`,
+  created_at, updated_at, max_steps, max_tokens_in, max_tokens_out, max_attempts
+) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'sandbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)`,
 			a.ID, a.Name, a.Description, a.ProjectID, a.WorkspacePath, string(a.TriggerType), a.TriggerConfigJSON,
 			a.Prompt, a.SessionMode, a.ReuseSessionID, string(a.PolicyMode), a.ModelID, a.ReasoningEffort,
 			a.PreflightScript, boolToInt(a.NoAgent), boolToInt(a.CheckpointGit), boolToInt(a.AllowUnscreenedWebhook),
 			a.SecretBindingsJSON, a.IdleTimeoutSec, a.RetentionRuns, a.MaxRunsPerHour, a.NotifyPolicy, boolToInt(a.AllowOnBattery),
 			a.WebhookSlug, a.WebhookSecretGen, a.SpecSHA256, a.Revision,
 			a.CreatedAt.UnixMilli(), a.UpdatedAt.UnixMilli(),
+			a.MaxSteps, a.MaxTokensIn, a.MaxTokensOut, a.MaxAttempts,
 		); err != nil {
 			if isSQLiteUniqueConstraint(err) {
 				return fmt.Errorf("%w: automation name or webhook slug already exists", ErrConflict)
@@ -425,6 +434,22 @@ func applyAutomationRuntimePatch(a *Automation, p AutomationPatch) {
 	if p.AllowOnBattery != nil {
 		a.AllowOnBattery = *p.AllowOnBattery
 	}
+	applyAutomationBudgetPatch(a, p)
+}
+
+func applyAutomationBudgetPatch(a *Automation, p AutomationPatch) {
+	if p.MaxSteps != nil {
+		a.MaxSteps = *p.MaxSteps
+	}
+	if p.MaxTokensIn != nil {
+		a.MaxTokensIn = *p.MaxTokensIn
+	}
+	if p.MaxTokensOut != nil {
+		a.MaxTokensOut = *p.MaxTokensOut
+	}
+	if p.MaxAttempts != nil {
+		a.MaxAttempts = *p.MaxAttempts
+	}
 }
 
 func updateAutomationRowTx(ctx context.Context, tx *sql.Tx, a Automation) error {
@@ -437,7 +462,8 @@ SET name = ?, description = ?, enabled = ?, project_id = ?, workspace_path = ?,
     secret_bindings_json = ?,
     idle_timeout_sec = ?, retention_runs = ?, max_runs_per_hour = ?, notify_policy = ?,
     allow_on_battery = ?, webhook_slug = ?, spec_sha256 = ?, auto_paused_reason = ?,
-    revision = ?, updated_at = ?
+    revision = ?, updated_at = ?, max_steps = ?, max_tokens_in = ?, max_tokens_out = ?,
+    max_attempts = ?
 WHERE id = ? AND deleted_at IS NULL`,
 		a.Name, a.Description, boolToInt(a.Enabled), a.ProjectID, a.WorkspacePath,
 		string(a.TriggerType), a.TriggerConfigJSON, a.Prompt, a.SessionMode, a.ReuseSessionID,
@@ -445,7 +471,7 @@ WHERE id = ? AND deleted_at IS NULL`,
 		boolToInt(a.NoAgent), boolToInt(a.CheckpointGit), boolToInt(a.AllowUnscreenedWebhook),
 		a.SecretBindingsJSON, a.IdleTimeoutSec, a.RetentionRuns, a.MaxRunsPerHour, a.NotifyPolicy,
 		boolToInt(a.AllowOnBattery), a.WebhookSlug, a.SpecSHA256, a.AutoPausedReason,
-		a.Revision, a.UpdatedAt.UnixMilli(), a.ID,
+		a.Revision, a.UpdatedAt.UnixMilli(), a.MaxSteps, a.MaxTokensIn, a.MaxTokensOut, a.MaxAttempts, a.ID,
 	); err != nil {
 		if isSQLiteUniqueConstraint(err) {
 			return fmt.Errorf("%w: automation name or webhook slug already exists", ErrConflict)
@@ -615,7 +641,7 @@ SELECT id, name, description, enabled, project_id, workspace_path, trigger_type,
        preflight_script, no_agent, checkpoint_git, allow_unscreened_webhook, secret_bindings_json,
        idle_timeout_sec, retention_runs, max_runs_per_hour, notify_policy, allow_on_battery, webhook_slug,
        webhook_secret_gen, spec_sha256, consecutive_failures, auto_paused_reason, revision,
-       created_at, updated_at, deleted_at
+       created_at, updated_at, deleted_at, max_steps, max_tokens_in, max_tokens_out, max_attempts
 FROM automations`
 
 func scanAutomation(r rowScanner) (Automation, error) {
@@ -634,7 +660,7 @@ func scanAutomation(r rowScanner) (Automation, error) {
 		&noAgent, &ckpt, &allowUnscreened, &a.SecretBindingsJSON, &a.IdleTimeoutSec, &a.RetentionRuns,
 		&a.MaxRunsPerHour, &a.NotifyPolicy, &allowBattery, &slug, &a.WebhookSecretGen,
 		&a.SpecSHA256, &a.ConsecutiveFailures, &paused, &a.Revision,
-		&createdMS, &updatedMS, &deletedMS,
+		&createdMS, &updatedMS, &deletedMS, &a.MaxSteps, &a.MaxTokensIn, &a.MaxTokensOut, &a.MaxAttempts,
 	); err != nil {
 		return Automation{}, err
 	}

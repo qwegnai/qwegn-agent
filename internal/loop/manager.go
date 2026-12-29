@@ -241,6 +241,14 @@ type activeRun struct {
 	automationID    string
 	redactor        *vault.SessionRedactor
 	onActivity      func()
+	tokenCapIn      int // 0 = unbounded; delta budget vs tokenBaseIn
+	tokenCapOut     int // 0 = unbounded; delta budget vs tokenBaseOut
+	tokenBaseIn     int // session TokensInput snapshot at turn start
+	tokenBaseOut    int // session TokensOutput snapshot at turn start
+	tokenUsedIn     int // accumulated per-step prompt delta this turn
+	tokenUsedOut    int // accumulated per-step completion delta this turn
+	finishCode      string
+	finishText      string
 	cancel          context.CancelFunc
 	done            chan struct{}
 	stopReason      atomic.Value // "user_stop" | "shutdown"

@@ -655,6 +655,10 @@ func draftToPatch(d DraftInput) store.AutomationPatch {
 		v := marshalSecretBindings(d.SecretBindings)
 		p.SecretBindingsJSON = &v
 	}
+	p.MaxSteps = &d.MaxSteps
+	p.MaxTokensIn = &d.MaxTokensIn
+	p.MaxTokensOut = &d.MaxTokensOut
+	p.MaxAttempts = &d.MaxAttempts
 	return p
 }
 

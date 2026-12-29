@@ -319,6 +319,37 @@ WHERE automation_id = ? AND id = ? AND status IN ('queued','running')`,
 	return nil
 }
 
+// RequeueAutomationRun returns a failed run to 'queued' for a retry attempt:
+// resets started_at/finished_at (satisfying the queued-state CHECK), clears the
+// previous attempt's error/summary, schedules the next attempt, and deletes
+// the previous attempt's steps so the pipeline recreates them cleanly.
+// FinalizeAutomationRun must NOT have been called for this attempt.
+func (s *Store) RequeueAutomationRun(ctx context.Context, runID string, nextAttemptAtMS int64) error {
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+UPDATE automation_runs
+SET status = 'queued', started_at = NULL, finished_at = NULL,
+    summary = '', error_code = NULL, error_text = NULL,
+    next_attempt_at_ms = ?
+WHERE id = ? AND status = 'running'`,
+			nextAttemptAtMS, runID)
+		if err != nil {
+			return fmt.Errorf("store: requeue automation run %s: %w", runID, err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM automation_steps WHERE run_id = ?", runID); err != nil {
+			return fmt.Errorf("store: clear automation run steps for retry: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
 // PruneAutomationHistory deletes finalized runs past retention_runs and their ephemeral
 // origin='automation' sessions, returning pruned session IDs for EventHub and scratch cleanup.
 func (s *Store) PruneAutomationHistory(ctx context.Context, automationID string) ([]string, error) {
@@ -400,7 +431,7 @@ func deletePrunedRunsAndSessionsTx(ctx context.Context, tx *sql.Tx, runIDs, sess
 
 const automationRunCols = `id, automation_id, trigger_source, scheduled_at_ms, manual_request_id,
        trigger_payload_json, status, attempt, session_id, checkpoint_ref, summary,
-       error_code, error_text, created_at, started_at, finished_at`
+       error_code, error_text, created_at, started_at, finished_at, next_attempt_at_ms`
 
 func scanAutomationRun(r rowScanner) (AutomationRun, error) {
 	var (
@@ -411,11 +442,12 @@ func scanAutomationRun(r rowScanner) (AutomationRun, error) {
 		status                    string
 		createdMS                 int64
 		startedMS, finMS          sql.NullInt64
+		nextAttemptMS             sql.NullInt64
 	)
 	if err := r.Scan(
 		&run.ID, &run.AutomationID, &run.TriggerSource, &schedMS, &manualID,
 		&run.TriggerPayloadJSON, &status, &run.Attempt, &sessID, &ckptRef, &run.Summary,
-		&errCode, &errText, &createdMS, &startedMS, &finMS,
+		&errCode, &errText, &createdMS, &startedMS, &finMS, &nextAttemptMS,
 	); err != nil {
 		return AutomationRun{}, err
 	}
@@ -437,6 +469,10 @@ func scanAutomationRun(r rowScanner) (AutomationRun, error) {
 	if finMS.Valid {
 		t := timeFromMS(finMS.Int64)
 		run.FinishedAt = &t
+	}
+	if nextAttemptMS.Valid {
+		v := nextAttemptMS.Int64
+		run.NextAttemptAtMS = &v
 	}
 	return run, nil
 }

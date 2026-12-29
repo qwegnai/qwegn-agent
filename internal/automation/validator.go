@@ -242,6 +242,15 @@ func ValidateDraft(
 	if err := policy.ValidatePreflightScript(draft.PreflightScript, realHomeDir, rules); err != nil {
 		addErr(err.Error())
 	}
+	if draft.MaxSteps < 0 || draft.MaxSteps > 100 {
+		addErr("max_steps must be between 0 and 100")
+	}
+	if draft.MaxTokensIn < 0 || draft.MaxTokensOut < 0 {
+		addErr("max_tokens_in and max_tokens_out must be >= 0")
+	}
+	if draft.MaxAttempts < 0 || draft.MaxAttempts > 5 {
+		addErr("max_attempts must be between 0 and 5")
+	}
 
 	sched := validateDraftTrigger(draft, softNofile, now, &res, addErr)
 	if res.Valid {
@@ -554,5 +563,9 @@ func draftToAutomation(d DraftInput) store.Automation {
 		NotifyPolicy:           d.NotifyPolicy,
 		AllowOnBattery:         d.AllowOnBattery,
 		WebhookSlug:            slug,
+		MaxSteps:               d.MaxSteps,
+		MaxTokensIn:            d.MaxTokensIn,
+		MaxTokensOut:           d.MaxTokensOut,
+		MaxAttempts:            d.MaxAttempts,
 	}
 }

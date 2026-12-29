@@ -771,6 +771,147 @@ func applySchemaV12Tx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
+// schemaV13AutomationsDDL rebuilds automations with the widened notify_policy
+// CHECK (always|on_error|on_change|silent|never — the tool already advertised
+// on_change/silent while the DB rejected them) and the budget columns
+// (max_steps, max_tokens_in, max_tokens_out, max_attempts).
+const schemaV13AutomationsDDL = `
+CREATE TABLE automations_new (
+  id                       TEXT PRIMARY KEY,
+  name                     TEXT NOT NULL,
+  description              TEXT NOT NULL DEFAULT '',
+  enabled                  INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  project_id               TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  workspace_path           TEXT NOT NULL,
+  trigger_type             TEXT NOT NULL CHECK (trigger_type IN ('cron','interval','oneshot','fs_watch','webhook')),
+  trigger_config_json      TEXT NOT NULL CHECK (json_valid(trigger_config_json)),
+  prompt                   TEXT NOT NULL,
+  session_mode             TEXT NOT NULL DEFAULT 'ephemeral' CHECK (session_mode IN ('ephemeral','reuse')),
+  reuse_session_id         TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+  policy_mode              TEXT NOT NULL DEFAULT 'sandbox-auto' CHECK (policy_mode IN ('read-only','sandbox-auto')),
+  execution_scope          TEXT NOT NULL DEFAULT 'sandbox' CHECK (execution_scope IN ('sandbox')),
+  model_id                 TEXT,
+  reasoning_effort         TEXT,
+  preflight_script         TEXT NOT NULL DEFAULT '',
+  no_agent                 INTEGER NOT NULL DEFAULT 0 CHECK (no_agent IN (0, 1)),
+  checkpoint_git           INTEGER NOT NULL DEFAULT 0 CHECK (checkpoint_git IN (0, 1)),
+  allow_unscreened_webhook INTEGER NOT NULL DEFAULT 0 CHECK (allow_unscreened_webhook IN (0, 1)),
+  idle_timeout_sec         INTEGER NOT NULL DEFAULT 600 CHECK (idle_timeout_sec >= 0),
+  retention_runs           INTEGER NOT NULL DEFAULT 20 CHECK (retention_runs BETWEEN 1 AND 200),
+  max_runs_per_hour        INTEGER NOT NULL DEFAULT 12 CHECK (max_runs_per_hour BETWEEN 1 AND 120),
+  notify_policy            TEXT NOT NULL DEFAULT 'always' CHECK (notify_policy IN ('always','on_error','on_change','silent','never')),
+  allow_on_battery         INTEGER NOT NULL DEFAULT 1 CHECK (allow_on_battery IN (0, 1)),
+  webhook_slug             TEXT,
+  webhook_secret_gen       INTEGER NOT NULL DEFAULT 0 CHECK (webhook_secret_gen >= 0),
+  spec_sha256              TEXT NOT NULL,
+  consecutive_failures     INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+  auto_paused_reason       TEXT,
+  revision                 INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+  created_at               INTEGER NOT NULL,
+  updated_at               INTEGER NOT NULL,
+  deleted_at               INTEGER,
+  secret_bindings_json     TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(secret_bindings_json) AND json_type(secret_bindings_json) = 'array'),
+  max_steps                INTEGER NOT NULL DEFAULT 0 CHECK (max_steps BETWEEN 0 AND 100),
+  max_tokens_in            INTEGER NOT NULL DEFAULT 0 CHECK (max_tokens_in >= 0),
+  max_tokens_out           INTEGER NOT NULL DEFAULT 0 CHECK (max_tokens_out >= 0),
+  max_attempts             INTEGER NOT NULL DEFAULT 2 CHECK (max_attempts BETWEEN 0 AND 5)
+);
+INSERT INTO automations_new (
+  id, name, description, enabled, project_id, workspace_path, trigger_type, trigger_config_json,
+  prompt, session_mode, reuse_session_id, policy_mode, execution_scope, model_id, reasoning_effort,
+  preflight_script, no_agent, checkpoint_git, allow_unscreened_webhook, idle_timeout_sec,
+  retention_runs, max_runs_per_hour, notify_policy, allow_on_battery, webhook_slug,
+  webhook_secret_gen, spec_sha256, consecutive_failures, auto_paused_reason, revision,
+  created_at, updated_at, deleted_at, secret_bindings_json
+) SELECT
+  id, name, description, enabled, project_id, workspace_path, trigger_type, trigger_config_json,
+  prompt, session_mode, reuse_session_id, policy_mode, execution_scope, model_id, reasoning_effort,
+  preflight_script, no_agent, checkpoint_git, allow_unscreened_webhook, idle_timeout_sec,
+  retention_runs, max_runs_per_hour, notify_policy, allow_on_battery, webhook_slug,
+  webhook_secret_gen, spec_sha256, consecutive_failures, auto_paused_reason, revision,
+  created_at, updated_at, deleted_at, secret_bindings_json
+FROM automations;
+DROP TABLE automations;
+ALTER TABLE automations_new RENAME TO automations;
+CREATE UNIQUE INDEX idx_automations_active_name
+  ON automations(name) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX idx_automations_webhook_slug
+  ON automations(webhook_slug) WHERE webhook_slug IS NOT NULL AND deleted_at IS NULL;
+CREATE INDEX idx_automations_workspace
+  ON automations(workspace_path) WHERE deleted_at IS NULL;
+ALTER TABLE automation_runs ADD COLUMN next_attempt_at_ms INTEGER;
+`
+
+func columnExists(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return false, fmt.Errorf("store: inspect %s columns: %w", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return false, fmt.Errorf("store: scan %s columns: %w", table, err)
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func applySchemaV13Tx(ctx context.Context, tx *sql.Tx) error {
+	// Partial legacy test databases may omit intermediate tables (see
+	// applySchemaV11Tx's sqlite_master guard), so the rebuild is skipped
+	// when the tables it rebuilds are absent.
+	var autoTables int
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('automations','automation_runs')",
+	).Scan(&autoTables); err != nil {
+		return fmt.Errorf("store: inspect automation tables before v13 migration: %w", err)
+	}
+	if autoTables < 2 {
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 13"); err != nil {
+			return fmt.Errorf("store: set user_version: %w", err)
+		}
+		return nil
+	}
+	// Legacy migration tests downgrade only user_version (not the physical
+	// schema), so re-applying v13 must be a no-op when the columns exist.
+	hasBudgets, err := columnExists(ctx, tx, "automations", "max_steps")
+	if err != nil {
+		return err
+	}
+	if hasBudgets {
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 13"); err != nil {
+			return fmt.Errorf("store: set user_version: %w", err)
+		}
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, schemaV13AutomationsDDL); err != nil {
+		return fmt.Errorf("store: apply v13 schema: %w", err)
+	}
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("store: v13 foreign key check: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if rows.Next() {
+		return errors.New("store: v13 migration produced foreign key violations")
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store: v13 foreign key check: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 13"); err != nil {
+		return fmt.Errorf("store: set user_version: %w", err)
+	}
+	return nil
+}
+
 func applySchemaV6Tx(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, schemaV6DDL); err != nil {
 		return fmt.Errorf("store: apply v6 schema: %w", err)

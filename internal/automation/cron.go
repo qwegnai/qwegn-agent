@@ -103,8 +103,19 @@ func computeNextFireMS(triggerType store.AutomationTriggerType, sj store.Schedul
 		if err != nil || dur < minIntervalDuration {
 			return nil, "paused", false
 		}
-		next := after.UTC().Add(dur).UnixMilli()
-		return &next, "active", true
+		// Anchor on the last scheduled fire (wall clock), not on `after`,
+		// so sleep/wake drift does not accumulate. Missed intervals
+		// coalesce into a single next fire.
+		base := after.UTC()
+		if sj.LastScheduledMS != nil {
+			base = time.UnixMilli(*sj.LastScheduledMS).UTC()
+		}
+		next := base.Add(dur)
+		for !next.After(after.UTC()) {
+			next = next.Add(dur)
+		}
+		nextMS := next.UnixMilli()
+		return &nextMS, "active", true
 	case store.TriggerOneshot:
 		return nil, "completed", true
 	default:

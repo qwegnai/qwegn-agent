@@ -685,7 +685,11 @@ type Automation struct {
 	IdleTimeoutSec         int                     `json:"idle_timeout_sec"`
 	RetentionRuns          int                     `json:"retention_runs"`
 	MaxRunsPerHour         int                     `json:"max_runs_per_hour"`
-	NotifyPolicy           string                  `json:"notify_policy"` // "always" | "on_error" | "never"
+	NotifyPolicy           string                  `json:"notify_policy"`  // "always" | "on_error" | "on_change" | "silent" | "never"
+	MaxSteps               int                     `json:"max_steps"`      // 0 = unbounded (Phase 0)
+	MaxTokensIn            int                     `json:"max_tokens_in"`  // 0 = unbounded
+	MaxTokensOut           int                     `json:"max_tokens_out"` // 0 = unbounded
+	MaxAttempts            int                     `json:"max_attempts"`   // retry budget; 0 = default 2
 	AllowOnBattery         bool                    `json:"allow_on_battery"`
 	WebhookSlug            *string                 `json:"webhook_slug,omitempty"`
 	WebhookSecretGen       int                     `json:"webhook_secret_gen"`
@@ -728,6 +732,10 @@ type AutomationPatch struct {
 	AllowOnBattery         *bool
 	WebhookSlug            *string
 	ClearWebhookSlug       bool
+	MaxSteps               *int
+	MaxTokensIn            *int
+	MaxTokensOut           *int
+	MaxAttempts            *int
 }
 
 // AutomationGrant maps 1:1 to the automation_grants SQLite table.
@@ -834,6 +842,7 @@ type AutomationRun struct {
 	TriggerPayloadJSON string              `json:"trigger_payload_json"`
 	Status             AutomationRunStatus `json:"status"`
 	Attempt            int                 `json:"attempt"`
+	NextAttemptAtMS    *int64              `json:"next_attempt_at_ms,omitempty"`
 	SessionID          *string             `json:"session_id,omitempty"`
 	CheckpointRef      *string             `json:"checkpoint_ref,omitempty"`
 	Summary            string              `json:"summary"`

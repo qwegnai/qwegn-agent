@@ -148,6 +148,12 @@ func (c *subagentCoordinator) enforceOutputSchema(
 		done:            make(chan struct{}),
 		startedAt:       c.mgr.nowFn().UTC(),
 	}
+	// Inherit the parent's remaining token delta budget (schema-retry turn).
+	inheritParentTokenCaps(c.mgr, parentSessionID, retryRun)
+	if childSess, err := c.mgr.store.GetSession(childCtx, agentRun.ChildSessionID); err == nil {
+		retryRun.tokenBaseIn = childSess.TokensInput
+		retryRun.tokenBaseOut = childSess.TokensOutput
+	}
 	defer retryRun.redactor.Clear()
 	c.mgr.mu.Lock()
 	c.mgr.activeRuns[agentRun.ChildSessionID] = retryRun

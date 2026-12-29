@@ -532,6 +532,23 @@ func toolsMaxStepsForContinue(tasks []tools.DelegateTaskSpec) int {
 	return 0
 }
 
+// inheritParentTokenCaps sets a child run's token caps to the parent's
+// remaining delta budget (cap minus usage already spent by the parent).
+func inheritParentTokenCaps(m *Manager, parentSessionID string, child *activeRun) {
+	m.mu.Lock()
+	parent := m.activeRuns[parentSessionID]
+	m.mu.Unlock()
+	if parent == nil {
+		return
+	}
+	if parent.tokenCapIn > 0 {
+		child.tokenCapIn = max(0, parent.tokenCapIn-parent.tokenUsedIn)
+	}
+	if parent.tokenCapOut > 0 {
+		child.tokenCapOut = max(0, parent.tokenCapOut-parent.tokenUsedOut)
+	}
+}
+
 func (c *subagentCoordinator) executeChildTurn(
 	parentCtx context.Context,
 	parentSessionID string,
@@ -572,6 +589,12 @@ func (c *subagentCoordinator) executeChildTurn(
 		cancel:          turnCancel,
 		done:            make(chan struct{}),
 		startedAt:       now,
+	}
+	// Inherit the parent's remaining token delta budget, if any.
+	inheritParentTokenCaps(c.mgr, parentSessionID, run)
+	if childSess, err := c.mgr.store.GetSession(childCtx, agentRun.ChildSessionID); err == nil {
+		run.tokenBaseIn = childSess.TokensInput
+		run.tokenBaseOut = childSess.TokensOutput
 	}
 	defer run.redactor.Clear()
 	c.mgr.mu.Lock()

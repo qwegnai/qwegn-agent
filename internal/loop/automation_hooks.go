@@ -21,6 +21,8 @@ type AutomationTurnRequest struct {
 	AutomationID string
 	Prompt       string
 	MaxSteps     int
+	MaxTokensIn  int // delta budget vs session baseline; 0 = unbounded
+	MaxTokensOut int // delta budget vs session baseline; 0 = unbounded
 	Grants       []store.SessionAllowRule
 	BoundSecrets []string
 	OnActivity   func()
@@ -100,6 +102,7 @@ func (m *Manager) StartAutomationTurn(ctx context.Context, req AutomationTurnReq
 	if _, err := m.verifySessionAcceptsTurn(ctx, req.SessionID); err != nil {
 		return nil, err
 	}
+	baseIn, baseOut := m.tokenBaseline(ctx, req.SessionID)
 	run, turnCtx, err := m.claimActiveRunWith(req.SessionID, func(r *activeRun) {
 		r.unattended = true
 		r.autopilot = true
@@ -107,6 +110,10 @@ func (m *Manager) StartAutomationTurn(ctx context.Context, req AutomationTurnReq
 		r.boundSecrets = slices.Clone(req.BoundSecrets)
 		r.automationID = req.AutomationID
 		r.onActivity = req.OnActivity
+		r.tokenCapIn = req.MaxTokensIn
+		r.tokenCapOut = req.MaxTokensOut
+		r.tokenBaseIn = baseIn
+		r.tokenBaseOut = baseOut
 	})
 	if err != nil {
 		return nil, err
@@ -142,6 +149,10 @@ func (m *Manager) StartAutomationTurn(ctx context.Context, req AutomationTurnReq
 			m.processes.KillSession(req.SessionID)
 		}
 		out := m.collectAutomationOutcome(req.SessionID, ctx.Err())
+		if run.finishCode != "" {
+			out.ErrorCode = run.finishCode
+			out.ErrorText = run.finishText
+		}
 		if run.redactor != nil {
 			out.AssistantText = run.redactor.RedactString(out.AssistantText)
 			out.ErrorText = run.redactor.RedactString(out.ErrorText)
@@ -154,6 +165,13 @@ func (m *Manager) StartAutomationTurn(ctx context.Context, req AutomationTurnReq
 		close(resCh)
 	})
 	return resCh, nil
+}
+
+func (m *Manager) tokenBaseline(ctx context.Context, sessionID string) (int, int) {
+	if sess, err := m.store.GetSession(ctx, sessionID); err == nil {
+		return sess.TokensInput, sess.TokensOutput
+	}
+	return 0, 0
 }
 
 func (m *Manager) collectAutomationOutcome(sessionID string, parentCtxErr error) AutomationTurnResult {

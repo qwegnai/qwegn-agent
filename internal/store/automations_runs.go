@@ -308,7 +308,7 @@ func (s *Store) ClaimNextQueuedRunTx(
 		for ws := range runningWS {
 			busySet[ws] = struct{}{}
 		}
-		runID, autoID, ok, err := selectNextClaimableRunTx(ctx, tx, busySet, allowBackground)
+		runID, autoID, ok, err := selectNextClaimableRunTx(ctx, tx, busySet, allowBackground, nowMS)
 		if err != nil || !ok {
 			return err
 		}
@@ -356,17 +356,20 @@ func selectNextClaimableRunTx(
 	tx *sql.Tx,
 	busy map[string]struct{},
 	allowBackground bool,
+	nowMS int64,
 ) (runID, autoID string, ok bool, err error) {
 	query := `
 SELECT r.id, r.automation_id, a.workspace_path
 FROM automation_runs r
 INNER JOIN automations a ON a.id = r.automation_id
-WHERE r.status = 'queued' AND a.deleted_at IS NULL`
+WHERE r.status = 'queued' AND a.deleted_at IS NULL
+  AND (r.next_attempt_at_ms IS NULL OR r.next_attempt_at_ms <= ?)
+  AND r.attempt < COALESCE(NULLIF(a.max_attempts, 0), 2)`
 	if !allowBackground {
 		query += " AND r.trigger_source = 'manual'"
 	}
 	query += " ORDER BY CASE WHEN r.trigger_source = 'manual' THEN 0 ELSE 1 END, r.created_at ASC, r.id ASC LIMIT 32"
-	rows, err := tx.QueryContext(ctx, query)
+	rows, err := tx.QueryContext(ctx, query, nowMS)
 	if err != nil {
 		return "", "", false, fmt.Errorf("store: select claimable runs: %w", err)
 	}

@@ -83,21 +83,12 @@ func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal 
 		}
 		m.emitSessionStatus(sess.ID, store.SessionRunning, store.PauseReasonNone, step, maxSteps, sess.LastPromptTokens, budget)
 
-		assembled, err := m.runLLMStepWithOverflowRetry(turnCtx, run, sess, settings, budget)
-		if err != nil {
-			if loopErr, ok := errors.AsType[*streamLoopAbortError](err); ok {
-				if m.handleRepetitionLoopAbort(run, sess.ID, loopErr, &loopRetries, step, maxSteps, budget, lastUsage) {
-					continue
-				}
-				return
-			}
-			m.handleStepStreamError(turnCtx, run, err, step, maxSteps, budget)
-			return
-		}
-		loopRetries = 0
-		m.completeAssistantStepBookkeeping(run, sess.ID, assembled, &lastUsage)
-		if retryEmptyAssistantStep(turnCtx, run, assembled, &emptyRetries) {
+		assembled, action := m.attemptLLMStep(turnCtx, run, sess, settings, budget, step, maxSteps, &lastUsage, &emptyRetries, &loopRetries)
+		switch action {
+		case stepActionRetry:
 			continue
+		case stepActionDone:
+			return
 		}
 
 		assistantMsg, err := m.persistAssistantMessage(turnCtx, run, sess.ID, assembled)
@@ -109,6 +100,64 @@ func (m *Manager) executeTurn(turnCtx context.Context, run *activeRun, userGoal 
 			return
 		}
 	}
+}
+
+const (
+	stepActionProceed = iota // persist the assistant message and advance
+	stepActionRetry          // retry the step (empty-assistant / loop abort)
+	stepActionDone           // the turn finished; caller returns
+)
+
+// attemptLLMStep runs one LLM step with overflow retry and post-step
+// bookkeeping, reporting whether the caller should proceed, retry, or stop.
+func (m *Manager) attemptLLMStep(turnCtx context.Context, run *activeRun, sess store.Session, settings config.Settings, budget, step, maxSteps int, lastUsage **engine.ChatUsage, emptyRetries, loopRetries *int) (assembledAssistant, int) {
+	assembled, err := m.runLLMStepWithOverflowRetry(turnCtx, run, sess, settings, budget)
+	if err != nil {
+		if loopErr, ok := errors.AsType[*streamLoopAbortError](err); ok {
+			if m.handleRepetitionLoopAbort(run, sess.ID, loopErr, loopRetries, step, maxSteps, budget, *lastUsage) {
+				return assembledAssistant{}, stepActionRetry
+			}
+			return assembledAssistant{}, stepActionDone
+		}
+		m.handleStepStreamError(turnCtx, run, err, step, maxSteps, budget)
+		return assembledAssistant{}, stepActionDone
+	}
+	*loopRetries = 0
+	m.completeAssistantStepBookkeeping(run, sess.ID, assembled, lastUsage)
+	if m.abortIfTokenBudgetExceeded(run, assembled, step, maxSteps, budget) {
+		return assembledAssistant{}, stepActionDone
+	}
+	if retryEmptyAssistantStep(turnCtx, run, assembled, emptyRetries) {
+		return assembledAssistant{}, stepActionRetry
+	}
+	return assembled, stepActionProceed
+}
+
+func (m *Manager) abortIfTokenBudgetExceeded(run *activeRun, assembled assembledAssistant, step, maxSteps, budget int) bool {
+	if code, msg := tokenBudgetExceeded(run, assembled); code != "" {
+		m.finishError(run, code, msg, false, step, maxSteps, budget)
+		return true
+	}
+	return false
+}
+
+// tokenBudgetExceeded accumulates per-step usage deltas for an unattended
+// turn and reports a typed budget error once a cap is exceeded. Caps are
+// judged on delta vs the turn-start session baseline, never on cumulative
+// session counters (a reused session may already carry large totals).
+func tokenBudgetExceeded(run *activeRun, assembled assembledAssistant) (string, string) {
+	if assembled.usage == nil {
+		return "", ""
+	}
+	run.tokenUsedIn += assembled.usage.PromptTokens
+	run.tokenUsedOut += assembled.usage.CompletionTokens
+	if run.tokenCapIn > 0 && run.tokenUsedIn > run.tokenCapIn {
+		return "TOKEN_BUDGET_EXCEEDED", fmt.Sprintf("automation turn used %d input tokens, exceeding cap %d", run.tokenUsedIn, run.tokenCapIn)
+	}
+	if run.tokenCapOut > 0 && run.tokenUsedOut > run.tokenCapOut {
+		return "TOKEN_BUDGET_EXCEEDED", fmt.Sprintf("automation turn used %d output tokens, exceeding cap %d", run.tokenUsedOut, run.tokenCapOut)
+	}
+	return "", ""
 }
 
 func (m *Manager) advanceAfterAssistantMessage(
@@ -1352,6 +1401,8 @@ func (m *Manager) finishStopped(run *activeRun, budget, stepCount, maxSteps int)
 }
 
 func (m *Manager) finishError(run *activeRun, code, msg string, retryable bool, stepCount, maxSteps, budget int) {
+	run.finishCode = code
+	run.finishText = msg
 	bgCtx := context.Background()
 	_ = m.store.UpdateSessionStatus(bgCtx, run.sessionID, store.SessionError, store.PauseReasonNone, nil)
 	m.releaseActiveRunMapping(run)

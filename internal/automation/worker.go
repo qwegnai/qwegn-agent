@@ -11,6 +11,25 @@ import (
 
 const workerPollInterval = 2 * time.Second
 
+// effectiveMaxAttempts returns the automation's retry budget, defaulting to 2
+// when unset (0). The claim filter uses the persisted max_attempts column,
+// so this mirrors the DB default for the worker-side gate.
+func effectiveMaxAttempts(auto store.Automation) int {
+	if auto.MaxAttempts <= 0 {
+		return 2
+	}
+	return auto.MaxAttempts
+}
+
+// retryBackoff returns the delay before retry attempt `attempt` (1-based,
+// the attempt that just failed): 30s, 60s, 120s, … capped at 5m.
+func retryBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	return min(30*time.Second<<(attempt-1), 5*time.Minute)
+}
+
 func (m *Manager) pokeWorker() {
 	select {
 	case m.pokeCh <- struct{}{}:
@@ -130,6 +149,17 @@ func (m *Manager) spawnWorker(parentCtx context.Context, run store.AutomationRun
 		}
 
 		out := m.executeRunPipeline(runCtx, run, auto)
+		if out.retryable && run.Attempt < effectiveMaxAttempts(auto) {
+			delay := retryBackoff(run.Attempt)
+			if err := m.store.RequeueAutomationRun(context.Background(), run.ID, m.nowFn().UnixMilli()+delay.Milliseconds()); err == nil {
+				m.publishAutomationEvent("automation.run.updated", auto.ID, map[string]any{
+					"run_id": run.ID, "status": string(store.AutoRunQueued), "retry_in_ms": delay.Milliseconds(),
+				})
+				m.pokeWorker()
+				return
+			}
+			// Requeue failed: fall through to terminal finalize below.
+		}
 		var errCodePtr, errTextPtr *string
 		if out.errCode != "" {
 			c := out.errCode

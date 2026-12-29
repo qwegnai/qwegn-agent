@@ -38,6 +38,18 @@ type runOutcome struct {
 	checkpointRef  *string
 	changed        bool
 	permissionHits []string
+	retryable      bool // transient agent_turn failure: worker requeues instead of finalizing/notifying
+}
+
+// isTransientAgentError reports whether an agent_turn error code is worth
+// retrying. Policy denials, preflight failures, screening blocks, and
+// budget/step caps are terminal by design.
+func isTransientAgentError(code string) bool {
+	switch code {
+	case "IDLE_TIMEOUT", "TURN_START_FAILED", "SESSION_CREATE_FAILED", "STORE_ERROR":
+		return true
+	}
+	return false
 }
 
 func (m *Manager) executeRunPipeline(ctx context.Context, run store.AutomationRun, auto store.Automation) runOutcome {
@@ -79,7 +91,9 @@ func (m *Manager) executeRunPipeline(ctx context.Context, run store.AutomationRu
 	}
 
 	m.stepAgentTurn(ctx, run, auto, &out)
-	m.stepNotify(ctx, run, auto, out)
+	if !out.retryable {
+		m.stepNotify(ctx, run, auto, out)
+	}
 	return out
 }
 
@@ -278,6 +292,9 @@ func (m *Manager) stepAgentTurn(ctx context.Context, run store.AutomationRun, au
 		SessionID:    sess.ID,
 		AutomationID: auto.ID,
 		Prompt:       prompt,
+		MaxSteps:     auto.MaxSteps,
+		MaxTokensIn:  auto.MaxTokensIn,
+		MaxTokensOut: auto.MaxTokensOut,
 		Grants:       grants,
 		BoundSecrets: parseBoundSecretsJSON(auto.SecretBindingsJSON),
 		OnActivity: func() {
@@ -308,6 +325,7 @@ func (m *Manager) stepAgentTurn(ctx context.Context, run store.AutomationRun, au
 	if wasIdleTimeout {
 		out.status = store.AutoRunFailed
 		out.errCode = "IDLE_TIMEOUT"
+		out.retryable = true
 		out.errText = fmt.Sprintf("automation turn idle for %s", idleTimeout)
 		out.summary = out.errText
 		m.failStep(ctx, run.ID, "agent_turn", start, out.errText, nil)
@@ -324,6 +342,7 @@ func (m *Manager) stepAgentTurn(ctx context.Context, run store.AutomationRun, au
 	if turnRes.ErrorCode != "" || turnRes.Status == store.SessionError {
 		out.status = store.AutoRunFailed
 		out.errCode = turnRes.ErrorCode
+		out.retryable = isTransientAgentError(turnRes.ErrorCode)
 		out.errText = turnRes.ErrorText
 		out.summary = truncateRunes(turnRes.ErrorText, notifyMaxRunes)
 		m.failStep(ctx, run.ID, "agent_turn", start, turnRes.ErrorText, nil)

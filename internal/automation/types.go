@@ -123,6 +123,10 @@ type DraftInput struct {
 	IdleTimeoutSec         int             `json:"idle_timeout_sec,omitempty"`
 	RetentionRuns          int             `json:"retention_runs,omitempty"`
 	MaxRunsPerHour         int             `json:"max_runs_per_hour,omitempty"`
+	MaxSteps               int             `json:"max_steps,omitempty"`      // 0 = unbounded
+	MaxTokensIn            int             `json:"max_tokens_in,omitempty"`  // 0 = unbounded
+	MaxTokensOut           int             `json:"max_tokens_out,omitempty"` // 0 = unbounded
+	MaxAttempts            int             `json:"max_attempts,omitempty"`   // 0 = default 2
 	NotifyPolicy           string          `json:"notify_policy,omitempty"`
 	AllowOnBattery         bool            `json:"allow_on_battery,omitempty"`
 	WebhookSlug            string          `json:"webhook_slug,omitempty"`
