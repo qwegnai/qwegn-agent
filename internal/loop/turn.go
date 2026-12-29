@@ -1000,6 +1000,8 @@ func (m *Manager) buildChatMessages(
 		sysPrompt = resolveSystemPrompt("custom", sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, instructionsSection, "", false, false, false, compSummary, hasComp)
 		if slices.Contains(m.activeRunAllowedTools(sess.ID), "edit_file") || slices.Contains(m.activeRunAllowedTools(sess.ID), "run_shell") {
 			sysPrompt += "\n\n" + artifactsAndScratchPromptSection()
+		} else {
+			sysPrompt += "\n\n" + artifactsAndScratchReadOnlyPromptSection()
 		}
 	} else {
 		skillsSection, hasSkills = m.resolveSessionSkillsBaseline(sess, compID)
@@ -1077,10 +1079,19 @@ func (m *Manager) activeRunAllowedTools(sessionID string) []string {
 
 func artifactsAndScratchPromptSection() string {
 	return "<artifacts_and_scratch>\n" +
-		"- Keep the project workspace clean: create or modify repository files only when the user asks to change the project itself.\n" +
-		"- Write user-facing conversation deliverables (implementation plans, design docs, reports, SVG diagrams, charts, diffs, JSON/XML exports) to `@artifacts/<filename>` (shell: `$QWG_ARTIFACTS/<filename>`).\n" +
+		"- Keep the project workspace clean: create or modify repository files only when the user explicitly asks to change the project itself.\n" +
+		"- Do NOT create git worktrees, `docs/plans/` files, or repo folders for draft plans, design docs, reviews, reports, or helper scripts unless the user explicitly asks to commit them into the repository.\n" +
+		"- Write user-facing conversation deliverables (implementation plans, design docs, reports, reviews, SVG diagrams, charts, diffs, JSON/XML exports) to `@artifacts/<filename>` (shell: `$QWG_ARTIFACTS/<filename>`).\n" +
 		"- Write one-off helper scripts, temporary data, and intermediate logs to `@scratch/<filename>` (shell: `$QWG_SCRATCH/<filename>`).\n" +
+		"- `@artifacts/` and `@scratch/` work directly with `edit_file`, `read_file`, `search_files` (including subagents), and `$QWG_ARTIFACTS` / `$QWG_SCRATCH` in `run_shell`.\n" +
 		"- Link created artifacts in replies as `[filename](@artifacts/filename)` or `[script](@scratch/script)` so the user can open them in the preview panel.\n" +
+		"</artifacts_and_scratch>"
+}
+
+func artifactsAndScratchReadOnlyPromptSection() string {
+	return "<artifacts_and_scratch>\n" +
+		"- Conversation deliverables live at `@artifacts/<filename>` and temporary helper scripts/notes live at `@scratch/<filename>`.\n" +
+		"- Both directories are readable directly via `read_file` and `search_files` (including bare `@artifacts` / `@scratch` to list contents).\n" +
 		"</artifacts_and_scratch>"
 }
 
@@ -1101,14 +1112,14 @@ func resolveSystemPrompt(presetID, sessPrompt, defaultPrompt, instructionsSectio
 			sysPrompt = defaultAgentSystemPrompt
 		}
 	}
-	if effectivePreset != "custom" {
-		sysPrompt += "\n\n" + artifactsAndScratchPromptSection()
-	}
 	if strings.TrimSpace(instructionsSection) != "" {
 		sysPrompt += "\n\n" + strings.TrimSpace(instructionsSection)
 	}
 	if strings.TrimSpace(skillsSection) != "" {
 		sysPrompt += "\n\n" + strings.TrimSpace(skillsSection)
+	}
+	if effectivePreset != "custom" {
+		sysPrompt += "\n\n" + artifactsAndScratchPromptSection()
 	}
 	if planMode {
 		sysPrompt += "\n\n" + planModeSystemPromptSection()

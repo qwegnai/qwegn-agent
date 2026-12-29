@@ -183,3 +183,32 @@ func TestLoopArtifactsReconcileDiffPromoteDeleteAndScratch(t *testing.T) {
 		t.Fatalf("DeleteArtifact: %v", err)
 	}
 }
+
+func TestArtifactsPromptOrderingAndPlanModeParity(t *testing.T) {
+	t.Parallel()
+
+	instructions := "<repo_instructions>\nAGENTS marker\n</repo_instructions>"
+	skills := "<skills>\nSKILLS marker\n</skills>"
+	got := resolveSystemPrompt("coding-agent", "", "", instructions, skills, false, true, false, "", false)
+
+	instIdx := strings.Index(got, "AGENTS marker")
+	skillIdx := strings.Index(got, "SKILLS marker")
+	artIdx := strings.Index(got, "<artifacts_and_scratch>")
+	planIdx := strings.Index(got, "<plan_mode_protocol>")
+	if instIdx < 0 || skillIdx < 0 || artIdx < 0 || planIdx < 0 {
+		t.Fatalf("missing expected prompt sections in: %s", got)
+	}
+	if instIdx >= skillIdx || skillIdx >= artIdx || artIdx >= planIdx {
+		t.Fatalf("unexpected section order: inst=%d skill=%d art=%d plan=%d", instIdx, skillIdx, artIdx, planIdx)
+	}
+
+	planPrompt := planModeSystemPromptSection()
+	if !strings.Contains(planPrompt, "@artifacts/<file>") || !strings.Contains(planPrompt, "IS permitted") {
+		t.Fatalf("planModeSystemPromptSection must allow @artifacts writes: %s", planPrompt)
+	}
+
+	roPrompt := artifactsAndScratchReadOnlyPromptSection()
+	if !strings.Contains(roPrompt, "@artifacts/<filename>") || !strings.Contains(roPrompt, "@scratch/<filename>") || !strings.Contains(roPrompt, "read_file") {
+		t.Fatalf("artifactsAndScratchReadOnlyPromptSection missing read guidance: %s", roPrompt)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
@@ -66,5 +67,84 @@ func TestEditAndUndoVirtualArtifactsWithoutWorkspace(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(artDir, "plan.md")); !os.IsNotExist(err) {
 		t.Fatalf("expected @artifacts/plan.md removed by undo, err=%v", err)
+	}
+}
+
+func TestToolDefinitionsDocumentVirtualArtifactPaths(t *testing.T) {
+	t.Parallel()
+
+	checks := []struct {
+		name string
+		def  struct {
+			desc   string
+			params string
+		}
+		wants []string
+	}{
+		{
+			name: "read_file",
+			def: func() struct {
+				desc   string
+				params string
+			} {
+				d := readFileToolDef()
+				return struct {
+					desc   string
+					params string
+				}{d.Function.Description, string(d.Function.Parameters)}
+			}(),
+			wants: []string{"@artifacts", "@scratch"},
+		},
+		{
+			name: "search_files",
+			def: func() struct {
+				desc   string
+				params string
+			} {
+				d := searchFilesToolDef()
+				return struct {
+					desc   string
+					params string
+				}{d.Function.Description, string(d.Function.Parameters)}
+			}(),
+			wants: []string{"@artifacts", "@scratch"},
+		},
+		{
+			name: "edit_file",
+			def: func() struct {
+				desc   string
+				params string
+			} {
+				d := editFileToolDef()
+				return struct {
+					desc   string
+					params string
+				}{d.Function.Description, string(d.Function.Parameters)}
+			}(),
+			wants: []string{"@artifacts", "@scratch"},
+		},
+		{
+			name: "run_shell",
+			def: func() struct {
+				desc   string
+				params string
+			} {
+				d := runShellToolDef()
+				return struct {
+					desc   string
+					params string
+				}{d.Function.Description, string(d.Function.Parameters)}
+			}(),
+			wants: []string{"$QWG_ARTIFACTS", "$QWG_SCRATCH", "@artifacts", "@scratch"},
+		},
+	}
+
+	for _, tc := range checks {
+		combined := tc.def.desc + "\n" + tc.def.params
+		for _, want := range tc.wants {
+			if !strings.Contains(combined, want) {
+				t.Errorf("%s schema missing %q", tc.name, want)
+			}
+		}
 	}
 }

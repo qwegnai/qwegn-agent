@@ -23,6 +23,7 @@ Follow this cadence on every `qwegn-agent` task so `main` stays green for `qwegn
      git worktree add -b <type>/<task> out/worktrees/<task> main
      ```
    - Leave any existing sibling worktrees untouched.
+   - Worktrees under `out/worktrees/<task>` are strictly for repository edits and commits, not conversation-only plans, drafts, reviews, or helper scripts (store those in `@artifacts/` and `@scratch/` unless explicitly asked to commit them into the repo).
    - **Always pass `cwd` to `run_shell`:** the worktree path (e.g. `out/worktrees/<task>`) for every command inside the worktree, or `"."` for commands at the workspace root. This keeps the session context pill reflecting the active branch and avoids `cd` chains inside command strings.
 3. **Implement Within Architecture & Style Boundaries:**
    - Keep `go.mod` limited to the 7 allowlisted direct dependencies (`./scripts/check_dag.sh`; 3 automation deps — `expr`, `fsnotify`, `robfig/cron/v3` — scoped strictly to `internal/automation`), `CGO_ENABLED=0`, and Go `1.27`.
