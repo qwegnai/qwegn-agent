@@ -274,7 +274,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 /**
  * Builds a small CSP-safe monochrome 14x14 SVG icon.
- * @param {"copy" | "check" | "undo" | "globe" | "paperclip" | "slash" | "at" | "autopilot" | "plan" | "folder" | "folder-open" | "chat" | "arrow-up" | "trash" | "external-link" | "archive" | "unarchive" | "panel-left-close" | "panel-left-open" | "plus" | "folder-plus" | "chevron-left" | "chevron-right" | "lock" | "shield" | "alert" | "edit"} name
+ * @param {"copy" | "check" | "undo" | "globe" | "paperclip" | "slash" | "at" | "autopilot" | "plan" | "folder" | "folder-open" | "chat" | "arrow-up" | "trash" | "external-link" | "archive" | "unarchive" | "panel-left-close" | "panel-left-open" | "panel-right-close" | "panel-right-open" | "refresh" | "close" | "plus" | "folder-plus" | "chevron-left" | "chevron-right" | "lock" | "shield" | "alert" | "edit"} name
  * @returns {SVGSVGElement}
  */
 export function iconSvg(name) {
@@ -360,6 +360,20 @@ export function iconSvg(name) {
     add("rect", { x: "3", y: "3", width: "18", height: "18", rx: "2", ry: "2" });
     add("path", { d: "M9 3v18" });
     add("path", { d: "m14 9 3 3-3 3" });
+  } else if (name === "panel-right-open") {
+    add("rect", { x: "3", y: "3", width: "18", height: "18", rx: "2", ry: "2" });
+    add("path", { d: "M15 3v18" });
+    add("path", { d: "m10 9-3 3 3 3" });
+  } else if (name === "panel-right-close") {
+    add("rect", { x: "3", y: "3", width: "18", height: "18", rx: "2", ry: "2" });
+    add("path", { d: "M15 3v18" });
+    add("path", { d: "m10 9 3 3-3 3" });
+  } else if (name === "refresh") {
+    add("path", { d: "M21 12a9 9 0 1 1-2.64-6.36" });
+    add("path", { d: "M21 3v6h-6" });
+  } else if (name === "close") {
+    add("path", { d: "M18 6 6 18" });
+    add("path", { d: "m6 6 12 12" });
   } else if (name === "plus") {
     add("path", { d: "M12 5v14" });
     add("path", { d: "M5 12h14" });

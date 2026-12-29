@@ -25,6 +25,7 @@ const CONNECTION_META = {
  */
 export function createStatusBar(container, store, api, bridge, callbacks) {
   let prevConnectionState = "";
+  let lastArtOpen = false;
 
   const dotEl = h("span", { className: "dot dot-active", "aria-hidden": "true" });
   const connLabelEl = h("span", { id: "agent-conn-label", text: "Agent Online" });
@@ -138,6 +139,30 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
     text: "Agent Settings",
   });
 
+  const artIconEl = h("span", { className: "agent-inline-icon", "aria-hidden": "true" }, iconSvg("panel-right-open"));
+  const artBadgeEl = h("span", {
+    id: "agent-status-art-badge",
+    className: "agent-auto-badge",
+    dataset: { tone: "muted" },
+    "aria-hidden": "true",
+    text: "0",
+  });
+  const artifactsBtn = h(
+    "button",
+    {
+      id: "agent-artifacts-toggle-btn",
+      type: "button",
+      className: "btn btn-sm agent-artifacts-toggle-btn",
+      "aria-expanded": "false",
+      "aria-controls": "agent-artifact-panel",
+      title: "Toggle Artifacts & Scratchpad split panel (Alt+Shift+A)",
+      on: { click: () => store.setArtifactPanelOpen(!store.getState().artifactPanelOpen) },
+    },
+    artIconEl,
+    h("span", { text: "Artifacts" }),
+    artBadgeEl
+  );
+
   const switchPlainBtn = h("button", {
     id: "agent-switch-plain-btn",
     type: "button",
@@ -181,6 +206,7 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
       h("span", { className: "agent-mode-control" }, h("label", { for: "agent-mode-select", className: "agent-field-label", text: "Mode" }), modeSelect),
       automationsBtn,
       settingsBtn,
+      artifactsBtn,
       switchPlainBtn
     )
   );
@@ -284,6 +310,17 @@ export function createStatusBar(container, store, api, bridge, callbacks) {
         ? `Automations (${enabledAutos} enabled${activeAutoRuns > 0 ? `, ${activeAutoRuns} running` : ""})`
         : "Automations"
     );
+
+    const artOpen = Boolean(state.artifactPanelOpen);
+    if (artOpen !== lastArtOpen) {
+      lastArtOpen = artOpen;
+      artIconEl.replaceChildren(iconSvg(artOpen ? "panel-right-close" : "panel-right-open"));
+    }
+    const artCount = state.artifactCount || state.artifactsById?.size || 0;
+    artifactsBtn.setAttribute("aria-expanded", artOpen ? "true" : "false");
+    artifactsBtn.setAttribute("aria-label", `Artifacts (${artCount})`);
+    artBadgeEl.textContent = String(artCount);
+    artBadgeEl.dataset.tone = artCount > 0 ? "ok" : "muted";
   }
 
   function destroy() {

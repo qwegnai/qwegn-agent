@@ -164,10 +164,8 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
     authBtn
   );
 
-  const artCountEl = h("span", { className: "agent-art-count", text: "0" });
-  const artifactsBtn = h("button", { id: "agent-artifacts-toggle-btn", type: "button", className: "btn btn-sm agent-artifacts-toggle-btn", "aria-expanded": "false", "aria-controls": "agent-artifact-panel", title: "Toggle Artifacts panel (Alt+Shift+A)", hidden: true, on: { click: () => store.setArtifactPanelOpen(!store.getState().artifactPanelOpen) } }, "Artifacts", artCountEl);
   const openTabBtn = h("a", { id: "agent-open-session-tab-btn", className: "btn btn-sm agent-open-tab-btn", target: "_blank", rel: "noopener noreferrer", hidden: true, "aria-label": "Open conversation in new browser tab", title: "Open conversation in new browser tab" }, iconSvg("external-link"), h("span", { text: "New Tab" }));
-  const barEl = h("div", { className: "agent-workspace-bar" }, h("div", { className: "agent-main-head" }, expandSidebarBtn, headingEl, h("label", { for: "agent-session-title-input", className: "sr-only", text: "Session title" }), titleInput, artifactsBtn, openTabBtn), wsForm, attachedRootsRow, busyHintEl, wsErrorEl, vaultAuthBanner);
+  const barEl = h("div", { className: "agent-workspace-bar" }, h("div", { className: "agent-main-head" }, expandSidebarBtn, headingEl, h("label", { for: "agent-session-title-input", className: "sr-only", text: "Session title" }), titleInput, openTabBtn), wsForm, attachedRootsRow, busyHintEl, wsErrorEl, vaultAuthBanner);
 
   container.replaceChildren(barEl);
 
@@ -410,9 +408,6 @@ export function createWorkspaceBar(container, store, api, bridge, callbacks) {
 
     syncApplyVisibility(session);
     titleInput.disabled = !session;
-    artifactsBtn.hidden = !session;
-    artifactsBtn.setAttribute("aria-expanded", state.artifactPanelOpen ? "true" : "false");
-    artCountEl.textContent = String(state.artifactCount || state.artifactsById?.size || 0);
     openTabBtn.hidden = !session;
     if (session?.id) openTabBtn.setAttribute("href", buildSessionTabUrl(session.id));
     browseBtn.disabled = isBusy;

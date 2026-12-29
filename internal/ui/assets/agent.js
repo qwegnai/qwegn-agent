@@ -343,9 +343,9 @@ export function mountAgentApp(rootEl, bridge = {}) {
 
   const settingsDrawer = createSettingsDrawer(settingsSlot, store, api, bridge, { rootEl });
   const artifactPanel = createArtifactPanel({ rootEl, bodyGrid, store, api, bridge });
-  const STATUS_REASONS = new Set(["init", "connection", "health", "settings", "sessions", "hydrate", "status", "mode", "turn", "turn-end", "approval", "question", "sidebar", "automations"]);
+  const STATUS_REASONS = new Set(["init", "connection", "health", "settings", "sessions", "hydrate", "status", "mode", "turn", "turn-end", "approval", "question", "sidebar", "automations", "artifacts", "artifacts-panel"]);
   const SIDEBAR_REASONS = new Set(["init", "sessions", "projects", "mcp", "filter", "sidebar", "hydrate", "status", "turn", "turn-end", "approval", "question", "automations"]);
-  const WORKSPACE_REASONS = new Set(["init", "hydrate", "session", "sessions", "projects", "settings", "sidebar", "status", "workspace", "turn", "turn-end", "approval", "artifacts", "artifacts-panel"]);
+  const WORKSPACE_REASONS = new Set(["init", "hydrate", "session", "sessions", "projects", "settings", "sidebar", "status", "workspace", "turn", "turn-end", "approval"]);
   const CONTEXT_REASONS = new Set(["init", "hydrate", "session", "status", "context", "turn", "turn-end", "approval"]);
   const TRANSCRIPT_REASONS = new Set(["init", "hydrate", "session", "sessions", "settings", "projects", "catalog", "mcp", "transcript", "tool", "tool-output", "approval", "question", "plan", "queue", "subagent", "warning", "error", "turn", "turn-end", "delta", "dashboard", "status", "automations"]);
 
