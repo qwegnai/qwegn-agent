@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/qwegnai/qwegn-agent/internal/sandbox"
+	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
 )
@@ -113,25 +113,37 @@ func (m *Manager) validateUndoCandidate(ctx context.Context, run store.ToolRun) 
 	if sess.Status == store.SessionRunning || sess.Status == store.SessionAwaitingApproval {
 		return store.Session{}, ErrSessionBusy
 	}
-	if sess.WorkspacePath == "" {
+	vScope, _, _ := config.ClassifyVirtualPath(*run.EditedPath)
+	if vScope == config.VirtualNone && sess.WorkspacePath == "" {
 		return store.Session{}, fmt.Errorf("%w: session has no workspace attached", ErrUndoUnsupported)
 	}
 	return sess, nil
 }
 
 func (m *Manager) executeUndoInJail(ctx context.Context, sess store.Session, run store.ToolRun, force bool) (tools.UndoResult, error) {
-	jail, err := sandbox.OpenWorkspaceJail(
+	rootID, artDir, _ := m.SessionArtifactPaths(ctx, sess)
+	bundle, err := OpenSessionJailBundleForArtifacts(
 		sess.WorkspacePath,
-		filepath.Join(m.dataDir, "scratch", sess.ID),
-		filepath.Join(m.dataDir, "blobs"),
+		sess.ID,
+		artDir,
+		filepath.Join(m.dataDir, "scratch", sess.ID, "work"),
+		m.dataDir,
+		m.settings.Get(),
+		sess.ParamsJSON,
+		false,
 	)
 	if err != nil {
 		return tools.UndoResult{}, fmt.Errorf("loop: open workspace jail for undo: %w", err)
 	}
-	defer func() { _ = jail.Close() }()
+	defer func() { _ = bundle.Jail.Close() }()
 
-	res, err := tools.UndoEdit(ctx, jail, m.store, run, force)
+	res, err := tools.UndoEdit(ctx, bundle.Jail, m.store, run, force)
 	if err == nil {
+		if run.EditedPath != nil {
+			if sc, _, _ := config.ClassifyVirtualPath(*run.EditedPath); sc == config.VirtualArtifacts {
+				m.ReconcileSessionArtifacts(ctx, rootID, nil)
+			}
+		}
 		return res, nil
 	}
 	if drift, ok := errors.AsType[*tools.UndoDriftError](err); ok {
@@ -235,11 +247,19 @@ func (m *Manager) revertTurnEdits(ctx context.Context, sess store.Session, turnM
 		return revertedFiles, nil
 	}
 	if sess.WorkspacePath == "" {
-		return nil, fmt.Errorf("%w: session has no workspace attached", ErrUndoUnsupported)
+		for _, r := range undoCandidates {
+			if r.EditedPath == nil {
+				return nil, fmt.Errorf("%w: session has no workspace attached", ErrUndoUnsupported)
+			}
+			if sc, _, _ := config.ClassifyVirtualPath(*r.EditedPath); sc == config.VirtualNone {
+				return nil, fmt.Errorf("%w: session has no workspace attached", ErrUndoUnsupported)
+			}
+		}
+	} else {
+		wsLock := m.workspaceLock(sess.WorkspacePath)
+		wsLock.Lock()
+		defer wsLock.Unlock()
 	}
-	wsLock := m.workspaceLock(sess.WorkspacePath)
-	wsLock.Lock()
-	defer wsLock.Unlock()
 	for _, r := range slices.Backward(undoCandidates) {
 		res, uErr := m.executeUndoInJail(ctx, sess, r, force)
 		if uErr != nil {

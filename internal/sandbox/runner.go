@@ -39,6 +39,8 @@ type ShellRequest struct {
 	Cwd                    string     // Optional working directory inside WorkspaceRoot (run_shell cwd parameter); empty means WorkspaceRoot.
 	WorkspaceRoot          string
 	ScratchEnvDir          string
+	ScratchWorkDir         string
+	ArtifactsDir           string
 	AgentDataDir           string
 	RealHomeDir            string
 	EnvAllowlist           []string
@@ -159,6 +161,8 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 	vp, err := validateProfileOptions(ProfileOptions{
 		WorkspaceRoot:          req.WorkspaceRoot,
 		ScratchEnvDir:          req.ScratchEnvDir,
+		ScratchWorkDir:         req.ScratchWorkDir,
+		ArtifactsDir:           req.ArtifactsDir,
 		AgentDataDir:           req.AgentDataDir,
 		RealHomeDir:            req.RealHomeDir,
 		SandboxExtraReadPaths:  req.SandboxExtraReadPaths,
@@ -185,9 +189,9 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 	if err != nil {
 		return ShellResult{}, err
 	}
-	cmdDir := vp.workspace
+	cmdDir := defaultShellCwd(vp)
 	if req.Cwd != "" {
-		resolved, err := validateShellCwd(req.Cwd, vp.workspace)
+		resolved, err := validateShellCwd(req.Cwd, vp.workspace, vp.artifacts, vp.scratchWork)
 		if err != nil {
 			return ShellResult{}, err
 		}
@@ -284,19 +288,65 @@ func lookPathInPATH(bin, pathEnv string) (string, error) {
 	return exec.LookPath(bin)
 }
 
-// validateShellCwd resolves cwd against workspaceRoot and verifies it stays
-// inside the workspace. Relative paths resolve against the workspace root;
-// absolute paths must already be inside it.
-func validateShellCwd(cwd, workspaceRoot string) (string, error) {
-	if !filepath.IsAbs(cwd) {
-		cwd = filepath.Join(workspaceRoot, cwd)
+func defaultShellCwd(vp validatedProfileParams) string {
+	if vp.workspace != "" {
+		return vp.workspace
 	}
-	clean := filepath.Clean(cwd)
-	rel, err := filepath.Rel(workspaceRoot, clean)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("sandbox: cwd %q must stay inside the workspace root", cwd)
+	if vp.scratchWork != "" {
+		return vp.scratchWork
 	}
-	return clean, nil
+	if vp.artifacts != "" {
+		return vp.artifacts
+	}
+	return vp.scratchEnv
+}
+
+// validateShellCwd resolves cwd against workspaceRoot, artifactsDir, or scratchWorkDir,
+// verifies containment, and rejects symlink escapes in Host Mode and Seatbelt alike.
+func validateShellCwd(cwd, workspaceRoot, artifactsDir, scratchWorkDir string) (string, error) {
+	vScope, vRel, vErr := config.ClassifyVirtualPath(cwd)
+	if vErr != nil {
+		return "", fmt.Errorf("sandbox: %w", vErr)
+	}
+	if vScope != config.VirtualNone {
+		base := artifactsDir
+		if vScope == config.VirtualScratch {
+			base = scratchWorkDir
+		}
+		if base == "" {
+			return "", fmt.Errorf("sandbox: cwd %q requires an available %s directory", cwd, vScope.String())
+		}
+		target := base
+		if vRel != "." {
+			target = filepath.Join(base, filepath.FromSlash(vRel))
+		}
+		return verifyCwdInsideRoot(target, base, cwd)
+	}
+	if filepath.IsAbs(cwd) {
+		clean := filepath.Clean(cwd)
+		for _, base := range []string{workspaceRoot, artifactsDir, scratchWorkDir} {
+			if base == "" {
+				continue
+			}
+			if clean == base || config.IsPathContained(clean, base) {
+				return verifyCwdInsideRoot(clean, base, cwd)
+			}
+		}
+		return "", fmt.Errorf("sandbox: cwd %q must stay inside the workspace root (or artifacts/scratch root)", cwd)
+	}
+	if workspaceRoot == "" {
+		return "", fmt.Errorf("sandbox: relative cwd %q requires an attached workspace root", cwd)
+	}
+	return verifyCwdInsideRoot(filepath.Join(workspaceRoot, cwd), workspaceRoot, cwd)
+}
+
+func verifyCwdInsideRoot(candidate, rootDir, rawCwd string) (string, error) {
+	rootCanon := resolveExistingAncestor(rootDir)
+	candCanon := resolveExistingAncestor(candidate)
+	if _, err := containedRelPath(rootCanon, candCanon); err != nil {
+		return "", fmt.Errorf("sandbox: cwd %q must stay inside the workspace root", rawCwd)
+	}
+	return candCanon, nil
 }
 
 // buildCommandEnv selects the environment profile for one command execution:
@@ -318,7 +368,7 @@ func buildCommandEnv(
 		}
 		return buildHostEnv(vp, fullAccess, allowlist, envVars, loginEnv)
 	}
-	return buildScrubbedEnv(vp.scratchEnv, vp.extraReads, allowlist, envVars)
+	return buildScrubbedEnv(vp.scratchEnv, vp.artifacts, vp.scratchWork, vp.extraReads, allowlist, envVars)
 }
 
 // buildHostEnv returns the Host Mode / Full Access child environment derived from
@@ -349,6 +399,12 @@ func buildHostEnv(
 	setDefaultEnv(envMap, "LANG", "en_US.UTF-8")
 
 	applyHostUserOverrides(envMap, envVars, allowlist, loginEnv)
+	if vp.artifacts != "" {
+		envMap["QWG_ARTIFACTS"] = vp.artifacts
+	}
+	if vp.scratchWork != "" {
+		envMap["QWG_SCRATCH"] = vp.scratchWork
+	}
 
 	keys := slices.Sorted(maps.Keys(envMap))
 	out := make([]string, 0, len(keys))
@@ -679,7 +735,7 @@ func (c *cappedBuffer) Truncated() bool {
 	return c.truncated
 }
 
-func buildScrubbedEnv(scratchEnv string, extraReads, allowlist []string, envVars map[string]string) []string {
+func buildScrubbedEnv(scratchEnv, artifactsDir, scratchWorkDir string, extraReads, allowlist []string, envVars map[string]string) []string {
 	env := []string{
 		"PATH=" + sandboxPATH,
 		"HOME=" + scratchEnv,
@@ -696,6 +752,12 @@ func buildScrubbedEnv(scratchEnv string, extraReads, allowlist []string, envVars
 		"TERM=dumb",
 		"LC_ALL=en_US.UTF-8",
 		"LANG=en_US.UTF-8",
+	}
+	if artifactsDir != "" {
+		env = append(env, "QWG_ARTIFACTS="+artifactsDir)
+	}
+	if scratchWorkDir != "" {
+		env = append(env, "QWG_SCRATCH="+scratchWorkDir)
 	}
 
 	if devDir := detectDeveloperDir(); devDir != "" {

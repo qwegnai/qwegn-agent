@@ -163,6 +163,9 @@ func (e *Evaluator) evaluateReadOnlyMode(
 	req EvalRequest,
 	decisionChecked, decisionLoaded bool,
 ) (EvalResult, error) {
+	if req.ToolName == "edit_file" && isSessionArtifactTarget(req) {
+		return e.evaluateEditFile(config.ModeReadOnly, settings, req), nil
+	}
 	if isAlwaysMutatingBuiltin(req.ToolName) {
 		return denyReadOnlyResult(fmt.Sprintf("tool %q denied in read-only mode", req.ToolName)), nil
 	}

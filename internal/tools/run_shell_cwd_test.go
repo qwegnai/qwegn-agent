@@ -10,6 +10,9 @@ func TestResolveShellCwd(t *testing.T) {
 	t.Parallel()
 
 	ws := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(ws); err == nil {
+		ws = resolved
+	}
 	outside := t.TempDir()
 
 	cases := []struct {
@@ -28,7 +31,7 @@ func TestResolveShellCwd(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := resolveShellCwd(tc.cwd, ws)
+			got, err := resolveShellCwd(tc.cwd, ws, "", "")
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("resolveShellCwd(%q) = %q, want error", tc.cwd, got)

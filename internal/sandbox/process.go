@@ -43,6 +43,8 @@ type BackgroundRequest struct {
 	Label                  string
 	WorkspaceRoot          string
 	ScratchEnvDir          string
+	ScratchWorkDir         string
+	ArtifactsDir           string
 	AgentDataDir           string
 	RealHomeDir            string
 	EnvAllowlist           []string
@@ -152,6 +154,8 @@ func (pm *ProcessManager) Start(_ context.Context, req BackgroundRequest) (Backg
 	vp, err := validateProfileOptions(ProfileOptions{
 		WorkspaceRoot:          req.WorkspaceRoot,
 		ScratchEnvDir:          req.ScratchEnvDir,
+		ScratchWorkDir:         req.ScratchWorkDir,
+		ArtifactsDir:           req.ArtifactsDir,
 		AgentDataDir:           req.AgentDataDir,
 		RealHomeDir:            req.RealHomeDir,
 		SandboxExtraReadPaths:  req.SandboxExtraReadPaths,
@@ -391,9 +395,9 @@ func (pm *ProcessManager) launchManagedProcess(req BackgroundRequest, vp validat
 		// #nosec G204 -- fixed /usr/bin/sandbox-exec wrapping validated inline Seatbelt profile.
 		cmd = exec.CommandContext(procCtx, pm.sandboxExecPath, vp.sandboxExecArgs(req.Command)...)
 	}
-	cmdDir := vp.workspace
+	cmdDir := defaultShellCwd(vp)
 	if req.Cwd != "" {
-		resolved, err := validateShellCwd(req.Cwd, vp.workspace)
+		resolved, err := validateShellCwd(req.Cwd, vp.workspace, vp.artifacts, vp.scratchWork)
 		if err != nil {
 			procCancel()
 			_ = stdinR.Close()

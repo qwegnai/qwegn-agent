@@ -76,6 +76,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/agent/events", s.handleGlobalEvents)
 	s.registerAutomationRoutes(mux)
 	s.registerSecretRoutes(mux)
+	s.registerArtifactRoutes(mux)
 
 	mux.HandleFunc("POST /v1/agent/approvals/{id}", s.handleResolveApproval)
 	mux.HandleFunc("POST /v1/agent/questions/{id}/answer", s.handleAnswerQuestion)
@@ -591,6 +592,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		"live_turn":         nil,
 		"snapshot_seq":      0,
 		"ring_oldest_seq":   0,
+		"artifact_count":    0,
 	})
 }
 
@@ -702,6 +704,7 @@ func buildSessionSnapshotDTO(snap loop.SessionSnapshot, settings config.Settings
 		"live_turn":               loop.ToLiveTurnDTO(snap.LiveTurn),
 		"snapshot_seq":            snap.SnapshotSeq,
 		"ring_oldest_seq":         snap.RingOldestSeq,
+		"artifact_count":          snap.ArtifactCount,
 	}
 }
 

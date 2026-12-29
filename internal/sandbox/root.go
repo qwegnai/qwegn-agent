@@ -30,21 +30,36 @@ type ExtraRoot struct {
 	Writable bool
 }
 
+// TargetScope identifies which root owns a resolved file operation target.
+type TargetScope uint8
+
+const (
+	TargetWorkspace TargetScope = iota
+	TargetExtraRoot
+	TargetExternal
+	TargetArtifacts
+	TargetScratch
+)
+
 // WorkspaceJail confines file operations via Go 1.27 os.OpenRoot (openat/O_NOFOLLOW).
 type WorkspaceJail struct {
-	workspacePath string
-	scratchEnvDir string
-	workspaceRoot *os.Root
-	scratchRoot   *os.Root
-	blobsRoot     *os.Root
-	extraRoots    []ExtraRoot
-	hostScope     bool
+	workspacePath   string
+	scratchEnvDir   string
+	scratchWorkPath string
+	artifactsPath   string
+	workspaceRoot   *os.Root
+	scratchRoot     *os.Root
+	scratchWorkRoot *os.Root
+	artifactsRoot   *os.Root
+	blobsRoot       *os.Root
+	extraRoots      []ExtraRoot
+	hostScope       bool
 }
 
 // OpenWorkspaceJail opens kernel-enforced os.Root handles for workspace, session scratch, and blobs.
 // Empty workspaceRoot is allowed (WorkspaceRoot() returns nil without error or panic).
 func OpenWorkspaceJail(workspaceRoot, sessionScratchDir, blobsDir string) (*WorkspaceJail, error) {
-	return OpenWorkspaceJailWithRoots(workspaceRoot, sessionScratchDir, blobsDir, nil, nil, false)
+	return OpenWorkspaceJailWithArtifactRoots(workspaceRoot, sessionScratchDir, "", "", blobsDir, nil, nil, false)
 }
 
 // OpenWorkspaceJailWithRoots additionally opens *os.Root handles for extra read/write roots
@@ -55,10 +70,21 @@ func OpenWorkspaceJailWithRoots(
 	extraReads, extraWrites []string,
 	hostScope bool,
 ) (*WorkspaceJail, error) {
+	return OpenWorkspaceJailWithArtifactRoots(workspaceRoot, sessionScratchDir, "", "", blobsDir, extraReads, extraWrites, hostScope)
+}
+
+// OpenWorkspaceJailWithArtifactRoots opens workspace, scratch env, scratch work, optional persistent
+// artifacts, blobs, and extra roots. Empty artifactsDir leaves ArtifactsRoot() nil; empty scratchWorkDir
+// defaults to <sessionScratchDir>/work.
+func OpenWorkspaceJailWithArtifactRoots(
+	workspaceRoot, sessionScratchDir, artifactsDir, scratchWorkDir, blobsDir string,
+	extraReads, extraWrites []string,
+	hostScope bool,
+) (*WorkspaceJail, error) {
 	if sessionScratchDir == "" || blobsDir == "" {
 		return nil, fmt.Errorf("%w: sessionScratchDir and blobsDir must not be empty", ErrPathEscaped)
 	}
-	if err := ensureJailDirs(sessionScratchDir, blobsDir); err != nil {
+	if err := ensureJailDirs(sessionScratchDir, artifactsDir, scratchWorkDir, blobsDir); err != nil {
 		return nil, err
 	}
 
@@ -79,6 +105,28 @@ func OpenWorkspaceJailWithRoots(
 	}
 	j.scratchEnvDir = filepath.Join(scCanon, "env")
 	j.scratchRoot = scRoot
+
+	workTarget := scratchWorkDir
+	if workTarget == "" {
+		workTarget = filepath.Join(scCanon, "work")
+	}
+	workCanon, workRoot, err := openCanonicalRoot(workTarget, "scratch_work")
+	if err != nil {
+		_ = j.Close()
+		return nil, err
+	}
+	j.scratchWorkPath = workCanon
+	j.scratchWorkRoot = workRoot
+
+	if artifactsDir != "" {
+		artCanon, artRoot, err := openCanonicalRoot(artifactsDir, "artifacts")
+		if err != nil {
+			_ = j.Close()
+			return nil, err
+		}
+		j.artifactsPath = artCanon
+		j.artifactsRoot = artRoot
+	}
 
 	_, blobRoot, err := openCanonicalRoot(blobsDir, "blobs")
 	if err != nil {
@@ -135,18 +183,19 @@ func (j *WorkspaceJail) ExtraRoots() []ExtraRoot { return slices.Clone(j.extraRo
 func (j *WorkspaceJail) HostScope() bool { return j.hostScope }
 
 // ResolvedTarget describes one file operation target: the kernel-enforced root to operate in,
-// the root-relative path, the canonical absolute path, and whether it left the workspace jail.
+// the root-relative path, the canonical absolute path, scope, and whether it left the workspace jail.
 type ResolvedTarget struct {
 	Root      *os.Root
 	RelPath   string
 	Canonical string
+	Scope     TargetScope
 	External  bool
 	Writable  bool
 }
 
-// Resolve maps a tool-supplied path (relative or absolute) onto a confined *os.Root target.
-// Absolute paths resolve against the workspace root, then attached extra roots; when hostScope
-// is set and no attached root matches, the path resolves through a validated external parent root.
+// Resolve maps a tool-supplied path (virtual @artifacts/@scratch, relative, or absolute) onto a confined *os.Root target.
+// Absolute paths check lexical containment in artifacts/scratch first (blocking symlink escapes), then workspace,
+// attached extra roots, and finally (Host Mode only) a validated external parent root.
 func (j *WorkspaceJail) Resolve(rawPath string, wantWrite bool) (ResolvedTarget, error) {
 	if j == nil {
 		return ResolvedTarget{}, fmt.Errorf("%w: jail is nil", ErrPathEscaped)
@@ -155,10 +204,46 @@ func (j *WorkspaceJail) Resolve(rawPath string, wantWrite bool) (ResolvedTarget,
 	if strings.ContainsRune(trimmed, '\x00') {
 		return ResolvedTarget{}, fmt.Errorf("%w: path contains NUL byte", ErrPathEscaped)
 	}
+	if vScope, vRel, vErr := config.ClassifyVirtualPath(trimmed); vErr != nil {
+		return ResolvedTarget{}, fmt.Errorf("%w: %w", ErrPathEscaped, vErr)
+	} else if vScope != config.VirtualNone {
+		return j.resolveVirtual(vScope, vRel)
+	}
 	if !filepath.IsAbs(trimmed) {
 		return j.resolveRelative(trimmed, rawPath)
 	}
 	return j.resolveAbsolute(trimmed, wantWrite)
+}
+
+func (j *WorkspaceJail) resolveVirtual(vScope config.VirtualScope, rel string) (ResolvedTarget, error) {
+	var (
+		root      *os.Root
+		basePath  string
+		scope     TargetScope
+		scopeName string
+	)
+	if vScope == config.VirtualArtifacts {
+		root, basePath, scope, scopeName = j.artifactsRoot, j.artifactsPath, TargetArtifacts, "artifacts"
+	} else {
+		root, basePath, scope, scopeName = j.scratchWorkRoot, j.scratchWorkPath, TargetScratch, "scratch"
+	}
+	if root == nil || basePath == "" {
+		return ResolvedTarget{}, fmt.Errorf("%w: %s directory is not available for this session", ErrPathEscaped, scopeName)
+	}
+	if rel == "." {
+		return ResolvedTarget{Root: root, RelPath: ".", Canonical: basePath, Scope: scope, Writable: true}, nil
+	}
+	clean, err := VerifyNoSymlinkComponents(root, rel, true)
+	if err != nil {
+		return ResolvedTarget{}, err
+	}
+	return ResolvedTarget{
+		Root:      root,
+		RelPath:   clean,
+		Canonical: filepath.Join(basePath, filepath.FromSlash(clean)),
+		Scope:     scope,
+		Writable:  true,
+	}, nil
 }
 
 // resolveRelative maps a workspace-relative path (including "" for the root) onto the
@@ -185,24 +270,59 @@ func (j *WorkspaceJail) resolveRelative(trimmed, rawPath string) (ResolvedTarget
 	}, nil
 }
 
-// resolveAbsolute maps an absolute path onto the workspace root, then the attached
-// extra roots, then (Host Mode only) a validated external parent root.
-func (j *WorkspaceJail) resolveAbsolute(canonPath string, wantWrite bool) (ResolvedTarget, error) {
-	canon := canonicalizeTarget(canonPath)
+// resolveAbsolute checks lexical containment in artifacts/scratch first (so symlinks placed inside them
+// fail with ErrSymlinkBlocked instead of falling through to external Host Mode), then resolves workspace,
+// attached extra roots, and (Host Mode only) a validated external parent root.
+func (j *WorkspaceJail) resolveAbsolute(rawPath string, wantWrite bool) (ResolvedTarget, error) {
+	cleanAbs := filepath.Clean(rawPath)
+	if target, matched, err := j.resolveLexicalSessionRoot(cleanAbs); matched {
+		return target, err
+	}
+	canon := canonicalizeTarget(cleanAbs)
+	if target, matched, err := j.resolveLexicalSessionRoot(canon); matched {
+		return target, err
+	}
 	if j.workspaceRoot != nil {
 		if rel, err := containedRelPath(j.workspacePath, canon); err == nil {
-			return ResolvedTarget{Root: j.workspaceRoot, RelPath: rel, Canonical: canon, Writable: true}, nil
+			return ResolvedTarget{Root: j.workspaceRoot, RelPath: rel, Canonical: canon, Scope: TargetWorkspace, Writable: true}, nil
 		}
 	}
-	if target, found, err := j.resolveExtraRoot(canon, canonPath, wantWrite); err != nil {
+	if target, found, err := j.resolveExtraRoot(canon, rawPath, wantWrite); err != nil {
 		return ResolvedTarget{}, err
 	} else if found {
+		target.Scope = TargetExtraRoot
 		return target, nil
 	}
 	if !j.hostScope {
-		return ResolvedTarget{}, fmt.Errorf("%w: path %q is outside the workspace and attached roots", ErrPathEscaped, canonPath)
+		return ResolvedTarget{}, fmt.Errorf("%w: path %q is outside the workspace and attached roots", ErrPathEscaped, rawPath)
 	}
-	return j.resolveExternalRoot(canonPath, wantWrite)
+	target, err := j.resolveExternalRoot(rawPath, wantWrite)
+	target.Scope = TargetExternal
+	return target, err
+}
+
+func (j *WorkspaceJail) resolveLexicalSessionRoot(absPath string) (ResolvedTarget, bool, error) {
+	check := func(base string, vScope config.VirtualScope) (ResolvedTarget, bool, error) {
+		if base == "" {
+			return ResolvedTarget{}, false, nil
+		}
+		if absPath != base && !config.IsPathContained(absPath, base) {
+			return ResolvedTarget{}, false, nil
+		}
+		rel, err := containedRelPath(base, absPath)
+		if err != nil {
+			return ResolvedTarget{}, true, err
+		}
+		t, err := j.resolveVirtual(vScope, rel)
+		return t, true, err
+	}
+	if t, ok, err := check(j.artifactsPath, config.VirtualArtifacts); ok {
+		return t, true, err
+	}
+	if t, ok, err := check(j.scratchWorkPath, config.VirtualScratch); ok {
+		return t, true, err
+	}
+	return ResolvedTarget{}, false, nil
 }
 
 // resolveExtraRoot matches a canonical absolute path against the attached extra roots.
@@ -326,11 +446,16 @@ func isOwnedByCurrentUIDPath(path string) bool {
 	return ok && int(st.Uid) == os.Getuid()
 }
 
-func ensureJailDirs(sessionScratchDir, blobsDir string) error {
+func ensureJailDirs(sessionScratchDir, artifactsDir, scratchWorkDir, blobsDir string) error {
 	envDir := filepath.Join(sessionScratchDir, "env")
-	for _, dir := range []string{
+	workDir := scratchWorkDir
+	if workDir == "" {
+		workDir = filepath.Join(sessionScratchDir, "work")
+	}
+	dirs := []string{
 		sessionScratchDir,
 		envDir,
+		workDir,
 		filepath.Join(envDir, "tmp"),
 		filepath.Join(envDir, "gocache"),
 		filepath.Join(envDir, "gopath"),
@@ -338,7 +463,11 @@ func ensureJailDirs(sessionScratchDir, blobsDir string) error {
 		filepath.Join(envDir, "cache"),
 		filepath.Join(envDir, "config"),
 		blobsDir,
-	} {
+	}
+	if artifactsDir != "" {
+		dirs = append(dirs, artifactsDir)
+	}
+	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("sandbox: prepare dir %q: %w", dir, err)
 		}
@@ -365,11 +494,23 @@ func (j *WorkspaceJail) WorkspacePath() string { return j.workspacePath }
 // ScratchEnvDir returns the canonical writable scratch/<session_id>/env directory path.
 func (j *WorkspaceJail) ScratchEnvDir() string { return j.scratchEnvDir }
 
+// ScratchWorkPath returns the canonical writable scratch/<session_id>/work directory path.
+func (j *WorkspaceJail) ScratchWorkPath() string { return j.scratchWorkPath }
+
+// ArtifactsPath returns the canonical writable artifacts/<root_id>[/subagents/...] directory path, or "".
+func (j *WorkspaceJail) ArtifactsPath() string { return j.artifactsPath }
+
 // WorkspaceRoot returns the read-write workspace *os.Root, or nil when no workspace is attached.
 func (j *WorkspaceJail) WorkspaceRoot() *os.Root { return j.workspaceRoot }
 
 // ScratchRoot returns the session scratch *os.Root for reading spilled files.
 func (j *WorkspaceJail) ScratchRoot() *os.Root { return j.scratchRoot }
+
+// ScratchWorkRoot returns the read-write scratch work *os.Root (@scratch/).
+func (j *WorkspaceJail) ScratchWorkRoot() *os.Root { return j.scratchWorkRoot }
+
+// ArtifactsRoot returns the read-write persistent artifacts *os.Root (@artifacts/), or nil if disabled.
+func (j *WorkspaceJail) ArtifactsRoot() *os.Root { return j.artifactsRoot }
 
 // BlobsRoot returns the blobs *os.Root for reading content-addressed blobs.
 func (j *WorkspaceJail) BlobsRoot() *os.Root { return j.blobsRoot }
@@ -393,6 +534,14 @@ func (j *WorkspaceJail) Close() error {
 	if j.scratchRoot != nil {
 		errs = append(errs, j.scratchRoot.Close())
 		j.scratchRoot = nil
+	}
+	if j.scratchWorkRoot != nil {
+		errs = append(errs, j.scratchWorkRoot.Close())
+		j.scratchWorkRoot = nil
+	}
+	if j.artifactsRoot != nil {
+		errs = append(errs, j.artifactsRoot.Close())
+		j.artifactsRoot = nil
 	}
 	if j.blobsRoot != nil {
 		errs = append(errs, j.blobsRoot.Close())

@@ -199,6 +199,7 @@ type ExecEnv struct {
 // EditMeta records file mutation metadata emitted by edit_file for persistence and Undo.
 type EditMeta struct {
 	Path         string
+	Scope        config.VirtualScope
 	Action       store.EditAction
 	BeforeBlobID string // Empty => SQL NULL (edit_action == "create").
 	AfterBlobID  string // Empty => SQL NULL (edit_action == "delete").

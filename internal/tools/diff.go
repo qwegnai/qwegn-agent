@@ -20,6 +20,12 @@ type diffStats struct{ added, removed int }
 
 // buildUnifiedDiff builds a concise unified diff between oldText and newText bounded to <= 64 KiB,
 // returning exact line-addition/removal counts alongside the diff text in a single pass.
+// BuildUnifiedDiff produces a unified diff and added/removed line counts between oldText and newText.
+func BuildUnifiedDiff(relPath, oldText, newText string) (diffText string, added, removed int) {
+	diff, stats := buildUnifiedDiff(relPath, oldText, newText)
+	return diff, stats.added, stats.removed
+}
+
 func buildUnifiedDiff(relPath, oldText, newText string) (string, diffStats) {
 	if oldText == newText {
 		return "", diffStats{}

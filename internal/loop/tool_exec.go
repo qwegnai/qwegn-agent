@@ -151,38 +151,10 @@ func (m *Manager) buildPolicyEvalRequest(ctx context.Context, run *activeRun, se
 }
 
 func (m *Manager) buildPolicyEvalRequestWithRules(run *activeRun, sess store.Session, tool tools.Tool, tc engine.ToolCall, rules []store.SessionAllowRule, userGoal string) policy.EvalRequest {
-	allowPatterns := make([]string, 0, len(rules))
-	allowSubcommands := make([]string, 0)
-	for _, r := range rules {
-		if r.ToolName != tc.Function.Name {
-			continue
-		}
-		if r.ScopeLevel == store.ScopeSubcommand {
-			allowSubcommands = append(allowSubcommands, r.Pattern)
-		} else {
-			allowPatterns = append(allowPatterns, r.Pattern)
-		}
-	}
-	if run != nil {
-		for _, g := range run.grants {
-			if g.ToolName == tc.Function.Name {
-				allowPatterns = append(allowPatterns, g.Pattern)
-			}
-		}
-	}
-
-	editedPath := extractStringArg(tc.Function.Arguments, "path")
-	if tc.Function.Name == "download_file" {
-		editedPath = extractStringArg(tc.Function.Arguments, "dest_path")
-	} else if tc.Function.Name == "edit_file" && editedPath != "" {
-		if norm, err := sandbox.NormalizeWorkspacePath(sess.WorkspacePath, editedPath); err == nil {
-			editedPath = norm
-		}
-	}
+	allowPatterns, allowSubcommands := splitToolAllowRules(run, tc.Function.Name, rules)
+	editedPath, targetScope := m.resolvePolicyEditedTarget(sess, tc.Function.Name, tc.Function.Arguments)
 	settings := m.settings.Get()
-	sessionWeb := ResolveSessionWebEnabled(sess.ParamsJSON, settings)
 	unattended := run != nil && run.unattended
-	autopilot := resolveEvalAutopilot(run, sess)
 	grantSessionID, boundSecrets := resolveRunSecretContext(run, sess.ID)
 	rootSessionID := ""
 	if !unattended {
@@ -202,9 +174,10 @@ func (m *Manager) buildPolicyEvalRequestWithRules(run *activeRun, sess store.Ses
 		ArgsJSON:                tc.Function.Arguments,
 		Command:                 extractStringArg(tc.Function.Arguments, "command"),
 		EditedPath:              editedPath,
+		TargetScope:             targetScope,
 		TargetURL:               extractStringArg(tc.Function.Arguments, "url"),
-		SessionWebEnabled:       sessionWeb,
-		Autopilot:               autopilot,
+		SessionWebEnabled:       ResolveSessionWebEnabled(sess.ParamsJSON, settings),
+		Autopilot:               resolveEvalAutopilot(run, sess),
 		Unattended:              unattended,
 		PlanMode:                ResolveSessionPlanMode(sess.ParamsJSON),
 		VaultWorkspacePath:      extractStringArg(tc.Function.Arguments, "workspace_path"),
@@ -214,6 +187,42 @@ func (m *Manager) buildPolicyEvalRequestWithRules(run *activeRun, sess store.Ses
 		BoundSecrets:            boundSecrets,
 		SessionSecretGrants:     m.snapshotSessionSecretGrants(grantSessionID),
 	}
+}
+
+func splitToolAllowRules(run *activeRun, toolName string, rules []store.SessionAllowRule) (allowPatterns, allowSubcommands []string) {
+	allowPatterns = make([]string, 0, len(rules))
+	for _, r := range rules {
+		if r.ToolName != toolName {
+			continue
+		}
+		if r.ScopeLevel == store.ScopeSubcommand {
+			allowSubcommands = append(allowSubcommands, r.Pattern)
+		} else {
+			allowPatterns = append(allowPatterns, r.Pattern)
+		}
+	}
+	if run != nil {
+		for _, g := range run.grants {
+			if g.ToolName == toolName {
+				allowPatterns = append(allowPatterns, g.Pattern)
+			}
+		}
+	}
+	return allowPatterns, allowSubcommands
+}
+
+func (m *Manager) resolvePolicyEditedTarget(sess store.Session, toolName, argsJSON string) (string, config.VirtualScope) {
+	editedPath := extractStringArg(argsJSON, "path")
+	if toolName == "download_file" {
+		editedPath = extractStringArg(argsJSON, "dest_path")
+	}
+	targetScope := m.classifyLoopFileTargetScope(sess, editedPath)
+	if targetScope == config.VirtualNone && toolName == "edit_file" && editedPath != "" {
+		if norm, err := sandbox.NormalizeWorkspacePath(sess.WorkspacePath, editedPath); err == nil {
+			editedPath = norm
+		}
+	}
+	return editedPath, targetScope
 }
 
 func resolveRunSecretContext(run *activeRun, sessID string) (grantSessionID string, boundSecrets []string) {
@@ -423,7 +432,17 @@ func (m *Manager) runAuthorizedTool(
 	}
 
 	settings := m.settings.Get()
-	bundle, err := OpenSessionJailBundle(sess.WorkspacePath, sess.ID, m.dataDir, settings, sess.ParamsJSON, allowHostExec)
+	_, artifactsDir, _ := m.SessionArtifactPaths(ctx, sess)
+	bundle, err := OpenSessionJailBundleForArtifacts(
+		sess.WorkspacePath,
+		sess.ID,
+		artifactsDir,
+		filepath.Join(m.dataDir, "scratch", sess.ID, "work"),
+		m.dataDir,
+		settings,
+		sess.ParamsJSON,
+		allowHostExec,
+	)
 	if err != nil {
 		return m.finalizeToolError(ctx, run, sess.ID, toolRun, tc, "WORKSPACE_ERROR", err.Error())
 	}
@@ -546,11 +565,8 @@ func (m *Manager) applyToolExecutionResult(
 	m.emitToolWarnings(sess, toolRun, budgeted)
 
 	isErr, excerpt := classifyToolOutcome(ctx, &toolRun, budgeted, execErr)
-	if !isErr && toolRun.Status == store.ToolRunSucceeded && toolRun.ToolName == "edit_file" && budgeted.Edit != nil {
-		_ = m.store.IncrementSummaryFiles(ctx, sess.ID, 1)
-		if strings.EqualFold(filepath.Base(strings.TrimSpace(budgeted.Edit.Path)), "SKILL.md") {
-			_ = m.ReloadSkills(sess.ID, sess.WorkspacePath)
-		}
+	if !isErr {
+		m.handleEditFilePostExec(ctx, run, sess, toolRun, budgeted.Edit)
 	}
 
 	_ = m.store.UpdateToolRun(context.Background(), toolRun)
@@ -558,6 +574,10 @@ func (m *Manager) applyToolExecutionResult(
 
 	if toolRun.ToolName == "run_shell" {
 		m.trackShellWorktree(sess.ID, sess.WorkspacePath, extractStringArg(tc.Function.Arguments, "cwd"))
+		if !isErr && ctx.Err() == nil {
+			rootID, _, _ := m.SessionArtifactPaths(ctx, sess)
+			m.ReconcileSessionArtifacts(ctx, rootID, nil)
+		}
 	}
 
 	if ctx.Err() == nil {
@@ -573,6 +593,35 @@ func (m *Manager) applyToolExecutionResult(
 	return isErr
 }
 
+func (m *Manager) handleEditFilePostExec(ctx context.Context, run *activeRun, sess store.Session, toolRun store.ToolRun, edit *tools.EditMeta) {
+	if toolRun.Status != store.ToolRunSucceeded || toolRun.ToolName != "edit_file" || edit == nil {
+		return
+	}
+	switch edit.Scope {
+	case config.VirtualNone:
+		_ = m.store.IncrementSummaryFiles(ctx, sess.ID, 1)
+		if strings.EqualFold(filepath.Base(strings.TrimSpace(edit.Path)), "SKILL.md") {
+			_ = m.ReloadSkills(sess.ID, sess.WorkspacePath)
+		}
+	case config.VirtualArtifacts:
+		rootID, _, subNS := m.SessionArtifactPaths(ctx, sess)
+		_, rel, _ := config.ClassifyVirtualPath(edit.Path)
+		if subNS != "" && rel != "." && rel != "" {
+			rel = "subagents/" + subNS + "/" + rel
+		}
+		m.ReconcileSessionArtifacts(ctx, rootID, &ArtifactOriginHint{
+			RelPath:      rel,
+			TurnID:       run.turnID,
+			MsgID:        toolRun.MessageID,
+			ToolRunID:    toolRun.ID,
+			BeforeBlobID: edit.BeforeBlobID,
+			AfterBlobID:  edit.AfterBlobID,
+		})
+	case config.VirtualScratch:
+		// Scratchpad edits are intentionally excluded from SQLite session_artifacts indexing.
+	}
+}
+
 // ActiveWorktree returns the linked-worktree path the session most recently
 // executed a run_shell command inside, or "" when none is tracked.
 func (m *Manager) ActiveWorktree(sessionID string) string {
@@ -586,9 +635,35 @@ func (m *Manager) ActiveWorktree(sessionID string) string {
 // A cwd inside a linked worktree sets the context; a cwd at the workspace root
 // clears it; any other workspace subdirectory leaves it unchanged. An empty cwd
 // (parameter omitted) also leaves it unchanged.
+func (m *Manager) classifyLoopFileTargetScope(sess store.Session, rawPath string) config.VirtualScope {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return config.VirtualNone
+	}
+	if vScope, _, err := config.ClassifyVirtualPath(trimmed); err == nil && vScope != config.VirtualNone {
+		return vScope
+	}
+	if !filepath.IsAbs(trimmed) {
+		return config.VirtualNone
+	}
+	clean := filepath.Clean(trimmed)
+	_, artDir, _ := m.SessionArtifactPaths(context.Background(), sess)
+	if artDir != "" && (clean == artDir || config.IsPathContained(clean, artDir)) {
+		return config.VirtualArtifacts
+	}
+	workDir := filepath.Join(m.dataDir, "scratch", sess.ID, "work")
+	if clean == workDir || config.IsPathContained(clean, workDir) {
+		return config.VirtualScratch
+	}
+	return config.VirtualNone
+}
+
 func (m *Manager) trackShellWorktree(sessionID, workspaceRoot, cwd string) {
 	cwd = strings.TrimSpace(cwd)
-	if cwd == "" {
+	if cwd == "" || workspaceRoot == "" {
+		return
+	}
+	if vScope, _, _ := config.ClassifyVirtualPath(cwd); vScope != config.VirtualNone {
 		return
 	}
 	if !filepath.IsAbs(cwd) {

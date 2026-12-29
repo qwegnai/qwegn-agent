@@ -93,15 +93,37 @@ func OpenSessionJailBundle(
 	paramsJSON string,
 	perCallHostExec bool,
 ) (SessionJailBundle, error) {
+	return OpenSessionJailBundleForArtifacts(
+		workspacePath,
+		sessionID,
+		filepath.Join(dataDir, "artifacts", sessionID),
+		filepath.Join(dataDir, "scratch", sessionID, "work"),
+		dataDir,
+		settings,
+		paramsJSON,
+		perCallHostExec,
+	)
+}
+
+// OpenSessionJailBundleForArtifacts builds the session jail with explicit persistent artifactsDir
+// and scratchWorkDir paths (used for subagent namespaced root-parent sharing).
+func OpenSessionJailBundleForArtifacts(
+	workspacePath, sessionID, artifactsDir, scratchWorkDir, dataDir string,
+	settings config.Settings,
+	paramsJSON string,
+	perCallHostExec bool,
+) (SessionJailBundle, error) {
 	extraReads := append([]string{}, settings.Locked.SandboxExtraReadPaths...)
 	extraWrites := append([]string{}, settings.Locked.SandboxExtraWritePaths...)
 	additionalRoots := ResolveSessionAdditionalRoots(paramsJSON)
 	extraWrites = append(extraWrites, additionalRoots...)
 	scope := ResolveSessionExecutionScope(paramsJSON, settings)
 	hostScope := scope.IsHost() || perCallHostExec
-	jail, err := sandbox.OpenWorkspaceJailWithRoots(
+	jail, err := sandbox.OpenWorkspaceJailWithArtifactRoots(
 		workspacePath,
 		filepath.Join(dataDir, "scratch", sessionID),
+		artifactsDir,
+		scratchWorkDir,
 		filepath.Join(dataDir, "blobs"),
 		extraReads,
 		extraWrites,

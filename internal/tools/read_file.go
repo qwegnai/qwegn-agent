@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 )
@@ -55,12 +56,17 @@ func readWorkspaceFile(env ExecEnv, relPath string, offset, limit int) (Output, 
 	if relPath == "" {
 		return Output{}, fmt.Errorf("%w: read_file requires path or blob_id", ErrInvalidArgs)
 	}
-	if env.Jail == nil || env.Jail.WorkspaceRoot() == nil {
+	if env.Jail == nil {
 		return Output{}, ErrNoWorkspace
 	}
 
 	target, err := env.Jail.Resolve(relPath, false)
 	if err != nil {
+		if env.Jail.WorkspaceRoot() == nil && errors.Is(err, sandbox.ErrPathEscaped) {
+			if sc, _, _ := config.ClassifyVirtualPath(relPath); sc == config.VirtualNone && !strings.HasPrefix(relPath, "/") {
+				return Output{}, ErrNoWorkspace
+			}
+		}
 		return Output{}, err
 	}
 	root := target.Root

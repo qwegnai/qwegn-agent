@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -246,7 +247,17 @@ func (m *Manager) executeParallelToolBatch(
 			break
 		}
 	}
-	bundle, err := OpenSessionJailBundle(sess.WorkspacePath, sess.ID, m.dataDir, settings, sess.ParamsJSON, batchHostExec)
+	_, artifactsDir, _ := m.SessionArtifactPaths(ctx, sess)
+	bundle, err := OpenSessionJailBundleForArtifacts(
+		sess.WorkspacePath,
+		sess.ID,
+		artifactsDir,
+		filepath.Join(m.dataDir, "scratch", sess.ID, "work"),
+		m.dataDir,
+		settings,
+		sess.ParamsJSON,
+		batchHostExec,
+	)
 	if err != nil {
 		return m.failParallelBatchJail(ctx, run, sess.ID, slots, err, maxConsecErrors, consecToolErrors)
 	}

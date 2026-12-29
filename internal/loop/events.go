@@ -354,3 +354,33 @@ func (h *EventHub) getOrCreateRingLocked(sessionID string) *sessionRing {
 	h.sessions[sessionID] = ring
 	return ring
 }
+
+func (m *Manager) emitArtifactUpserted(rootSessionID string, dto ArtifactDTO) {
+	payload, err := json.Marshal(map[string]any{"artifact": dto})
+	if err != nil {
+		return
+	}
+	m.hub.Publish(rootSessionID, Event{
+		SessionID: rootSessionID,
+		Type:      "artifact.upserted",
+		Payload:   payload,
+		Timestamp: m.nowFn().UTC(),
+	})
+}
+
+func (m *Manager) emitArtifactDeleted(rootSessionID, artifactID, relPath string) {
+	payload, err := json.Marshal(map[string]any{
+		"artifact_id": artifactID,
+		"session_id":  rootSessionID,
+		"rel_path":    relPath,
+	})
+	if err != nil {
+		return
+	}
+	m.hub.Publish(rootSessionID, Event{
+		SessionID: rootSessionID,
+		Type:      "artifact.deleted",
+		Payload:   payload,
+		Timestamp: m.nowFn().UTC(),
+	})
+}

@@ -5,6 +5,8 @@
  * - Feature-detected closedby="any", interestfor + anchor fallbacks, command/commandfor + --copy
  */
 
+import { rewriteArtifactLinksInDom } from "./components/artifacts/artifact-links.js";
+
 const HTML_NS = "http://www.w3.org/1999/xhtml";
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -19,7 +21,7 @@ const HTML_TAG_ATTRS = {
   a: [...HTML_COMMON_ATTRS, "href", "target", "rel"],
   blockquote: HTML_COMMON_ATTRS,
   br: HTML_COMMON_ATTRS,
-  button: [...HTML_COMMON_ATTRS, "type", "data-mermaid-action"],
+  button: [...HTML_COMMON_ATTRS, "type", "data-mermaid-action", "data-artifact-ref"],
   code: HTML_COMMON_ATTRS,
   del: HTML_COMMON_ATTRS,
   details: HTML_COMMON_ATTRS,
@@ -164,6 +166,7 @@ function cloneAllowedNode(node) {
 }
 
 function postWalkSanitizedTree(root) {
+  rewriteArtifactLinksInDom(root);
   for (const anchor of Array.from(root.querySelectorAll("a"))) {
     const href = anchor.getAttribute("href");
     if (href !== null) {

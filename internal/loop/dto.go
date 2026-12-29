@@ -496,3 +496,56 @@ func ToProcessOutputDTO(r sandbox.BackgroundReadResult) ProcessOutputDTO {
 		Truncated:  r.Truncated,
 	}
 }
+
+// ArtifactDTO is the wire representation of one persistent session_artifacts row.
+type ArtifactDTO struct {
+	ID              string  `json:"id"`
+	SessionID       string  `json:"session_id"`
+	RelPath         string  `json:"rel_path"`
+	Ref             string  `json:"ref"`
+	Title           string  `json:"title"`
+	Kind            string  `json:"kind"`
+	MIME            string  `json:"mime"`
+	SizeBytes       int64   `json:"size_bytes"`
+	SHA256          string  `json:"sha256"`
+	Version         int     `json:"version"`
+	HasDiff         bool    `json:"has_diff"`
+	OriginTurnID    *string `json:"origin_turn_id,omitempty"`
+	OriginMsgID     *string `json:"origin_msg_id,omitempty"`
+	OriginToolRunID *string `json:"origin_tool_run_id,omitempty"`
+	CreatedAt       string  `json:"created_at"`
+	UpdatedAt       string  `json:"updated_at"`
+}
+
+// ScratchFileDTO is the stateless wire representation of one file in scratch/<id>/work/.
+type ScratchFileDTO struct {
+	RelPath   string `json:"rel_path"`
+	Ref       string `json:"ref"`
+	Title     string `json:"title"`
+	Kind      string `json:"kind"`
+	MIME      string `json:"mime"`
+	SizeBytes int64  `json:"size_bytes"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// ToArtifactDTO converts a store.SessionArtifact row into its wire ArtifactDTO.
+func ToArtifactDTO(a store.SessionArtifact) ArtifactDTO {
+	return ArtifactDTO{
+		ID:              a.ID,
+		SessionID:       a.SessionID,
+		RelPath:         a.RelPath,
+		Ref:             "@artifacts/" + a.RelPath,
+		Title:           a.Title,
+		Kind:            string(a.Kind),
+		MIME:            a.MIME,
+		SizeBytes:       a.SizeBytes,
+		SHA256:          a.SHA256,
+		Version:         a.Version,
+		HasDiff:         a.PrevBlobID != nil && *a.PrevBlobID != "",
+		OriginTurnID:    a.OriginTurnID,
+		OriginMsgID:     a.OriginMsgID,
+		OriginToolRunID: a.OriginToolRunID,
+		CreatedAt:       FormatTime(a.CreatedAt),
+		UpdatedAt:       FormatTime(a.UpdatedAt),
+	}
+}

@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 )
 
@@ -38,6 +40,8 @@ func executeRunShell(ctx context.Context, runner sandbox.Runner, env ExecEnv, ra
 		Cwd:                    args.Cwd,
 		WorkspaceRoot:          env.Jail.WorkspacePath(),
 		ScratchEnvDir:          env.Jail.ScratchEnvDir(),
+		ScratchWorkDir:         env.Jail.ScratchWorkPath(),
+		ArtifactsDir:           env.Jail.ArtifactsPath(),
 		AgentDataDir:           env.AgentDataDir,
 		RealHomeDir:            env.RealHomeDir,
 		EnvAllowlist:           env.EnvAllowlist,
@@ -78,11 +82,11 @@ func validateRunShellRequest(rawArgs json.RawMessage, runner sandbox.Runner, env
 	if args.Command == "" {
 		return runShellArgs{}, 0, fmt.Errorf("%w: run_shell requires non-empty command", ErrInvalidArgs)
 	}
-	if env.Jail == nil || env.Jail.WorkspaceRoot() == nil {
+	if !hasAnyShellRoot(env.Jail) {
 		return runShellArgs{}, 0, ErrNoWorkspace
 	}
 	if cwd := strings.TrimSpace(args.Cwd); cwd != "" {
-		resolved, err := resolveShellCwd(cwd, env.Jail.WorkspacePath())
+		resolved, err := resolveShellCwd(cwd, env.Jail.WorkspacePath(), env.Jail.ArtifactsPath(), env.Jail.ScratchWorkPath())
 		if err != nil {
 			return runShellArgs{}, 0, err
 		}
@@ -91,32 +95,94 @@ func validateRunShellRequest(rawArgs json.RawMessage, runner sandbox.Runner, env
 	if runner == nil && !args.Background {
 		return runShellArgs{}, 0, errors.New("run_shell: sandbox runner unavailable")
 	}
-
-	timeout := env.ToolTimeout
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
-	if args.TimeoutSeconds > 0 {
-		if reqTimeout := time.Duration(args.TimeoutSeconds) * time.Second; reqTimeout < timeout {
-			timeout = reqTimeout
-		}
-	}
-	return args, timeout, nil
+	return args, resolveShellTimeout(env.ToolTimeout, args.TimeoutSeconds), nil
 }
 
-// resolveShellCwd resolves a run_shell cwd argument against the workspace root
-// and verifies it stays inside the workspace. Relative paths resolve against
-// the workspace; absolute paths must already be inside it.
-func resolveShellCwd(cwd, workspaceRoot string) (string, error) {
-	if !filepath.IsAbs(cwd) {
-		cwd = filepath.Join(workspaceRoot, cwd)
+func hasAnyShellRoot(jail *sandbox.WorkspaceJail) bool {
+	if jail == nil {
+		return false
 	}
-	clean := filepath.Clean(cwd)
-	rel, err := filepath.Rel(workspaceRoot, clean)
+	return jail.WorkspaceRoot() != nil || jail.ScratchWorkPath() != "" || jail.ArtifactsPath() != ""
+}
+
+func resolveShellTimeout(base time.Duration, requestedSeconds int) time.Duration {
+	if base <= 0 {
+		base = 60 * time.Second
+	}
+	if requestedSeconds > 0 {
+		if req := time.Duration(requestedSeconds) * time.Second; req < base {
+			return req
+		}
+	}
+	return base
+}
+
+// resolveShellCwd resolves a run_shell cwd argument against the workspace root,
+// @artifacts/, or @scratch/, verifying symlink containment inside the matched root.
+func resolveShellCwd(cwd, workspaceRoot, artifactsDir, scratchWorkDir string) (string, error) {
+	vScope, vRel, vErr := config.ClassifyVirtualPath(cwd)
+	if vErr != nil {
+		return "", fmt.Errorf("%w: run_shell cwd %q: %w", ErrInvalidArgs, cwd, vErr)
+	}
+	if vScope != config.VirtualNone {
+		base := artifactsDir
+		if vScope == config.VirtualScratch {
+			base = scratchWorkDir
+		}
+		if base == "" {
+			return "", fmt.Errorf("%w: run_shell cwd %q requires an available %s directory", ErrInvalidArgs, cwd, vScope.String())
+		}
+		candidate := base
+		if vRel != "." {
+			candidate = filepath.Join(base, filepath.FromSlash(vRel))
+		}
+		return verifyToolCwdContained(candidate, base, cwd)
+	}
+	if filepath.IsAbs(cwd) {
+		clean := filepath.Clean(cwd)
+		for _, base := range []string{workspaceRoot, artifactsDir, scratchWorkDir} {
+			if base == "" {
+				continue
+			}
+			if clean == base || config.IsPathContained(clean, base) {
+				return verifyToolCwdContained(clean, base, cwd)
+			}
+		}
+		return "", fmt.Errorf("%w: run_shell cwd %q must stay inside the workspace, artifacts, or scratch root", ErrInvalidArgs, cwd)
+	}
+	if workspaceRoot == "" {
+		return "", fmt.Errorf("%w: run_shell relative cwd %q requires an attached workspace", ErrInvalidArgs, cwd)
+	}
+	return verifyToolCwdContained(filepath.Join(workspaceRoot, cwd), workspaceRoot, cwd)
+}
+
+func verifyToolCwdContained(candidate, rootDir, rawCwd string) (string, error) {
+	rootCanon := resolveCwdAncestor(rootDir)
+	candCanon := resolveCwdAncestor(candidate)
+	rel, err := filepath.Rel(rootCanon, candCanon)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("%w: run_shell cwd %q must stay inside the workspace", ErrInvalidArgs, cwd)
+		return "", fmt.Errorf("%w: run_shell cwd %q must stay inside the workspace", ErrInvalidArgs, rawCwd)
 	}
-	return clean, nil
+	return candCanon, nil
+}
+
+func resolveCwdAncestor(raw string) string {
+	cur := filepath.Clean(raw)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for _, part := range slices.Backward(tail) {
+				resolved = filepath.Join(resolved, part)
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(raw)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func combineShellOutput(stdout, stderr []byte, exitCode int, errorCode string) []byte {
@@ -160,6 +226,8 @@ func executeBackgroundShell(ctx context.Context, env ExecEnv, args runShellArgs)
 		Label:                  args.Label,
 		WorkspaceRoot:          env.Jail.WorkspacePath(),
 		ScratchEnvDir:          env.Jail.ScratchEnvDir(),
+		ScratchWorkDir:         env.Jail.ScratchWorkPath(),
+		ArtifactsDir:           env.Jail.ArtifactsPath(),
 		AgentDataDir:           env.AgentDataDir,
 		RealHomeDir:            env.RealHomeDir,
 		EnvAllowlist:           env.EnvAllowlist,

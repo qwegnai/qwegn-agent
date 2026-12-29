@@ -130,6 +130,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   listen(transcriptEl, "wheel", (ev) => { if (ev.deltaY < 0) { autoFollowScroll = false; updateStickyIndicators(); } }, { passive: true });
   listen(transcriptEl, "scroll", () => { if (isNearBottom()) autoFollowScroll = true; updateStickyIndicators(); }, { passive: true });
   listen(scrollBottomBtn, "click", () => { scrollToBottom(); updateStickyIndicators(); });
+  listen(transcriptWrapEl, "click", (ev) => { const ref = ev.target?.closest?.("[data-artifact-ref]")?.getAttribute("data-artifact-ref"); if (ref) { ev.preventDefault(); store.openArtifactRef(ref); } });
 
   function renderContextChips() {
     contextChipsEl.hidden = pendingContextRefs.length === 0;

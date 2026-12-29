@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 12
+const CurrentSchemaVersion = 13
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
@@ -67,6 +67,45 @@ const (
 	PauseReasonMaxSteps           PauseReason = "max_steps"
 	PauseReasonRepeatedToolErrors PauseReason = "repeated_tool_errors"
 )
+
+// ArtifactKind enumerates valid session_artifacts.kind values.
+type ArtifactKind string
+
+const (
+	ArtifactKindMarkdown ArtifactKind = "markdown"
+	ArtifactKindCode     ArtifactKind = "code"
+	ArtifactKindSVG      ArtifactKind = "svg"
+	ArtifactKindImage    ArtifactKind = "image"
+	ArtifactKindMedia    ArtifactKind = "media"
+	ArtifactKindDiff     ArtifactKind = "diff"
+	ArtifactKindJSON     ArtifactKind = "json"
+	ArtifactKindXML      ArtifactKind = "xml"
+	ArtifactKindCSV      ArtifactKind = "csv"
+	ArtifactKindHTML     ArtifactKind = "html"
+	ArtifactKindText     ArtifactKind = "text"
+	ArtifactKindBinary   ArtifactKind = "binary"
+)
+
+// SessionArtifact maps 1:1 to the session_artifacts SQLite table (schema v13).
+type SessionArtifact struct {
+	ID              string
+	SessionID       string
+	RelPath         string
+	Title           string
+	Kind            ArtifactKind
+	MIME            string
+	SizeBytes       int64
+	MTimeMS         int64
+	SHA256          string
+	BlobID          *string
+	PrevBlobID      *string
+	Version         int
+	OriginTurnID    *string
+	OriginMsgID     *string
+	OriginToolRunID *string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
 
 // ToolRunStatus enumerates valid tool_runs.status values.
 type ToolRunStatus string

@@ -345,7 +345,7 @@ func parseRunShellWithSecretsArgs(rawArgs json.RawMessage, env ExecEnv) (runShel
 		return runShellWithSecretsArgs{}, 0, fmt.Errorf("%w: at least one secret is required", ErrInvalidArgs)
 	}
 	if cwd := strings.TrimSpace(args.Cwd); cwd != "" {
-		resolved, err := resolveShellCwd(cwd, env.Jail.WorkspacePath())
+		resolved, err := resolveShellCwd(cwd, env.Jail.WorkspacePath(), env.Jail.ArtifactsPath(), env.Jail.ScratchWorkPath())
 		if err != nil {
 			return runShellWithSecretsArgs{}, 0, err
 		}

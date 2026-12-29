@@ -147,8 +147,11 @@ UNION
 SELECT 1 FROM message_parts p
 INNER JOIN messages m ON m.id = p.message_id
 WHERE m.session_id = ? AND p.blob_id = ?
+UNION
+SELECT 1 FROM session_artifacts
+WHERE session_id = ? AND (blob_id = ? OR prev_blob_id = ?)
 LIMIT 1`,
-		sessionID, sha256Hex, sha256Hex, sha256Hex, sessionID, sha256Hex,
+		sessionID, sha256Hex, sha256Hex, sha256Hex, sessionID, sha256Hex, sessionID, sha256Hex, sha256Hex,
 	).Scan(&found)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -178,6 +181,7 @@ WHERE created_at < ?
   AND NOT EXISTS (SELECT 1 FROM tool_runs WHERE before_blob_id = blobs.sha256)
   AND NOT EXISTS (SELECT 1 FROM tool_runs WHERE after_blob_id = blobs.sha256)
   AND NOT EXISTS (SELECT 1 FROM automation_steps WHERE output_blob_sha256 = blobs.sha256)
+  AND NOT EXISTS (SELECT 1 FROM session_artifacts WHERE blob_id = blobs.sha256 OR prev_blob_id = blobs.sha256)
 RETURNING sha256`, cutoffMS)
 		if err != nil {
 			return fmt.Errorf("store: sweep blobs sql: %w", err)

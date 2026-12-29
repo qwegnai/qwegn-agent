@@ -68,6 +68,18 @@ func TestAssetsManifestAndOfflineInvariants(t *testing.T) {
 		"js/components/settings-drawer.js",
 		"js/components/composer-drafts.js",
 		"js/components/transcript.js",
+		"css/agent-artifacts.css",
+		"js/api-artifacts.js",
+		"js/store-artifacts.js",
+		"js/components/artifacts/artifact-links.js",
+		"js/components/artifacts/artifact-panel.js",
+		"js/components/artifacts/artifact-promote-dialog.js",
+		"js/components/artifacts/diff-view.js",
+		"js/components/artifacts/viewer-code.js",
+		"js/components/artifacts/viewer-media.js",
+		"js/components/artifacts/viewer-json.js",
+		"js/components/artifacts/viewer-xml.js",
+		"js/components/artifacts/viewer-table.js",
 	}
 	for _, rel := range expectedAssets {
 		if _, statErr := fs.Stat(fsys, rel); statErr != nil {

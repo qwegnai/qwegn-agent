@@ -941,14 +941,23 @@ func (m *Manager) buildChatMessages(
 		hasSkills     bool
 		sysPrompt     string
 	)
+	compSummary := comp.SummaryText
+	if hasComp {
+		if artPaths := m.listArtifactRelPathsForCompaction(ctx, sess.ID); len(artPaths) > 0 {
+			compSummary = strings.TrimSpace(compSummary) + "\n\nExisting conversation artifacts:\n- " + strings.Join(artPaths, "\n- ")
+		}
+	}
 	if isIsolatedChild {
-		sysPrompt = resolveSystemPrompt("custom", sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, instructionsSection, "", false, false, false, comp.SummaryText, hasComp)
+		sysPrompt = resolveSystemPrompt("custom", sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, instructionsSection, "", false, false, false, compSummary, hasComp)
+		if slices.Contains(m.activeRunAllowedTools(sess.ID), "edit_file") || slices.Contains(m.activeRunAllowedTools(sess.ID), "run_shell") {
+			sysPrompt += "\n\n" + artifactsAndScratchPromptSection()
+		}
 	} else {
 		skillsSection, hasSkills = m.resolveSessionSkillsBaseline(sess, compID)
 		apEnabled := ResolveSessionAutopilot(sess.ParamsJSON).Enabled
 		planMode := ResolveSessionPlanMode(sess.ParamsJSON)
 		goalMode := ResolveSessionGoalMode(sess.ParamsJSON)
-		sysPrompt = resolveSystemPrompt(sess.PresetID, sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, instructionsSection, skillsSection, apEnabled || goalMode, planMode, goalMode, comp.SummaryText, hasComp)
+		sysPrompt = resolveSystemPrompt(sess.PresetID, sess.SystemPrompt, settings.Ergonomic.DefaultSystemPrompt, instructionsSection, skillsSection, apEnabled || goalMode, planMode, goalMode, compSummary, hasComp)
 	}
 	flags := turnPromptFlags{appendLoadSkill: hasSkills, compactionID: compID}
 	out := m.appendActiveChatHistory(ctx, []engine.ChatMessage{{Role: "system", Content: sysPrompt}}, msgs, partsByMsg, &flags)
@@ -1007,6 +1016,25 @@ func flushOrphanedToolCalls(out []engine.ChatMessage, pendingCalls []engine.Tool
 	return out
 }
 
+func (m *Manager) activeRunAllowedTools(sessionID string) []string {
+	m.mu.Lock()
+	run := m.activeRuns[sessionID]
+	m.mu.Unlock()
+	if run == nil {
+		return nil
+	}
+	return run.allowedTools
+}
+
+func artifactsAndScratchPromptSection() string {
+	return "<artifacts_and_scratch>\n" +
+		"- Keep the project workspace clean: create or modify repository files only when the user asks to change the project itself.\n" +
+		"- Write user-facing conversation deliverables (implementation plans, design docs, reports, SVG diagrams, charts, diffs, JSON/XML exports) to `@artifacts/<filename>` (shell: `$QWG_ARTIFACTS/<filename>`).\n" +
+		"- Write one-off helper scripts, temporary data, and intermediate logs to `@scratch/<filename>` (shell: `$QWG_SCRATCH/<filename>`).\n" +
+		"- Link created artifacts in replies as `[filename](@artifacts/filename)` or `[script](@scratch/script)` so the user can open them in the preview panel.\n" +
+		"</artifacts_and_scratch>"
+}
+
 func resolveSystemPrompt(presetID, sessPrompt, defaultPrompt, instructionsSection, skillsSection string, autopilot, planMode, goalMode bool, compSummary string, hasComp bool) string {
 	var sysPrompt string
 	effectivePreset := strings.TrimSpace(presetID)
@@ -1023,6 +1051,9 @@ func resolveSystemPrompt(presetID, sessPrompt, defaultPrompt, instructionsSectio
 		if sysPrompt == "" {
 			sysPrompt = defaultAgentSystemPrompt
 		}
+	}
+	if effectivePreset != "custom" {
+		sysPrompt += "\n\n" + artifactsAndScratchPromptSection()
 	}
 	if strings.TrimSpace(instructionsSection) != "" {
 		sysPrompt += "\n\n" + strings.TrimSpace(instructionsSection)

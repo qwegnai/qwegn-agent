@@ -95,6 +95,7 @@ type SessionSnapshot struct {
 	RingOldestSeq         uint64
 	ContextTokens         int
 	ContextBudget         int
+	ArtifactCount         int
 }
 
 // SessionStore is the narrow store contract consumed by Manager.
@@ -464,6 +465,9 @@ type Manager struct {
 	latchedEfforts      map[string]latchedEffortEntry
 	sessionSecretGrants map[string]map[string]struct{}
 	wsLocks             map[string]*sync.RWMutex
+	artifactMu          sync.Mutex
+	artifactLocks       map[string]*sync.Mutex
+	artifactWarned      map[string]bool
 	idem                *idempotencyCache
 	worktreeMu          sync.Mutex
 	activeWorktrees     map[string]string

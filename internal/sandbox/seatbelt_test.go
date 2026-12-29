@@ -145,7 +145,7 @@ func TestRenderProfile_OrderingAndValidation(t *testing.T) {
 		t.Fatalf("expected extra write path inside AGENT_DATA_DIR to fail")
 	}
 
-	env := buildScrubbedEnv(scratchEnv, nil, []string{"MY_TEST_KEY"}, map[string]string{
+	env := buildScrubbedEnv(scratchEnv, "", "", nil, []string{"MY_TEST_KEY"}, map[string]string{
 		"HOME":        "/evil",
 		"MY_TEST_KEY": "explicit-value",
 	})

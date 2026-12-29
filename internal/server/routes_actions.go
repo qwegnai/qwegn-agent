@@ -812,6 +812,7 @@ func makeRootTreeWritableNoSymlinks(root *os.Root, leafID string) {
 
 func (s *Server) removeSessionScratch(sessionID string) {
 	s.removeConfinedDataDirEntry([]string{"scratch"}, sessionID)
+	s.removeConfinedDataDirEntry([]string{"artifacts"}, sessionID)
 	s.removeConfinedDataDirEntry([]string{"workspaces"}, sessionID)
 }
 

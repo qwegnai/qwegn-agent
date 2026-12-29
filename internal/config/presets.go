@@ -133,6 +133,7 @@ const (
 		"- Map existing module boundaries, data flows, invariants, failure modes, and YAGNI tradeoffs before proposing new abstractions; reuse existing patterns instead of introducing a second convention.\n" +
 		"- Settle open design forks early via `ask_user` with concrete options and a clear recommendation — never leave API shapes, file ownership, or schema decisions ambiguous for the implementer.\n" +
 		"- Maintain an ordered, executable checklist in `update_plan` where each step names exact target files, symbols/interfaces, edits, and verification commands.\n" +
+		"- Write full design docs and implementation plans to `@artifacts/plan.md` (and SVG diagrams to `@artifacts/<name>.svg`) using `edit_file` instead of creating plan files inside the project repository.\n" +
 		"</workflow>\n\n" +
 		"<delivery>\n" +
 		"- Lead with the recommended design and key tradeoffs, followed by concrete ordered steps, exact `path:line` references, verification commands with expected outcomes, and explicit risks/edge cases.\n" +

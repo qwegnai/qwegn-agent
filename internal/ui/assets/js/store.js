@@ -3,6 +3,7 @@
  * and deterministic reducers for all 17 /v1/agent/sessions/:id/events SSE event types.
  */
 
+import { applyArtifactsHydration, applyArtifactSseEvent, clearArtifactsState, createArtifactStoreSlice } from "./store-artifacts.js";
 import { createAutomationStoreSlice } from "./store-automations.js";
 import { applyMessageCreatedSse, applyPlanSse, applyProcessSse, applyQuestionSse, applyQueueSse, applySubagentSse, applyWarningSse, appendLiveOutput, hydratePlanAndQuestions, rebuildRecentWorkspaces, syncActiveSessionFromSettings } from "./store-live.js";
 
@@ -78,6 +79,7 @@ export function createAgentStore() {
       liveTurn: null, liveToolOutputs: new Map(), watermarkSeq: 0, ringOldestSeq: 0,
       compacting: false, restartBannerDismissed: false, warnings: [], turnError: null, lastTurnCompletedAt: "",
     });
+    clearArtifactsState(state);
   }
 
   function hydrateSessionDetail(detail) {
@@ -85,9 +87,7 @@ export function createAgentStore() {
     const prevId = state.activeSessionId;
     state.activeSessionId = detail.session.id;
     state.activeSession = { ...detail.session };
-    if (detail.session.project_id) {
-      state.activeProjectId = detail.session.project_id;
-    }
+    if (detail.session.project_id) state.activeProjectId = detail.session.project_id;
     state.messages = Array.isArray(detail.messages) ? detail.messages.slice() : [];
     state.toolRunsById = new Map((Array.isArray(detail.tool_runs) ? detail.tool_runs : []).map((r) => [r.id, { ...r }]));
     state.approvalsById = new Map((Array.isArray(detail.pending_approvals) ? detail.pending_approvals : []).map((a) => [a.id, { ...a }]));
@@ -98,10 +98,8 @@ export function createAgentStore() {
     state.watermarkSeq = Number(detail.snapshot_seq) || 0;
     state.ringOldestSeq = Number(detail.ring_oldest_seq) || 0;
     state.compacting = false; state.turnError = null; state.lastTurnCompletedAt = "";
-    if (prevId !== detail.session.id) {
-      state.restartBannerDismissed = false;
-      state.warnings = [];
-    }
+    if (prevId !== detail.session.id) { state.restartBannerDismissed = false; state.warnings = []; clearArtifactsState(state); }
+    applyArtifactsHydration(state, detail);
     if (detail.session.workspace_root) rememberWorkspace(detail.session.workspace_root);
     upsertSessionSummary(detail.session, true);
     emit("hydrate");
@@ -373,13 +371,12 @@ export function createAgentStore() {
         return "applied";
 
       case "warning": handleWarningEvent(data); return "applied";
-      case "error":
-        state.turnError = { code: data.code || "ERROR", message: data.message || "Agent turn failed.", retryable: Boolean(data.retryable), ts: data.ts || new Date().toISOString() };
-        emit("error");
-        return "applied";
-
-      default:
-        return "ignored";
+      case "artifact.upserted":
+      case "artifact.deleted": {
+        const r = applyArtifactSseEvent(state, eventName, data); if (r) emit(r); return "applied";
+      }
+      case "error": state.turnError = { code: data.code || "ERROR", message: data.message || "Agent turn failed.", retryable: Boolean(data.retryable), ts: data.ts || new Date().toISOString() }; emit("error"); return "applied";
+      default: return "ignored";
     }
   }
 
@@ -495,5 +492,6 @@ export function createAgentStore() {
     applyCompactionResult,
     applySseEvent,
     ...createAutomationStoreSlice(state, emit),
+    ...createArtifactStoreSlice(state, emit),
   };
 }

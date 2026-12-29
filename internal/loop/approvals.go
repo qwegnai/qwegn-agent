@@ -177,6 +177,7 @@ func (m *Manager) SessionSnapshot(ctx context.Context, sessionID string) (Sessio
 		RingOldestSeq:         ringOldestSeq,
 		ContextTokens:         sess.LastPromptTokens,
 		ContextBudget:         budget,
+		ArtifactCount:         m.countSessionArtifacts(ctx, sessionID),
 	}, nil
 }
 

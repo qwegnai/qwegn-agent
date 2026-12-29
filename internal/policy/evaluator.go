@@ -75,6 +75,7 @@ type EvalRequest struct {
 	ArgsJSON                string
 	Command                 string // Populated for run_shell.
 	EditedPath              string // Clean relative workspace path for edit_file / download_file.
+	TargetScope             config.VirtualScope
 	TargetURL               string // Target URL for web_fetch / download_file.
 	SessionWebEnabled       bool   // True when active session has web tools enabled.
 	Autopilot               bool   // True when Autopilot/Goal execution posture is active.
@@ -614,25 +615,14 @@ func finishOtherMutatingTool(mode config.ApprovalMode, req EvalRequest) EvalResu
 }
 
 func (e *Evaluator) evaluateEditFile(mode config.ApprovalMode, settings config.Settings, req EvalRequest) EvalResult {
-	var targets []string
-	if cleanEdit := strings.TrimSpace(req.EditedPath); cleanEdit != "" {
-		targets = []string{cleanEdit}
+	if res, blocked := evaluateEditFileRules(settings.Locked.ToolRules, req.EditedPath); blocked {
+		return res
 	}
-	if hit := matchToolRuleSet(settings.Locked.ToolRules.Deny, "edit_file", targets); hit != "" {
+	if isSessionArtifactEdit(req) {
 		return EvalResult{
-			Decision:          DecisionDeny,
-			Reason:            fmt.Sprintf("edit_file matched deny rule %q", hit),
-			ErrorCode:         "POLICY_DENIED",
-			CanApproveSession: false,
-			GuardVerdict:      "skipped",
-		}
-	}
-	if hit := matchToolRuleSet(settings.Locked.ToolRules.Ask, "edit_file", targets); hit != "" {
-		return EvalResult{
-			Decision:          DecisionAsk,
-			Reason:            fmt.Sprintf("edit_file matched ask rule %q", hit),
-			CanApproveSession: false,
-			GuardVerdict:      "skipped",
+			Decision:     DecisionAllow,
+			Reason:       "conversation artifact/scratch edit allowed",
+			GuardVerdict: "skipped",
 		}
 	}
 
@@ -673,6 +663,31 @@ func (e *Evaluator) evaluateEditFile(mode config.ApprovalMode, settings config.S
 		Reason:       "workspace edit allowed",
 		GuardVerdict: "skipped",
 	}
+}
+
+func evaluateEditFileRules(rules config.ToolRules, editedPath string) (EvalResult, bool) {
+	var targets []string
+	if cleanEdit := strings.TrimSpace(editedPath); cleanEdit != "" {
+		targets = []string{cleanEdit}
+	}
+	if hit := matchToolRuleSet(rules.Deny, "edit_file", targets); hit != "" {
+		return EvalResult{
+			Decision:          DecisionDeny,
+			Reason:            fmt.Sprintf("edit_file matched deny rule %q", hit),
+			ErrorCode:         "POLICY_DENIED",
+			CanApproveSession: false,
+			GuardVerdict:      "skipped",
+		}, true
+	}
+	if hit := matchToolRuleSet(rules.Ask, "edit_file", targets); hit != "" {
+		return EvalResult{
+			Decision:          DecisionAsk,
+			Reason:            fmt.Sprintf("edit_file matched ask rule %q", hit),
+			CanApproveSession: false,
+			GuardVerdict:      "skipped",
+		}, true
+	}
+	return EvalResult{}, false
 }
 
 // ExtractVaultMountTargets parses workspace_path, paths, and docs from qwg_vault_mount arguments.
@@ -1293,16 +1308,39 @@ func askRuleDecision(guardRes EvalResult, explicitAsk string, canApproveSession 
 }
 
 // classifyFileTargetScope reports where a file tool target lives: inside the session
-// workspace, inside a user-attached additional root, or outside every attached root.
+// workspace, inside a user-attached additional root, inside conversation artifacts/scratch,
+// or outside every attached root.
 type fileTargetScope int
 
 const (
 	fileTargetWorkspace fileTargetScope = iota
 	fileTargetAttachedRoot
+	fileTargetSessionArtifact
 	fileTargetExternal
 )
 
+func isSessionArtifactTarget(req EvalRequest) bool {
+	if req.TargetScope == config.VirtualNone {
+		return false
+	}
+	vScope, _, err := config.ClassifyVirtualPath(req.EditedPath)
+	if err != nil {
+		return false
+	}
+	if vScope != config.VirtualNone {
+		return true
+	}
+	return req.TargetScope == config.VirtualArtifacts || req.TargetScope == config.VirtualScratch
+}
+
+func isSessionArtifactEdit(req EvalRequest) bool {
+	return req.ToolName == "edit_file" && isSessionArtifactTarget(req)
+}
+
 func classifyFileTargetScope(req EvalRequest) fileTargetScope {
+	if isSessionArtifactTarget(req) {
+		return fileTargetSessionArtifact
+	}
 	trimmed := strings.TrimSpace(req.EditedPath)
 	if trimmed == "" || !filepath.IsAbs(trimmed) {
 		return fileTargetWorkspace

@@ -13,6 +13,7 @@
     "/ui/agent/css/agent-automations.css",
     "/ui/agent/css/agent-vault.css",
     "/ui/agent/css/agent-archive.css",
+    "/ui/agent/css/agent-artifacts.css",
     "/ui/agent/css/agent-responsive.css"
   ]
 }

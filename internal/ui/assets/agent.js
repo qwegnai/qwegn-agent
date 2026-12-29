@@ -7,6 +7,7 @@
 import { createAgentApi } from "./js/api.js";
 import { createAutomationsController } from "./js/automations-controller.js";
 import { createArchivedBanner } from "./js/components/archive-ui.js";
+import { createArtifactPanel } from "./js/components/artifacts/artifact-panel.js";
 import { createAutomationsDrawer } from "./js/components/automations-drawer.js";
 import { createConfirmDeleteDialog } from "./js/components/confirm-delete-dialog.js";
 import { createContextMeter } from "./js/components/context-meter.js";
@@ -341,30 +342,24 @@ export function mountAgentApp(rootEl, bridge = {}) {
   });
 
   const settingsDrawer = createSettingsDrawer(settingsSlot, store, api, bridge, { rootEl });
-
+  const artifactPanel = createArtifactPanel({ rootEl, bodyGrid, store, api, bridge });
   const STATUS_REASONS = new Set(["init", "connection", "health", "settings", "sessions", "hydrate", "status", "mode", "turn", "turn-end", "approval", "question", "sidebar", "automations"]);
   const SIDEBAR_REASONS = new Set(["init", "sessions", "projects", "mcp", "filter", "sidebar", "hydrate", "status", "turn", "turn-end", "approval", "question", "automations"]);
-  const WORKSPACE_REASONS = new Set(["init", "hydrate", "session", "sessions", "projects", "settings", "sidebar", "status", "workspace", "turn", "turn-end", "approval"]);
+  const WORKSPACE_REASONS = new Set(["init", "hydrate", "session", "sessions", "projects", "settings", "sidebar", "status", "workspace", "turn", "turn-end", "approval", "artifacts", "artifacts-panel"]);
   const CONTEXT_REASONS = new Set(["init", "hydrate", "session", "status", "context", "turn", "turn-end", "approval"]);
   const TRANSCRIPT_REASONS = new Set(["init", "hydrate", "session", "sessions", "settings", "projects", "catalog", "mcp", "transcript", "tool", "tool-output", "approval", "question", "plan", "queue", "subagent", "warning", "error", "turn", "turn-end", "delta", "dashboard", "status", "automations"]);
 
   unsubStore = store.subscribe((state, reason) => {
-    if (reason === "sidebar" || reason === "init") {
-      bodyGrid.classList.toggle("is-sidebar-collapsed", Boolean(state.sidebarCollapsed));
-    }
-    if (reason === "settings" || reason === "init") {
-      rootEl.dataset.layout = state.settings?.ergonomic?.interface_layout || "software_engineering";
-    }
-    if (reason === "hydrate" || reason === "workspace") {
-      const ws = state.activeSession?.workspace_root || "";
-      api.listSkills(ws).then((res) => { if (!destroyed && res?.skills) store.setSkills(res.skills); }).catch(() => {});
-    }
+    if (reason === "sidebar" || reason === "init") bodyGrid.classList.toggle("is-sidebar-collapsed", Boolean(state.sidebarCollapsed));
+    if (reason === "settings" || reason === "init") rootEl.dataset.layout = state.settings?.ergonomic?.interface_layout || "software_engineering";
+    if (reason === "hydrate" || reason === "workspace") { const ws = state.activeSession?.workspace_root || ""; api.listSkills(ws).then((res) => { if (!destroyed && res?.skills) store.setSkills(res.skills); }).catch(() => {}); }
     if (STATUS_REASONS.has(reason)) statusBar.update(state);
     if (SIDEBAR_REASONS.has(reason)) sidebar.update(state, reason);
     if (WORKSPACE_REASONS.has(reason)) workspaceBar.update(state);
     if (CONTEXT_REASONS.has(reason)) contextMeter.update(state);
     if (TRANSCRIPT_REASONS.has(reason)) transcript.update(state, reason);
     if (reason === "automations" || reason === "init") automationsDrawer.update(state);
+    if (reason === "artifacts" || reason === "artifacts-panel" || reason === "hydrate" || reason === "session" || reason === "init") artifactPanel.update(state, reason);
     if (reason === "settings" || reason === "health" || reason === "warning" || reason === "init") settingsDrawer.update(state);
   });
 
@@ -451,6 +446,7 @@ export function mountAgentApp(rootEl, bridge = {}) {
       contextMeter.destroy();
       transcript.destroy();
       settingsDrawer.destroy();
+      artifactPanel.destroy();
       automationsDrawer.destroy();
       automationsController.destroy();
       toolDialogs.destroy();

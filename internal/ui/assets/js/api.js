@@ -4,6 +4,7 @@
  * X-Request-ID / X-Session-ID headers are handled explicitly.
  */
 
+import { createArtifactsApiMethods } from "./api-artifacts.js";
 import { createAutomationApiMethods } from "./api-automations.js";
 import { createCatalogApiMethods } from "./api-catalog.js";
 import { createSecretApiMethods } from "./api-secrets.js";
@@ -464,6 +465,7 @@ export function createAgentApi(bridge = null) {
     validateWorkspace,
     ...createCatalogApiMethods(requestJson),
     ...createAutomationApiMethods(requestJson, urlFor),
+    ...createArtifactsApiMethods(requestJson, urlFor),
     ...createSecretApiMethods(requestJson),
     listSessions,
     createSession,

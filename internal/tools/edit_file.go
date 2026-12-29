@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 )
@@ -71,10 +72,10 @@ func executeEditFile(ctx context.Context, env ExecEnv, blobs BlobStore, rawArgs 
 	if args.Path == "" {
 		return Output{}, fmt.Errorf("%w: edit_file requires path", ErrInvalidArgs)
 	}
-	if env.Jail == nil || env.Jail.WorkspaceRoot() == nil {
+	if env.Jail == nil {
 		return Output{}, ErrNoWorkspace
 	}
-	target, err := env.Jail.Resolve(args.Path, true)
+	target, err := resolveEditTarget(env.Jail, args.Path)
 	if err != nil {
 		return Output{}, err
 	}
@@ -98,10 +99,38 @@ func executeEditFile(ctx context.Context, env ExecEnv, blobs BlobStore, rawArgs 
 	}
 }
 
+func resolveEditTarget(jail *sandbox.WorkspaceJail, rawPath string) (sandbox.ResolvedTarget, error) {
+	target, err := jail.Resolve(rawPath, true)
+	if err != nil {
+		if jail.WorkspaceRoot() == nil && errors.Is(err, sandbox.ErrPathEscaped) {
+			if sc, _, _ := config.ClassifyVirtualPath(rawPath); sc == config.VirtualNone && !filepath.IsAbs(rawPath) {
+				return sandbox.ResolvedTarget{}, ErrNoWorkspace
+			}
+		}
+		return sandbox.ResolvedTarget{}, err
+	}
+	return target, nil
+}
+
+// editTargetVirtualScope maps a sandbox TargetScope onto config.VirtualScope.
+func editTargetVirtualScope(scope sandbox.TargetScope) config.VirtualScope {
+	switch scope {
+	case sandbox.TargetArtifacts:
+		return config.VirtualArtifacts
+	case sandbox.TargetScratch:
+		return config.VirtualScratch
+	default:
+		return config.VirtualNone
+	}
+}
+
 // editDisplayPath is the path recorded in tool_runs.edited_path and shown in diffs:
-// relative for workspace/attached-root targets (undo resolves it through the jail),
-// canonical absolute for external Host Mode targets.
+// virtual @artifacts/@scratch prefixes for conversation dirs, relative for workspace/attached-root
+// targets (undo resolves them through the jail), and canonical absolute for external Host Mode targets.
 func editDisplayPath(target sandbox.ResolvedTarget) string {
+	if vScope := editTargetVirtualScope(target.Scope); vScope != config.VirtualNone {
+		return config.FormatVirtualDisplayPath(vScope, target.RelPath)
+	}
 	if !target.External {
 		return target.RelPath
 	}
@@ -129,6 +158,9 @@ func applyCreate(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 	}
 
 	newBytes := []byte(args.Replacement)
+	if len(newBytes) > maxEditableFileBytes {
+		return Output{}, fmt.Errorf("%w: %q exceeds %d-byte edit limit", ErrInvalidArgs, clean, maxEditableFileBytes)
+	}
 	if err := atomicWriteInRoot(root, clean, newBytes, 0o644); err != nil {
 		return Output{}, err
 	}
@@ -143,6 +175,7 @@ func applyCreate(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 		Raw: []byte(summary),
 		Edit: &EditMeta{
 			Path:         editDisplayPath(target),
+			Scope:        editTargetVirtualScope(target.Scope),
 			Action:       store.EditActionCreate,
 			BeforeBlobID: "", // NULL in SQLite for create (Spec 02 §5.1).
 			AfterBlobID:  afterID,
@@ -197,6 +230,7 @@ func applyModify(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 		Raw: []byte(summary),
 		Edit: &EditMeta{
 			Path:         editDisplayPath(target),
+			Scope:        editTargetVirtualScope(target.Scope),
 			Action:       store.EditActionModify,
 			BeforeBlobID: beforeID,
 			AfterBlobID:  afterID,
@@ -354,6 +388,7 @@ func applyDelete(ctx context.Context, root *os.Root, blobs BlobStore, args editF
 		Raw: []byte(summary),
 		Edit: &EditMeta{
 			Path:         editDisplayPath(target),
+			Scope:        editTargetVirtualScope(target.Scope),
 			Action:       store.EditActionDelete,
 			BeforeBlobID: beforeID,
 			AfterBlobID:  "", // NULL in SQLite for delete (Spec 02 §5.1).
@@ -392,6 +427,19 @@ func UndoEdit(ctx context.Context, jail *sandbox.WorkspaceJail, blobs BlobStore,
 
 // undoTargetRoot resolves a recorded edit path back onto a confined *os.Root.
 func undoTargetRoot(jail *sandbox.WorkspaceJail, editedPath string) (*os.Root, string, string, error) {
+	if vScope, _, vErr := config.ClassifyVirtualPath(editedPath); vErr != nil {
+		return nil, "", "", vErr
+	} else if vScope != config.VirtualNone {
+		target, err := jail.Resolve(editedPath, true)
+		if err != nil {
+			return nil, "", "", err
+		}
+		clean, err := sandbox.VerifyNoSymlinkComponents(target.Root, target.RelPath, true)
+		if err != nil {
+			return nil, "", "", err
+		}
+		return target.Root, clean, config.FormatVirtualDisplayPath(vScope, clean), nil
+	}
 	if filepath.IsAbs(editedPath) {
 		root, parentCanon, rel, err := sandbox.OpenExternalTargetRoot(editedPath, true)
 		if err != nil {
@@ -420,7 +468,11 @@ func validateUndoPreconditions(jail *sandbox.WorkspaceJail, run store.ToolRun) (
 	if run.Status != store.ToolRunSucceeded || run.UndoneAt != nil || run.EditedPath == nil || run.EditAction == nil {
 		return "", "", fmt.Errorf("%w: tool run is not an active succeeded edit", ErrUndoInvalid)
 	}
-	if jail == nil || jail.WorkspaceRoot() == nil {
+	if jail == nil {
+		return "", "", ErrNoWorkspace
+	}
+	vScope, _, _ := config.ClassifyVirtualPath(*run.EditedPath)
+	if vScope == config.VirtualNone && jail.WorkspaceRoot() == nil {
 		return "", "", ErrNoWorkspace
 	}
 	return *run.EditedPath, *run.EditAction, nil

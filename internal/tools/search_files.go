@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 )
 
@@ -40,32 +41,23 @@ func executeSearchFiles(ctx context.Context, env ExecEnv, rawArgs json.RawMessag
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return Output{}, err
 	}
-	if env.Jail == nil || env.Jail.WorkspaceRoot() == nil {
+	if env.Jail == nil {
 		return Output{}, ErrNoWorkspace
 	}
 
-	mode, err := resolveSearchMode(args)
-	if err != nil {
-		return Output{}, err
-	}
-	if err := validateFileGlob(args.Glob); err != nil {
-		return Output{}, err
-	}
-	re, err := compileOptionalSearchPattern(args)
+	mode, re, maxMatches, err := prepareSearchParams(args)
 	if err != nil {
 		return Output{}, err
 	}
 	filesOnly := mode == "files"
-	maxMatches := resolveMaxSearchResults(args.MaxResults, filesOnly)
 
-	target, err := env.Jail.Resolve(args.Path, false)
+	target, err := resolveSearchTarget(env.Jail, args.Path)
 	if err != nil {
 		return Output{}, err
 	}
-	root := target.Root
 	state := &searchState{
-		root:       root,
-		gi:         LoadGitignore(root),
+		root:       target.Root,
+		gi:         LoadGitignore(target.Root),
 		re:         re,
 		fileGlob:   strings.TrimPrefix(args.Glob, "./"),
 		filesOnly:  filesOnly,
@@ -75,8 +67,40 @@ func executeSearchFiles(ctx context.Context, env ExecEnv, rawArgs json.RawMessag
 	if err := state.runFromPath(ctx, target.RelPath); err != nil {
 		return Output{}, err
 	}
+	return formatSearchOutput(state, filesOnly), nil
+}
+
+func prepareSearchParams(args searchFilesArgs) (string, *regexp.Regexp, int, error) {
+	mode, err := resolveSearchMode(args)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	if err := validateFileGlob(args.Glob); err != nil {
+		return "", nil, 0, err
+	}
+	re, err := compileOptionalSearchPattern(args)
+	if err != nil {
+		return "", nil, 0, err
+	}
+	return mode, re, resolveMaxSearchResults(args.MaxResults, mode == "files"), nil
+}
+
+func resolveSearchTarget(jail *sandbox.WorkspaceJail, rawPath string) (sandbox.ResolvedTarget, error) {
+	target, err := jail.Resolve(rawPath, false)
+	if err != nil {
+		if jail.WorkspaceRoot() == nil && errors.Is(err, sandbox.ErrPathEscaped) {
+			if sc, _, _ := config.ClassifyVirtualPath(rawPath); sc == config.VirtualNone && !strings.HasPrefix(rawPath, "/") {
+				return sandbox.ResolvedTarget{}, ErrNoWorkspace
+			}
+		}
+		return sandbox.ResolvedTarget{}, err
+	}
+	return target, nil
+}
+
+func formatSearchOutput(state *searchState, filesOnly bool) Output {
 	if state.matches == 0 {
-		return Output{Raw: []byte("No matches found.\n")}, nil
+		return Output{Raw: []byte("No matches found.\n")}
 	}
 	if state.truncated {
 		unit := "matches"
@@ -85,7 +109,7 @@ func executeSearchFiles(ctx context.Context, env ExecEnv, rawArgs json.RawMessag
 		}
 		fmt.Fprintf(&state.out, "\n... [truncated at %d %s / %d bytes] ...\n", state.matches, unit, state.out.Len())
 	}
-	return Output{Raw: []byte(state.out.String())}, nil
+	return Output{Raw: []byte(state.out.String())}
 }
 
 func resolveSearchMode(args searchFilesArgs) (string, error) {
@@ -176,10 +200,22 @@ type searchState struct {
 }
 
 func searchDisplayRoot(target sandbox.ResolvedTarget) string {
-	if target.External {
-		return target.Canonical
+	switch target.Scope {
+	case sandbox.TargetArtifacts:
+		return config.VirtualArtifacts.Prefix()
+	case sandbox.TargetScratch:
+		return config.VirtualScratch.Prefix()
+	case sandbox.TargetWorkspace, sandbox.TargetExtraRoot, sandbox.TargetExternal:
+		if target.External {
+			return target.Canonical
+		}
+		return ""
+	default:
+		if target.External {
+			return target.Canonical
+		}
+		return ""
 	}
-	return ""
 }
 
 func (s *searchState) displayPath(relPath string) string {

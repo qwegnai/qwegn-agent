@@ -5,6 +5,7 @@
 
 import { capPreviewText, createCopyIconButton, formatBytes, formatDuration, h, isValidSha256, shortSha } from "../dom.js";
 import { announce, requestCloseDialog } from "../platform.js";
+import { buildUnifiedDiffEl } from "./artifacts/diff-view.js";
 import { createDiffStatEl } from "./diff-stats.js";
 import { jumpToFilteredWarning } from "./warning-review.js";
 
@@ -26,66 +27,6 @@ function summarizeToolTarget(run) {
   if (!args || typeof args !== "object") return "";
   const str = String(args.path || args.url || args.dest_path || args.command || args.query || args.question || args.title || args.server_name || args.subagent_id || args.action || args.pattern || "").replace(/\s+/g, " ").trim();
   return str.length > 72 ? `${str.slice(0, 72)}…` : str;
-}
-
-function buildUnifiedDiffEl(diffText, editedPath) {
-  const scrollEl = h("div", {
-    className: "agent-diff-scroll mono",
-    role: "region",
-    tabindex: "0",
-    "aria-label": `Unified diff for ${editedPath || "file"}`,
-  });
-
-  let oldLine = 0;
-  let newLine = 0;
-  for (const rawLine of String(diffText || "").split("\n")) {
-    let kind = "ctx";
-    let prefix = " ";
-    let oldNum = "";
-    let newNum = "";
-    let content = rawLine;
-
-    if (rawLine.startsWith("@@")) {
-      kind = "hunk";
-      prefix = "@@";
-      const match = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(rawLine);
-      if (match) {
-        oldLine = Number(match[1]);
-        newLine = Number(match[2]);
-      }
-      content = rawLine.slice(2).trimStart();
-    } else if (rawLine.startsWith("+++") || rawLine.startsWith("---")) {
-      kind = "meta";
-      prefix = rawLine.slice(0, 3);
-      content = rawLine.slice(3);
-    } else if (rawLine.startsWith("+")) {
-      kind = "add";
-      prefix = "+";
-      newNum = newLine > 0 ? String(newLine++) : "";
-      content = rawLine.slice(1);
-    } else if (rawLine.startsWith("-")) {
-      kind = "del";
-      prefix = "-";
-      oldNum = oldLine > 0 ? String(oldLine++) : "";
-      content = rawLine.slice(1);
-    } else {
-      if (oldLine > 0) oldNum = String(oldLine++);
-      if (newLine > 0) newNum = String(newLine++);
-      content = rawLine.startsWith(" ") ? rawLine.slice(1) : rawLine;
-    }
-
-    scrollEl.appendChild(
-      h(
-        "div",
-        { className: `agent-diff-line is-${kind}` },
-        h("span", { className: "agent-diff-num", text: oldNum }),
-        h("span", { className: "agent-diff-num", text: newNum }),
-        h("span", { className: "agent-diff-prefix", text: prefix }),
-        h("span", { className: "agent-diff-text", text: content })
-      )
-    );
-  }
-  return scrollEl;
 }
 
 export function createToolDialogs(rootEl, store, api, bridge) {
@@ -424,6 +365,9 @@ export function renderToolCard(run, opts) {
         },
       })
     );
+  }
+  if (run.tool_name === "edit_file" && run.edited_path && (run.edited_path.startsWith("@artifacts/") || run.edited_path.startsWith("@scratch/"))) {
+    actions.push(h("button", { type: "button", className: "btn btn-sm", dataset: { artifactRef: run.edited_path }, text: "Open" }));
   }
   if (run.status === "running" && opts.onStop) actions.push(h("button", { type: "button", className: "btn btn-sm btn-danger", title: "Stop this command and the agent turn", text: "Stop", on: { click: () => opts.onStop(run) } }));
   const copyPayload = run.diff_unified || rawOutput || (run.args && Object.keys(run.args).length > 0 ? JSON.stringify(run.args, null, 2) : "");
