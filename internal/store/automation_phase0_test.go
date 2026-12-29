@@ -17,8 +17,8 @@ func TestPhase0BudgetsRoundTripAndRequeue(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	if ver, err := st.QuickCheck(t.Context()); err != nil || ver != 13 {
-		t.Fatalf("QuickCheck = (%d, %v), want 13", ver, err)
+	if ver, err := st.QuickCheck(t.Context()); err != nil || ver != 14 {
+		t.Fatalf("QuickCheck = (%d, %v), want 14", ver, err)
 	}
 
 	created, err := st.CreateAutomation(t.Context(), store.Automation{

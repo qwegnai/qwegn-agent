@@ -364,6 +364,7 @@ func (s *Store) applyPendingMigrationsTx(ctx context.Context, tx *sql.Tx, versio
 		{10, applySchemaV11Tx},
 		{11, applySchemaV12Tx},
 		{12, applySchemaV13Tx},
+		{13, applySchemaV14Tx},
 	}
 	for _, st := range steps {
 		if version == st.from {
@@ -771,11 +772,11 @@ func applySchemaV12Tx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// schemaV13AutomationsDDL rebuilds automations with the widened notify_policy
+// schemaV14AutomationsDDL rebuilds automations with the widened notify_policy
 // CHECK (always|on_error|on_change|silent|never — the tool already advertised
 // on_change/silent while the DB rejected them) and the budget columns
 // (max_steps, max_tokens_in, max_tokens_out, max_attempts).
-const schemaV13AutomationsDDL = `
+const schemaV14AutomationsDDL = `
 CREATE TABLE automations_new (
   id                       TEXT PRIMARY KEY,
   name                     TEXT NOT NULL,
@@ -864,7 +865,7 @@ func columnExists(ctx context.Context, tx *sql.Tx, table, column string) (bool, 
 	return false, rows.Err()
 }
 
-func applySchemaV13Tx(ctx context.Context, tx *sql.Tx) error {
+func applySchemaV14Tx(ctx context.Context, tx *sql.Tx) error {
 	// Partial legacy test databases may omit intermediate tables (see
 	// applySchemaV11Tx's sqlite_master guard), so the rebuild is skipped
 	// when the tables it rebuilds are absent.
@@ -872,41 +873,41 @@ func applySchemaV13Tx(ctx context.Context, tx *sql.Tx) error {
 	if err := tx.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('automations','automation_runs')",
 	).Scan(&autoTables); err != nil {
-		return fmt.Errorf("store: inspect automation tables before v13 migration: %w", err)
+		return fmt.Errorf("store: inspect automation tables before v14 migration: %w", err)
 	}
 	if autoTables < 2 {
-		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 13"); err != nil {
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 14"); err != nil {
 			return fmt.Errorf("store: set user_version: %w", err)
 		}
 		return nil
 	}
 	// Legacy migration tests downgrade only user_version (not the physical
-	// schema), so re-applying v13 must be a no-op when the columns exist.
+	// schema), so re-applying v14 must be a no-op when the columns exist.
 	hasBudgets, err := columnExists(ctx, tx, "automations", "max_steps")
 	if err != nil {
 		return err
 	}
 	if hasBudgets {
-		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 13"); err != nil {
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 14"); err != nil {
 			return fmt.Errorf("store: set user_version: %w", err)
 		}
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, schemaV13AutomationsDDL); err != nil {
-		return fmt.Errorf("store: apply v13 schema: %w", err)
+	if _, err := tx.ExecContext(ctx, schemaV14AutomationsDDL); err != nil {
+		return fmt.Errorf("store: apply v14 schema: %w", err)
 	}
 	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {
-		return fmt.Errorf("store: v13 foreign key check: %w", err)
+		return fmt.Errorf("store: v14 foreign key check: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	if rows.Next() {
-		return errors.New("store: v13 migration produced foreign key violations")
+		return errors.New("store: v14 migration produced foreign key violations")
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("store: v13 foreign key check: %w", err)
+		return fmt.Errorf("store: v14 foreign key check: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 13"); err != nil {
+	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 14"); err != nil {
 		return fmt.Errorf("store: set user_version: %w", err)
 	}
 	return nil

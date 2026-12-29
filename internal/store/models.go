@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 13
+const CurrentSchemaVersion = 14
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
