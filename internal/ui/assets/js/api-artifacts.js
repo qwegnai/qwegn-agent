@@ -3,12 +3,14 @@
  */
 
 export function createArtifactsApiMethods(requestJson, urlFor) {
+  const enc = (v) => encodeURIComponent(String(v || ""));
+
   function listArtifacts(sessionId) {
-    return requestJson(`/sessions/${encodeURIComponent(sessionId)}/artifacts`);
+    return requestJson("GET", `/v1/agent/sessions/${enc(sessionId)}/artifacts`, undefined, { sessionId });
   }
 
   function listScratchFiles(sessionId) {
-    return requestJson(`/sessions/${encodeURIComponent(sessionId)}/scratch`);
+    return requestJson("GET", `/v1/agent/sessions/${enc(sessionId)}/scratch`, undefined, { sessionId });
   }
 
   function artifactContentUrl(sessionId, artifactId, opts = {}) {
@@ -17,7 +19,7 @@ export function createArtifactsApiMethods(requestJson, urlFor) {
     if (opts.download) qs.set("download", "1");
     if (opts.version) qs.set("v", String(opts.version));
     const tail = qs.toString() ? `?${qs.toString()}` : "";
-    return urlFor(`/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/content${tail}`);
+    return urlFor(`/v1/agent/sessions/${enc(sessionId)}/artifacts/${enc(artifactId)}/content${tail}`);
   }
 
   function scratchContentUrl(sessionId, relPath, opts = {}) {
@@ -25,7 +27,7 @@ export function createArtifactsApiMethods(requestJson, urlFor) {
     if (opts.raw) qs.set("raw", "1");
     if (opts.download) qs.set("download", "1");
     if (opts.version) qs.set("v", String(opts.version));
-    return urlFor(`/sessions/${encodeURIComponent(sessionId)}/scratch/content?${qs.toString()}`);
+    return urlFor(`/v1/agent/sessions/${enc(sessionId)}/scratch/content?${qs.toString()}`);
   }
 
   async function fetchTextSlice(fullUrl, offset = 0, limit = 1048576, signal = null) {
@@ -55,27 +57,25 @@ export function createArtifactsApiMethods(requestJson, urlFor) {
   }
 
   function fetchArtifactDiff(sessionId, artifactId, againstWorkspace = "") {
-    const qs = againstWorkspace ? `?against_workspace=${encodeURIComponent(againstWorkspace)}` : "";
-    return requestJson(`/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/diff${qs}`);
+    const qs = againstWorkspace ? `?against_workspace=${enc(againstWorkspace)}` : "";
+    return requestJson("GET", `/v1/agent/sessions/${enc(sessionId)}/artifacts/${enc(artifactId)}/diff${qs}`, undefined, { sessionId });
   }
 
   function promoteArtifact(sessionId, artifactId, destPath, overwrite = false) {
-    return requestJson(`/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/promote`, {
-      method: "POST",
-      body: { dest_path: destPath, overwrite: Boolean(overwrite) },
-    });
+    return requestJson(
+      "POST",
+      `/v1/agent/sessions/${enc(sessionId)}/artifacts/${enc(artifactId)}/promote`,
+      { dest_path: destPath, overwrite: Boolean(overwrite) },
+      { sessionId }
+    );
   }
 
   function deleteArtifact(sessionId, artifactId) {
-    return requestJson(`/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}`, {
-      method: "DELETE",
-    });
+    return requestJson("DELETE", `/v1/agent/sessions/${enc(sessionId)}/artifacts/${enc(artifactId)}`, undefined, { sessionId });
   }
 
   function deleteScratchFile(sessionId, relPath) {
-    return requestJson(`/sessions/${encodeURIComponent(sessionId)}/scratch?path=${encodeURIComponent(relPath)}`, {
-      method: "DELETE",
-    });
+    return requestJson("DELETE", `/v1/agent/sessions/${enc(sessionId)}/scratch?path=${enc(relPath)}`, undefined, { sessionId });
   }
 
   return {

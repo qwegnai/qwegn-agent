@@ -387,3 +387,29 @@ func TestAssistantActionsGatedAndAligned(t *testing.T) {
 		}
 	}
 }
+
+func TestArtifactsApiUsesVersionedPrefixAndMethodFirstRequestJson(t *testing.T) {
+	t.Parallel()
+
+	raw, err := fs.ReadFile(ui.Assets(), "js/api-artifacts.js")
+	if err != nil {
+		t.Fatalf("read js/api-artifacts.js: %v", err)
+	}
+	text := string(raw)
+
+	for _, forbidden := range []string{"`/sessions/", "requestJson(`"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("js/api-artifacts.js must not contain %q", forbidden)
+		}
+	}
+	for _, want := range []string{
+		`requestJson("GET", ` + "`/v1/agent/sessions/",
+		`requestJson("DELETE", ` + "`/v1/agent/sessions/",
+		`urlFor(` + "`/v1/agent/sessions/",
+		`"POST",` + "\n      `/v1/agent/sessions/",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("js/api-artifacts.js missing %q", want)
+		}
+	}
+}
