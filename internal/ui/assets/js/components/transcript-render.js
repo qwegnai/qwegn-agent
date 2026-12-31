@@ -7,6 +7,7 @@ import { createCopyIconButton, formatDuration, h, iconSvg, isValidSha256, replac
 import { announce, safeSetRenderedHtml } from "../platform.js";
 import { computeTurnDurationsByMsgId, findFinalAssistantMsgIds } from "../store-live.js";
 import { isApprovalPending } from "./approval-dock.js";
+import { buildKnownArtifactRefMap, preprocessArtifactMarkdownLinks, rewriteArtifactLinksInDom } from "./artifacts/artifact-links.js";
 import { confirmOverwriteDialog, openMediaLightbox } from "./media-lightbox.js";
 import { isCompactReadTool, renderToolBurstGroup, renderToolCard } from "./tool-card.js";
 
@@ -71,12 +72,16 @@ export function patchUndoBusyGuardsDOM(historyHostEl, state) {
   }
 }
 
-export function renderMarkdownInto(el, text, bridge, streaming) {
+export function renderMarkdownInto(el, text, bridge, streaming, knownRefMap = null) {
   if (typeof bridge?.renderMarkdown === "function") {
-    safeSetRenderedHtml(el, bridge.renderMarkdown(text || "", { streaming: Boolean(streaming) }));
-    return;
+    const prepared = preprocessArtifactMarkdownLinks(text || "");
+    safeSetRenderedHtml(el, bridge.renderMarkdown(prepared, { streaming: Boolean(streaming) }));
+  } else {
+    el.textContent = text || "";
   }
-  el.textContent = text || "";
+  if (!streaming || (knownRefMap && knownRefMap.size > 0)) {
+    rewriteArtifactLinksInDom(el, knownRefMap);
+  }
 }
 
 function findToolRunForPart(msg, part, toolRunsById) {
@@ -156,7 +161,7 @@ function renderMessagePart(msg, part, state, deps, mountedRunIds, mountedApprova
       return h("div", null, chipsNode, textNode);
     }
     const mdEl = h("div", { className: "agent-msg-text probe-markdown" });
-    renderMarkdownInto(mdEl, part.text_body || "", deps.bridge, false);
+    renderMarkdownInto(mdEl, part.text_body || "", deps.bridge, false, buildKnownArtifactRefMap(state));
     return mdEl;
   }
   if (kind === "reasoning") {

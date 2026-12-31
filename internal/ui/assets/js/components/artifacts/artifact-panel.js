@@ -248,15 +248,11 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
 
   function selectKey(key) {
     const state = store.getState();
+    const sameKey = state.activeArtifactKey === key;
+    const item = [...Array.from(state.artifactsById.values()).map((a) => ({ key: `artifact:${a.id}`, ...a })), ...state.scratchFiles.map((f) => ({ key: `scratch:${f.rel_path}`, ...f }))].find((x) => x.key === key) || null;
+    if (item) { viewMode = defaultModeForKind(item.kind); htmlPreviewAllowed = false; loadedKey = ""; }
     store.setActiveArtifactKey(key);
-    const item = getActiveItem(store.getState());
-    if (item) {
-      viewMode = defaultModeForKind(item.kind);
-      htmlPreviewAllowed = false;
-      loadedKey = "";
-      loadAndRenderActive(store.getState());
-    }
-    renderList(state);
+    if (sameKey && item) loadAndRenderActive(store.getState());
   }
 
   function renderList(state) {
@@ -306,7 +302,9 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
       return;
     }
     activeTitleEl.textContent = item.title || item.rel_path;
+    activeTitleEl.title = activeTitleEl.textContent;
     activeMetaEl.textContent = `${item.ref}${item.version > 1 ? ` · v${item.version}` : ""}`;
+    activeMetaEl.title = activeMetaEl.textContent;
 
     const modeBtn = (mode, label) => h("button", {
       type: "button",
@@ -457,7 +455,7 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
       loadedKey = "";
       listFilter = "";
       searchInput.value = "";
-      if (isOpen && lastSessionId) refreshLists(false);
+      if (lastSessionId && (isOpen || (state.artifactCount || 0) > 0)) refreshLists(false);
     }
     if (reason === "artifacts-panel" && isOpen) {
       refreshLists(false);

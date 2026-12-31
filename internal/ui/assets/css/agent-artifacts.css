@@ -220,10 +220,11 @@
 
 .agent-art-title-wrap {
   min-inline-size: 0;
-  flex: 1 1 120px;
+  overflow: hidden;
+  flex: 1 1 140px;
   display: flex;
-  align-items: baseline;
-  gap: 6px;
+  flex-direction: column;
+  gap: 1px;
 }
 .agent-art-active-title {
   font-size: 12.5px;
@@ -236,6 +237,9 @@
   font-size: 11px;
   color: var(--agent-ink-muted, #8b94a5);
   white-space: nowrap;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .agent-art-modes,
@@ -298,6 +302,29 @@
   cursor: pointer;
 }
 .agent-artifact-link:hover { background: rgba(103, 200, 255, 0.22); }
+.agent-artifact-link.is-code {
+  padding: 1px 5px;
+  border: 1px solid rgba(103, 200, 255, 0.3);
+  text-decoration: none;
+}
+.agent-artifact-link.is-code:hover { border-color: rgba(103, 200, 255, 0.55); }
+.agent-pill-artifact-link {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  min-block-size: 0;
+  color: var(--accent, #67c8ff);
+  text-align: start;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: rgba(103, 200, 255, 0.45);
+  text-underline-offset: 2px;
+}
+.agent-pill-artifact-link:hover {
+  color: var(--ink, #f5f7fa);
+  text-decoration-color: var(--accent, #67c8ff);
+}
 
 /* Code viewer */
 .agent-code-tools { display: flex; align-items: center; gap: 6px; margin-block-end: 8px; }

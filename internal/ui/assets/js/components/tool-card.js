@@ -411,7 +411,13 @@ export function renderToolCard(run, opts) {
   if (run.tool_name === "run_shell") bodyNodes.push(h("p", { className: "agent-tool-note", text: "Shell filesystem changes cannot be undone automatically." }));
 
   const leftNodes = [h("span", { className: `agent-pill-glyph is-${status}`, "aria-hidden": "true", text: meta.glyph }), h("code", { className: "agent-pill-name mono", text: run.tool_name || "tool" })];
-  if (targetSummary) leftNodes.push(h("span", { className: "agent-pill-preview mono", text: targetSummary }));
+  if (targetSummary) {
+    if (targetSummary.startsWith("@artifacts/") || targetSummary.startsWith("@scratch/")) {
+      leftNodes.push(h("button", { type: "button", className: "agent-pill-preview mono agent-pill-artifact-link", dataset: { artifactRef: targetSummary }, title: `Open ${targetSummary} in Artifacts panel`, text: targetSummary, on: { click: (ev) => ev.preventDefault() } }));
+    } else {
+      leftNodes.push(h("span", { className: "agent-pill-preview mono", text: targetSummary }));
+    }
+  }
   const rightNodes = [];
   if (hasFiltered) rightNodes.push(h("span", { className: "agent-filtered-cue", text: "Filtered" }));
   if (run.tool_name === "edit_file" && run.diff_unified) rightNodes.push(createDiffStatEl(run.diff_unified));

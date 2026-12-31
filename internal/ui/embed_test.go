@@ -413,3 +413,23 @@ func TestArtifactsApiUsesVersionedPrefixAndMethodFirstRequestJson(t *testing.T) 
 		}
 	}
 }
+
+func TestArtifactLinksPreprocessorAndRewriterContracts(t *testing.T) {
+	t.Parallel()
+
+	raw, err := fs.ReadFile(ui.Assets(), "js/components/artifacts/artifact-links.js")
+	if err != nil {
+		t.Fatalf("read artifact-links.js: %v", err)
+	}
+	text := string(raw)
+	for _, want := range []string{
+		"export function preprocessArtifactMarkdownLinks(",
+		"export function buildKnownArtifactRefMap(",
+		"export function rewriteArtifactLinksInDom(",
+		"#qwg-artifact=",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("artifact-links.js missing %q", want)
+		}
+	}
+}

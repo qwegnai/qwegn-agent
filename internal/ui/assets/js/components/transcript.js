@@ -7,6 +7,7 @@
 import { formatBytes, h, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
 import { renderApprovalCard } from "./approval-card.js";
+import { buildKnownArtifactRefMap, rewriteArtifactLinksInDom } from "./artifacts/artifact-links.js";
 import { createComposerDock, isApprovalPending } from "./approval-dock.js";
 import { submitComposerOrQueue } from "./composer-actions.js";
 import { createComposerDraftStore, DEFAULT_COMPOSER_PLACEHOLDER } from "./composer-drafts.js";
@@ -431,6 +432,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
 
   return {
     update(state, reason) {
+      if (reason === "artifacts") { rewriteArtifactLinksInDom(historyHostEl, buildKnownArtifactRefMap(state)); return; }
       if (reason === "dashboard") { updateVisionWarning(state); return; }
       if (reason === "delta") { if (!rafId) rafId = window.requestAnimationFrame(() => { rafId = 0; patchLiveTurnInPlace(store.getState()); }); return; }
       if (reason === "tool-output") { if (!toolOutputRafId) toolOutputRafId = window.requestAnimationFrame(() => { toolOutputRafId = 0; patchLiveToolOutputsInPlace(store.getState()); }); return; }
