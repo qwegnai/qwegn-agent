@@ -39,8 +39,7 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
   let wrapped = false;
   let splitDiff = true;
   let htmlPreviewAllowed = false;
-  let loadedKey = "";
-  let loadedVersion = "";
+  let loadedKey = "", loadedVersion = "", loadingKey = "", loadingVersion = "";
   let loadedText = "";
   let loadedMeta = { totalBytes: 0, nextOffset: 0, hasMore: false, redacted: false };
   let activeCodeHandle = null;
@@ -194,6 +193,7 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
       if (store.getState().activeSessionId !== sid) return;
       store.setArtifactsList(artRes?.artifacts || [], Boolean(artRes?.truncated));
       store.setScratchFiles(scRes?.files || [], Boolean(scRes?.truncated));
+      listLoading = false;
       resolvePendingJumpRef(store.getState());
     } catch (err) {
       if (showErrors) bridge?.showToast?.(err?.message || "Could not load conversation artifacts.", true);
@@ -204,31 +204,22 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
 
   function resolvePendingJumpRef(state) {
     const ref = state.artifactJumpRef;
-    if (!ref) return;
+    if (!ref) return false;
     if (ref.startsWith("@artifacts/")) {
       const rel = ref.slice("@artifacts/".length);
       for (const a of state.artifactsById.values()) {
-        if (a.rel_path === rel || a.ref === ref) {
-          store.clearArtifactJumpRef();
-          selectKey(`artifact:${a.id}`);
-          return;
-        }
+        if (a.rel_path === rel || a.ref === ref) { store.clearArtifactJumpRef(); selectKey(`artifact:${a.id}`); return true; }
       }
-      if (!listLoading) {
-        store.clearArtifactJumpRef();
-        bridge?.showToast?.(`Artifact not found: ${ref}`, true);
-      }
-    } else if (ref.startsWith("@scratch/")) {
+      if (!listLoading) { store.clearArtifactJumpRef(); bridge?.showToast?.(`Artifact not found: ${ref}`, true); }
+      return false;
+    }
+    if (ref.startsWith("@scratch/")) {
       const rel = ref.slice("@scratch/".length);
       const found = state.scratchFiles.find((f) => f.rel_path === rel || f.ref === ref);
-      if (found) {
-        store.clearArtifactJumpRef();
-        selectKey(`scratch:${found.rel_path}`);
-      } else if (!listLoading) {
-        store.clearArtifactJumpRef();
-        bridge?.showToast?.(`Scratch file not found: ${ref}`, true);
-      }
+      if (found) { store.clearArtifactJumpRef(); selectKey(`scratch:${found.rel_path}`); return true; }
+      if (!listLoading) { store.clearArtifactJumpRef(); bridge?.showToast?.(`Scratch file not found: ${ref}`, true); }
     }
+    return false;
   }
 
   function getItems(state) {
@@ -250,12 +241,11 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
 
   function selectKey(key) {
     const state = store.getState();
-    const sameKey = state.activeArtifactKey === key;
     const item = [...Array.from(state.artifactsById.values()).map((a) => ({ key: `artifact:${a.id}`, ...a })), ...state.scratchFiles.map((f) => ({ key: `scratch:${f.rel_path}`, ...f }))].find((x) => x.key === key) || null;
-    if (item) { viewMode = defaultModeForKind(item.kind); htmlPreviewAllowed = false; loadedKey = ""; }
+    if (item) { viewMode = defaultModeForKind(item.kind); htmlPreviewAllowed = false; }
+    loadedKey = ""; loadingKey = ""; loadingVersion = "";
     setListOpen(false);
     store.setActiveArtifactKey(key);
-    if (sameKey && item) loadAndRenderActive(store.getState());
   }
 
   function renderList(state) {
@@ -367,9 +357,11 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
     renderToolbar(state, item);
     activeCodeHandle = null;
     if (!item) {
-      replaceContent(stageEl, h("div", { className: "agent-art-state", text: "Select a file from the list to preview it." }));
+      loadingKey = ""; loadingVersion = "";
+      replaceContent(stageEl, h("div", { className: "agent-art-state", text: state.artifactJumpRef ? "Loading file..." : "Select a file from the list to preview it." }));
       return;
     }
+    const versionKey = `${item.sha256 || item.updated_at || ""}`;
     const sid = state.activeSessionId;
     const rawUrl = item.scope === "artifact"
       ? api.artifactContentUrl(sid, item.id, { raw: true, version: item.sha256 || item.updated_at })
@@ -380,26 +372,33 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
 
     try {
       if (viewMode === "diff") {
+        loadingKey = item.key; loadingVersion = versionKey;
         replaceContent(stageEl, h("div", { className: "agent-art-state", text: "Loading diff..." }));
         const diff = await api.fetchArtifactDiff(sid, item.id);
+        loadedKey = item.key; loadedVersion = versionKey; loadingKey = ""; loadingVersion = "";
         replaceContent(stageEl, buildDiffViewEl(diff.unified_diff || "", item.ref, { split: splitDiff }));
         return;
       }
       if (item.kind === "binary") {
+        loadedKey = item.key; loadedVersion = versionKey; loadingKey = ""; loadingVersion = "";
         replaceContent(stageEl, renderBinaryMetaCard({ name: item.rel_path.split("/").pop(), mime: item.mime, sizeBytes: item.size_bytes, sha256: item.sha256, updatedAt: formatCompactAge(item.updated_at), downloadUrl: dlUrl }));
         return;
       }
       if (viewMode === "preview" && (item.kind === "svg" || item.kind === "image")) {
+        loadedKey = item.key; loadedVersion = versionKey; loadingKey = ""; loadingVersion = "";
         replaceContent(stageEl, renderSvgOrImageViewer({ url: rawUrl, mime: item.mime, name: item.title || item.rel_path, isSvg: item.kind === "svg", rootEl }));
         return;
       }
       if (item.kind === "media") {
+        loadedKey = item.key; loadedVersion = versionKey; loadingKey = ""; loadingVersion = "";
         replaceContent(stageEl, renderMediaPlayer({ url: rawUrl, mime: item.mime, name: item.title || item.rel_path }));
         return;
       }
 
+      loadingKey = item.key; loadingVersion = versionKey;
       replaceContent(stageEl, h("div", { className: "agent-art-state", text: `Loading ${item.title || item.rel_path}...` }));
       await ensureTextLoaded(sid, item, false);
+      loadingKey = ""; loadingVersion = "";
       if (item.kind === "markdown" && viewMode === "preview") {
         const mdEl = h("div", { className: "agent-msg-text probe-markdown" });
         if (typeof bridge?.renderMarkdown === "function") safeSetRenderedHtml(mdEl, bridge.renderMarkdown(loadedText, { streaming: false }));
@@ -441,6 +440,7 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
       replaceContent(stageEl, extra, activeCodeHandle.el);
     } catch (err) {
       if (err?.name === "AbortError") return;
+      loadingKey = ""; loadingVersion = "";
       replaceContent(stageEl, h("div", { className: "agent-art-state is-error", role: "alert", text: err?.message || "Failed to load file preview." }));
     }
   }
@@ -454,7 +454,7 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
     }
     if (state.activeSessionId !== lastSessionId) {
       lastSessionId = state.activeSessionId || "";
-      loadedKey = "";
+      loadedKey = ""; loadingKey = ""; loadingVersion = "";
       listFilter = "";
       searchInput.value = "";
       if (lastSessionId && (isOpen || (state.artifactCount || 0) > 0)) refreshLists(false);
@@ -464,9 +464,7 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
       if (state.artifactJumpRef) setListOpen(false);
       else if (!state.activeArtifactKey) setListOpen(true);
     }
-    if (isOpen && state.artifactJumpRef) {
-      resolvePendingJumpRef(state);
-    }
+    if (isOpen && state.artifactJumpRef && resolvePendingJumpRef(state)) return;
     renderList(state);
     if (isOpen) {
       const items = getItems(state);
@@ -475,7 +473,10 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
         return;
       }
       const item = getActiveItem(state);
-      if (!item || loadedKey !== item.key || loadedVersion !== `${item.sha256 || item.updated_at || ""}` || reason === "artifacts-panel") {
+      const versionKey = item ? `${item.sha256 || item.updated_at || ""}` : "";
+      const alreadyLoaded = Boolean(item && loadedKey === item.key && loadedVersion === versionKey);
+      const alreadyLoading = Boolean(item && loadingKey === item.key && loadingVersion === versionKey);
+      if (!item || (!alreadyLoaded && !alreadyLoading)) {
         loadAndRenderActive(state);
       }
     }

@@ -93,7 +93,6 @@ export function createArtifactStoreSlice(state, emit) {
       state.artifactScopeTab = state.artifactJumpRef.startsWith("@scratch/") ? "scratch" : "artifacts";
       state.artifactPanelOpen = true;
       emit("artifacts-panel");
-      emit("artifacts");
     },
     clearArtifactJumpRef() {
       state.artifactJumpRef = "";
