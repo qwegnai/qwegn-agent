@@ -372,6 +372,39 @@ func validateOneMCPHeader(cfg *ExternalMCPServerConfig, k, v string) error {
 	return nil
 }
 
+// mcpSecretLiteralRE detects literal credential-shaped values (provider token prefixes,
+// Bearer tokens, JWTs). Agent-origin MCP writes must express secrets via secret://
+// vault references instead (spec 09 §3.3).
+var mcpSecretLiteralRE = regexp.MustCompile(`(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]{16,}|(?:sk|ghp|gho|ghu|ghs|ghr|github_pat|xox[abpr]|AKIA|ASIA|AIza|glpat|npm|ya29)[A-Za-z0-9._-]{12,}|eyJ[A-Za-z0-9_-]{20,}\.)`)
+
+// ValidateExternalMCPServerForAgent applies the standard external-server validation plus
+// the agent-origin strict secret gate: env/header values that look like literal
+// credentials are rejected, keeping secret:// vault references the only accepted
+// secret form for agent-proposed server configs.
+func ValidateExternalMCPServerForAgent(cfg *ExternalMCPServerConfig) error {
+	if cfg == nil {
+		return errors.New("config: nil MCP server config")
+	}
+	normalized := *cfg
+	if err := validateExternalMCPConfig(&normalized); err != nil {
+		return err
+	}
+	for _, group := range []struct {
+		kind string
+		vals map[string]string
+	}{
+		{"env", normalized.Env},
+		{"header", normalized.Headers},
+	} {
+		for k, v := range group.vals {
+			if mcpSecretLiteralRE.MatchString(v) {
+				return fmt.Errorf("config: MCP server %q %s %q contains a literal credential; use a secret:// vault reference instead", normalized.Name, group.kind, k)
+			}
+		}
+	}
+	return nil
+}
+
 func isForbiddenMCPHeader(name string) bool {
 	switch strings.ToLower(name) {
 	case "host", "connection", "content-length", "transfer-encoding", "te", "upgrade":

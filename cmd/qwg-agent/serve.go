@@ -427,6 +427,7 @@ func buildLoopAndServer(
 		_ = autoMgr.Shutdown(shutCtx)
 		return nil, nil, nil, fmt.Errorf("http server: %w", err)
 	}
+	loopMgr.SetMCPServersHandler(srv.HandleManageMCPServersTool)
 	return srv, loopMgr, autoMgr, nil
 }
 

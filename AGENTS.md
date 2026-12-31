@@ -27,6 +27,7 @@
 ## Architecture & Dependency Boundaries
 - Keep agent settings independent in `~/.qwg/agent/settings.json` (`0o600`, ergonomic vs disk-locked split). Never couple agent knobs into `qwegine`'s `QWKnobRegistry`.
 - Keep Qwegn Vault strictly via stateless `POST /mcp` (`405`-safe on `GET`/`DELETE`) with the frozen 8-tool prefix (4 built-in Go tools + 4 curated Qwegn MCP tools) so Qwegn Radix KV prefixes never invalidate mid-session.
+- `manage_mcp_servers` and `manage_skills` are post-prefix capability tools (spec 09): interactive-root-only (never exposed to unattended runs or subagents), MCP mutations always show an exact-config ask card with literal credentials rejected in favor of `secret://` vault refs (`ValidateExternalMCPServerForAgent`), skill `promote`/global removal always card, project skill writes go through the `edit_file` jail, and the `~/.qwg` Seatbelt red-line is never weakened for them.
 - Store sessions in daemon-owned zero-CGO SQLite (`state.db`, `umask 0077`, single writer) with global `sha256` `blobs` (protected by `blobMu` across `PutBlob` and GC) rather than browser `localStorage`.
 - Pin Go `1.27` (`CGO_ENABLED=0`) and keep `go.mod` limited to the 7 allowlisted direct dependencies enforced by `./scripts/check_dag.sh` (3 automation deps — `expr`, `fsnotify`, `robfig/cron/v3` — scoped strictly to `internal/automation`).
 

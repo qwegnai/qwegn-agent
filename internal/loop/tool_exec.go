@@ -540,6 +540,19 @@ func (m *Manager) buildToolExecEnv(
 			}
 			return (*hp)(callCtx, sess.ID, sess.WorkspacePath, rawArgs)
 		},
+		ManageMCPServers: func(callCtx context.Context, rawArgs json.RawMessage) (json.RawMessage, error) {
+			if run != nil && run.unattended {
+				return nil, errors.New("manage_mcp_servers is disabled inside unattended automation runs")
+			}
+			if run != nil && run.subagentDepth > 0 {
+				return nil, errors.New("manage_mcp_servers is only available in root interactive sessions")
+			}
+			hp := m.mcpServersHandler.Load()
+			if hp == nil || *hp == nil {
+				return nil, errors.New("manage_mcp_servers handler is not configured")
+			}
+			return (*hp)(callCtx, sess.ID, sess.WorkspacePath, rawArgs)
+		},
 	}
 }
 

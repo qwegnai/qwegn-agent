@@ -114,6 +114,11 @@ feeds `unwrapMCPToolName` for classification:
   relaxed.
 * The Decision Model remains the gate for everything Full Access does not cover;
   degraded-sidecar fail-closed behavior is unchanged elsewhere.
+* Capability tools keep their Full Access parity boundary (spec 09): `manage_mcp_servers`
+  mutations stay ask-card gated under Full Access (installing a server persists
+  external code — the same tier as package publish), and `manage_skills` global
+  `promote`/`remove` stay ask-card gated; project-scoped skill writes follow the
+  normal workspace-confinement rules.
 
 ## 3. Tradeoffs
 

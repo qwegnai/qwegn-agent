@@ -190,6 +190,7 @@ type ExecEnv struct {
 	AskUser                 func(ctx context.Context, req AskUserRequest) (AskUserResponse, error)
 	DelegateTask            func(ctx context.Context, req DelegateTaskRequest) (DelegateTaskResult, error)
 	ManageAutomation        func(ctx context.Context, rawArgs json.RawMessage) (json.RawMessage, error)
+	ManageMCPServers        func(ctx context.Context, rawArgs json.RawMessage) (json.RawMessage, error)
 	RequestSecret           func(ctx context.Context, req SecretRequestPayload) (SecretRequestResult, error)
 	Redactor                *vault.SessionRedactor
 	ActorKind               string

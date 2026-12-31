@@ -716,6 +716,12 @@ func (m *Manager) appendOptionalTurnTools(
 	if m.shouldExposeManageAutomation(run, unattended) {
 		turnTools = append(turnTools, tools.ManageAutomationToolDef())
 	}
+	if m.shouldExposeManageMCPServers(run, unattended) {
+		turnTools = append(turnTools, tools.ManageMCPServersToolDef())
+	}
+	if m.shouldExposeManageSkills(run, unattended) {
+		turnTools = append(turnTools, tools.ManageSkillsToolDef())
+	}
 	if m.vault != nil {
 		includeReq := !unattended && (run == nil || run.subagentDepth == 0)
 		turnTools = append(turnTools, tools.VaultToolDefs(includeReq)...)
@@ -725,6 +731,20 @@ func (m *Manager) appendOptionalTurnTools(
 
 func (m *Manager) shouldExposeManageAutomation(run *activeRun, unattended bool) bool {
 	if unattended || m.automationHandler.Load() == nil {
+		return false
+	}
+	return run == nil || run.subagentDepth == 0 || run.forkedPrefix
+}
+
+func (m *Manager) shouldExposeManageMCPServers(run *activeRun, unattended bool) bool {
+	if unattended || m.mcpServersHandler.Load() == nil {
+		return false
+	}
+	return run == nil || run.subagentDepth == 0 || run.forkedPrefix
+}
+
+func (m *Manager) shouldExposeManageSkills(run *activeRun, unattended bool) bool {
+	if unattended {
 		return false
 	}
 	return run == nil || run.subagentDepth == 0 || run.forkedPrefix

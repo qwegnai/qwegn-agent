@@ -285,6 +285,12 @@ func evaluatePreModeReadOnly(mode config.ApprovalMode, settings config.Settings,
 	if req.ToolName == "manage_automation" {
 		return evaluateManageAutomation(mode, settings, req), true
 	}
+	if req.ToolName == "manage_mcp_servers" {
+		return evaluateManageMCPServers(mode, settings, req), true
+	}
+	if req.ToolName == "manage_skills" {
+		return evaluateManageSkills(mode, settings, req), true
+	}
 	if req.ToolName == "manage_process" {
 		if mode != config.ModeReadOnly || isManageProcessReadOnly(req.ArgsJSON) {
 			return EvalResult{

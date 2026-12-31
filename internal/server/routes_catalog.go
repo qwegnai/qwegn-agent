@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -300,5 +302,175 @@ func (s *Server) handleReconnectMCPServer(w http.ResponseWriter, r *http.Request
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server": st,
+	})
+}
+
+// handleUpsertMCPServer creates or replaces one external MCP server entry in
+// ~/.qwg/agent-mcp.json (UI path). Agent-origin writes go through
+// HandleManageMCPServersTool, which adds the strict agent secret gate.
+func (s *Server) handleUpsertMCPServer(w http.ResponseWriter, r *http.Request) {
+	if s.mcpCatalog == nil {
+		writeAPIError(w, r, http.StatusNotImplemented, "server_error", "UNSUPPORTED", "MCP server catalog unavailable.", nil)
+		return
+	}
+	var cfg config.ExternalMCPServerConfig
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &cfg) {
+		return
+	}
+	s.mcpConfigMu.Lock()
+	defer s.mcpConfigMu.Unlock()
+
+	externals, err := config.UpsertExternalMCPServer(s.mcpConfigDir, cfg)
+	if err != nil {
+		writeMCPConfigErr(w, r, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mcpMutateTimeout)
+	defer cancel()
+
+	servers := s.mcpCatalog.Reload(ctx, externals)
+	writeMCPServersResponse(w, servers, externals)
+}
+
+// HandleManageMCPServersTool executes manage_mcp_servers tool calls originating from
+// root interactive sessions. It reuses the same config validation, atomic writes, and
+// catalog reload as the HTTP handlers, and applies the agent-origin strict secret
+// gate for upserts (spec 09 §3.3). Mutating actions are ask-card gated by the
+// policy layer before this runs.
+// manageMCPServersRequest is the parsed envelope for a manage_mcp_servers tool call.
+type manageMCPServersRequest struct {
+	Action   string
+	Name     string
+	PresetID string
+	Enabled  *bool
+	Server   config.ExternalMCPServerConfig
+}
+
+func parseManageMCPServersRequest(rawArgs json.RawMessage) (manageMCPServersRequest, error) {
+	var req struct {
+		Action   string                         `json:"action"`
+		Name     string                         `json:"name"`
+		PresetID string                         `json:"preset_id"`
+		Enabled  *bool                          `json:"enabled"`
+		Server   config.ExternalMCPServerConfig `json:"server"`
+	}
+	if err := json.Unmarshal(rawArgs, &req); err != nil {
+		return manageMCPServersRequest{}, fmt.Errorf("manage_mcp_servers: invalid arguments: %w", err)
+	}
+	out := manageMCPServersRequest{
+		Action:   strings.ToLower(strings.TrimSpace(req.Action)),
+		Name:     req.Name,
+		PresetID: req.PresetID,
+		Enabled:  req.Enabled,
+		Server:   req.Server,
+	}
+	switch out.Action {
+	case "list", "get", "presets", "enable_preset", "upsert", "set_enabled", "remove", "reconnect":
+		return out, nil
+	default:
+		return manageMCPServersRequest{}, fmt.Errorf("manage_mcp_servers: unsupported action %q", req.Action)
+	}
+}
+
+// manageMCPServersQuery answers read actions (list/get/reconnect) without the config mutex.
+func (s *Server) manageMCPServersQuery(ctx context.Context, req manageMCPServersRequest, externals []config.ExternalMCPServerConfig) (json.RawMessage, error) {
+	switch req.Action {
+	case "list":
+		return json.Marshal(map[string]any{
+			"servers":     s.mcpCatalog.ServerStatuses(ctx),
+			"externals":   externals,
+			"presets":     config.CuratedMCPPresetsWithStatus(),
+			"config_path": "~/.qwg/agent-mcp.json",
+		})
+	case "get":
+		name := strings.ToLower(strings.TrimSpace(req.Name))
+		for _, ext := range externals {
+			if ext.Name == name {
+				return json.Marshal(map[string]any{"server": ext})
+			}
+		}
+		return nil, fmt.Errorf("manage_mcp_servers: server %q not found", req.Name)
+	case "reconnect":
+		st, err := s.mcpCatalog.Reconnect(ctx, strings.TrimSpace(req.Name))
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"server": st})
+	}
+	return nil, fmt.Errorf("manage_mcp_servers: action %q is not a query", req.Action)
+}
+
+// applyManageMCPServersMutation runs a mutation under mcpConfigMu with the same
+// validation and atomic writes as the HTTP handlers, plus the agent-origin
+// strict secret gate for upserts (spec 09 §3.1).
+func (s *Server) applyManageMCPServersMutation(req manageMCPServersRequest) ([]config.ExternalMCPServerConfig, error) {
+	s.mcpConfigMu.Lock()
+	defer s.mcpConfigMu.Unlock()
+	switch req.Action {
+	case "enable_preset":
+		preset, ok := config.FindCuratedMCPPreset(strings.TrimSpace(req.PresetID))
+		if !ok {
+			return nil, fmt.Errorf("manage_mcp_servers: unknown curated preset %q", req.PresetID)
+		}
+		cfg := preset.Config
+		enabled := true
+		cfg.Enabled = &enabled
+		return config.UpsertExternalMCPServer(s.mcpConfigDir, cfg)
+	case "upsert":
+		if err := config.ValidateExternalMCPServerForAgent(&req.Server); err != nil {
+			return nil, err
+		}
+		return config.UpsertExternalMCPServer(s.mcpConfigDir, req.Server)
+	case "set_enabled":
+		if req.Enabled == nil {
+			return nil, fmt.Errorf("manage_mcp_servers: enabled boolean is required for set_enabled")
+		}
+		return config.SetExternalMCPServerEnabled(s.mcpConfigDir, req.Name, *req.Enabled)
+	case "remove":
+		return config.RemoveExternalMCPServer(s.mcpConfigDir, req.Name)
+	}
+	return nil, fmt.Errorf("manage_mcp_servers: unsupported mutation %q", req.Action)
+}
+
+// HandleManageMCPServersTool executes manage_mcp_servers tool calls originating from
+// root interactive sessions. It reuses the same config validation, atomic writes, and
+// catalog reload as the HTTP handlers, and applies the agent-origin strict secret
+// gate for upserts (spec 09 §3.1). Mutating actions are ask-card gated by the
+// policy layer before this runs.
+func (s *Server) HandleManageMCPServersTool(ctx context.Context, sessionID, workspacePath string, rawArgs json.RawMessage) (json.RawMessage, error) {
+	req, err := parseManageMCPServersRequest(rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	if req.Action == "presets" {
+		return json.Marshal(map[string]any{"presets": config.CuratedMCPPresetsWithStatus()})
+	}
+	externals, loadErr := config.LoadExternalMCPConfig(s.mcpConfigDir)
+	if loadErr != nil {
+		// Unreadable config yields the empty external list, matching handleListMCPServers.
+		externals = nil
+	}
+	switch req.Action {
+	case "list", "get", "reconnect":
+		out, qErr := s.manageMCPServersQuery(ctx, req, externals)
+		if qErr != nil {
+			return nil, qErr
+		}
+		return out, nil
+	}
+	next, mutErr := s.applyManageMCPServersMutation(req)
+	if mutErr != nil {
+		return nil, mutErr
+	}
+	reloadCtx, cancel := context.WithTimeout(ctx, mcpMutateTimeout)
+	defer cancel()
+	servers := s.mcpCatalog.Reload(reloadCtx, next)
+	s.logger.Info("mcp server mutated via agent tool",
+		"session_id", sessionID, "workspace", workspacePath, "action", req.Action, "name", strings.TrimSpace(req.Name))
+	return json.Marshal(map[string]any{
+		"ok":        true,
+		"action":    req.Action,
+		"servers":   servers,
+		"externals": next,
 	})
 }

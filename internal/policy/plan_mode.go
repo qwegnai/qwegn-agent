@@ -172,6 +172,9 @@ func (e *Evaluator) evaluateReadOnlyMode(
 	if req.ToolName == "manage_automation" {
 		return evaluateManageAutomation(config.ModeReadOnly, settings, req), nil
 	}
+	if res, ok := evaluateCapabilityToolReadOnly(req.ToolName, settings, req); ok {
+		return res, nil
+	}
 	if req.ToolName == "vault_http" {
 		return evaluateVaultHTTP(config.ModeReadOnly, settings, req), nil
 	}

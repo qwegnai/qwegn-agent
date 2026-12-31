@@ -447,6 +447,7 @@ type Manager struct {
 	skills               *config.SkillCatalog
 	hub                  *EventHub
 	automationHandler    atomic.Pointer[AutomationToolHandler]
+	mcpServersHandler    atomic.Pointer[MCPServersToolHandler]
 	dataDir              string
 	agentDataDir         string
 	realHomeDir          string

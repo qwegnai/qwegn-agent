@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -360,4 +361,21 @@ func FormatSkillHeaderLine(entry SkillEntry) string {
 		desc = strings.TrimSpace(string(runes[:157])) + "..."
 	}
 	return "- " + name + ": " + desc
+}
+
+// ValidateSkillMarkdown checks a composed SKILL.md body against the discovery bounds
+// and the frontmatter contract (non-empty name and description), returning the
+// parsed pair. Used by manage_skills before any write (spec 09 §4).
+func ValidateSkillMarkdown(body string) (name, desc string, err error) {
+	if strings.TrimSpace(body) == "" {
+		return "", "", errors.New("config: skill body must not be empty")
+	}
+	if len(body) > maxSkillBodyBytes {
+		return "", "", fmt.Errorf("config: skill body exceeds %d bytes", maxSkillBodyBytes)
+	}
+	name, desc = parseSkillFrontmatter(body, "")
+	if strings.TrimSpace(name) == "" || strings.TrimSpace(desc) == "" {
+		return "", "", errors.New("config: SKILL.md requires frontmatter with name and description")
+	}
+	return name, desc, nil
 }

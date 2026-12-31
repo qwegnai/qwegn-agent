@@ -160,6 +160,8 @@ func NewRegistry(deps RegistryDeps) (*Registry, error) {
 	r.byName["delegate_task"] = newDelegateTaskTool()
 	r.byName["manage_process"] = newManageProcessTool()
 	r.byName[ManageAutomationToolName] = newManageAutomationTool()
+	r.byName[ManageMCPServersToolName] = newManageMCPServersTool()
+	r.byName[ManageSkillsToolName] = newManageSkillsTool(deps.Skills)
 	for _, wt := range buildWebTools(newWebRuntime(deps.WebHTTPClient)) {
 		r.byName[wt.Name()] = wt
 	}
