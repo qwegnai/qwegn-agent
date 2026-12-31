@@ -101,6 +101,11 @@
   inset: auto 0 0;
   border-block-end: 2px solid var(--accent, #67c8ff);
 }
+.agent-art-tab[data-list-open="true"] {
+  padding-inline: 6px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--accent-soft, rgba(103, 200, 255, 0.14));
+}
 
 .agent-art-count {
   font-size: 11px;
@@ -124,20 +129,35 @@
 }
 
 .agent-art-body {
-  display: grid;
-  grid-template-columns: minmax(156px, 34%) minmax(0, 1fr);
+  position: relative;
+  display: flex;
   flex: 1 1 auto;
   min-inline-size: 0;
   min-block-size: 0;
   overflow: hidden;
 }
 
+.agent-art-list-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  background: rgba(7, 9, 13, 0.42);
+}
+
 .agent-art-list-col {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: min(296px, calc(100% - 20px));
+  max-inline-size: 100%;
+  z-index: 5;
   display: flex;
   flex-direction: column;
   min-inline-size: 0;
   min-block-size: 0;
-  border-inline-end: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  background: var(--bg-card, #14171d);
+  border-inline-end: 1px solid var(--agent-border-control, rgba(255, 255, 255, 0.36));
+  box-shadow: 12px 0 32px rgba(0, 0, 0, 0.55);
 }
 
 .agent-art-search-wrap { padding: 8px 8px 4px; }
@@ -197,12 +217,11 @@
   text-overflow: ellipsis;
 }
 
-.agent-art-compact-select { display: none; padding: 8px 10px; border-block-end: 1px solid var(--border, rgba(255, 255, 255, 0.08)); }
-.agent-art-compact-select select { inline-size: 100%; }
-
 .agent-art-view-col {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  inline-size: 100%;
   min-inline-size: 0;
   min-block-size: 0;
   overflow: hidden;
@@ -411,12 +430,7 @@
 .agent-promote-form { display: flex; flex-direction: column; gap: 10px; margin-block-start: 10px; }
 .agent-promote-check { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 
-/* Container queries for panel width */
-@container agent-artifacts (max-width: 460px) {
-  .agent-art-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .agent-art-list-col { display: none; }
-  .agent-art-compact-select { display: block; }
-}
+/* Container query for split diff view at wider panel widths */
 @container agent-artifacts (min-width: 640px) {
   .agent-diff-wrap.is-split .agent-diff-scroll { display: none; }
   .agent-diff-wrap.is-split .agent-diff-split { display: block; }
@@ -454,6 +468,5 @@
     min-block-size: 44px;
   }
   #agent-root .agent-art-search-wrap input,
-  #agent-root .agent-code-find,
-  #agent-root .agent-art-compact-select select { font-size: 16px; }
+  #agent-root .agent-code-find { font-size: 16px; }
 }

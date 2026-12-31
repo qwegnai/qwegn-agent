@@ -46,6 +46,7 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
   let activeCodeHandle = null;
   let loadAbort = null;
   let listLoading = false;
+  let listOpen = false;
   let dragging = false;
 
   const setPanelWidth = (px) => {
@@ -57,21 +58,12 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
   };
 
   const backdropEl = h("div", { className: "agent-artifact-backdrop", "aria-hidden": "true", on: { click: () => closePanel() } });
-  const splitterEl = h("button", {
-    type: "button",
-    className: "agent-artifact-splitter",
-    role: "separator",
-    "aria-orientation": "vertical",
-    "aria-label": "Resize artifacts panel",
-    "aria-valuemin": String(MIN_WIDTH_PX),
-    "aria-valuenow": String(activeWidth),
-    tabindex: "0",
-  });
+  const splitterEl = h("button", { type: "button", className: "agent-artifact-splitter", role: "separator", "aria-orientation": "vertical", "aria-label": "Resize artifacts panel", "aria-valuemin": String(MIN_WIDTH_PX), "aria-valuenow": String(activeWidth), tabindex: "0" });
 
   const artTabCount = h("span", { className: "agent-art-count", text: "0" });
   const scratchTabCount = h("span", { className: "agent-art-count", text: "0" });
-  const artTabBtn = h("button", { type: "button", role: "tab", id: "agent-art-tab-artifacts", className: "agent-art-tab", "aria-selected": "true", on: { click: () => switchTab("artifacts") } }, "Artifacts", artTabCount);
-  const scratchTabBtn = h("button", { type: "button", role: "tab", id: "agent-art-tab-scratch", className: "agent-art-tab", "aria-selected": "false", on: { click: () => switchTab("scratch") } }, "Scratch", scratchTabCount);
+  const artTabBtn = h("button", { type: "button", role: "tab", id: "agent-art-tab-artifacts", className: "agent-art-tab", "aria-selected": "true", title: "Show or hide Artifacts list", on: { click: () => switchTab("artifacts") } }, "Artifacts", artTabCount);
+  const scratchTabBtn = h("button", { type: "button", role: "tab", id: "agent-art-tab-scratch", className: "agent-art-tab", "aria-selected": "false", title: "Show or hide Scratch list", on: { click: () => switchTab("scratch") } }, "Scratch", scratchTabCount);
   const tablistEl = h("div", { className: "agent-art-tablist", role: "tablist", "aria-label": "Conversation files" }, artTabBtn, scratchTabBtn);
   const refreshBtn = h("button", { type: "button", className: "agent-icon-btn", "aria-label": "Refresh artifacts list", title: "Refresh list", on: { click: () => refreshLists(true) } }, iconSvg("refresh"));
   const closeBtn = h("button", { type: "button", className: "agent-icon-btn", "aria-label": "Close artifacts panel", title: "Close (Alt+Shift+A)", on: { click: () => closePanel() } }, iconSvg("close"));
@@ -80,8 +72,8 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
   const searchInput = h("input", { type: "search", className: "input select-sm", placeholder: "Filter files", "aria-label": "Filter artifacts" });
   const searchWrap = h("div", { className: "agent-art-search-wrap", hidden: true }, searchInput);
   const listEl = h("ul", { className: "agent-art-list", role: "list" });
-  const compactSelect = h("select", { className: "input select-sm", "aria-label": "Select artifact" });
-  const compactSelectWrap = h("div", { className: "agent-art-compact-select" }, compactSelect);
+  const listScrimEl = h("div", { className: "agent-art-list-scrim", "aria-hidden": "true", hidden: true, on: { click: () => setListOpen(false) } });
+  const listColEl = h("div", { id: "agent-art-list-drawer", className: "agent-art-list-col", hidden: true }, searchWrap, listEl);
 
   const activeTitleEl = h("span", { className: "agent-art-active-title", text: "Artifacts" });
   const activeMetaEl = h("span", { className: "agent-art-active-meta mono", text: "" });
@@ -89,19 +81,16 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
   const actionsEl = h("div", { className: "agent-art-actions" });
   const stageEl = h("div", { className: "agent-art-stage" });
 
-  const promoteDialog = createPromoteDialog({
-    rootEl, api, bridge,
-    getActiveContext: () => ({ sessionId: store.getState().activeSessionId, item: getActiveItem(store.getState()) }),
-  });
+  const promoteDialog = createPromoteDialog({ rootEl, api, bridge, getActiveContext: () => ({ sessionId: store.getState().activeSessionId, item: getActiveItem(store.getState()) }) });
 
   const panelEl = h(
     "aside",
     { id: "agent-artifact-panel", className: "card-panel agent-artifact-panel", "aria-label": "Conversation artifacts" },
     h("div", { className: "agent-art-head" }, tablistEl, h("div", { className: "agent-art-head-actions" }, refreshBtn, closeBtn)),
     truncBanner,
-    compactSelectWrap,
     h("div", { className: "agent-art-body" },
-      h("div", { className: "agent-art-list-col" }, searchWrap, listEl),
+      listScrimEl,
+      listColEl,
       h("div", { className: "agent-art-view-col" },
         h("div", { className: "agent-art-toolbar" }, h("div", { className: "agent-art-title-wrap" }, activeTitleEl, activeMetaEl), modesEl, actionsEl),
         stageEl
@@ -122,12 +111,25 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
     if (mainEl) mainEl.inert = mobile;
     if (sideEl) sideEl.inert = mobile;
   };
-  function closePanel() { store.setArtifactPanelOpen(false); syncMobileModality(false); rootEl.querySelector("#agent-artifacts-toggle-btn")?.focus(); }
+  function syncTabListOpenAttr(tab = store.getState().artifactScopeTab) {
+    if (listOpen && tab === "artifacts") artTabBtn.dataset.listOpen = "true"; else delete artTabBtn.dataset.listOpen;
+    if (listOpen && tab === "scratch") scratchTabBtn.dataset.listOpen = "true"; else delete scratchTabBtn.dataset.listOpen;
+  }
+  function setListOpen(next) {
+    listOpen = Boolean(next);
+    listColEl.hidden = !listOpen;
+    listScrimEl.hidden = !listOpen;
+    panelEl.classList.toggle("is-list-open", listOpen);
+    syncTabListOpenAttr();
+  }
+  function closePanel() { setListOpen(false); store.setArtifactPanelOpen(false); syncMobileModality(false); rootEl.querySelector("#agent-artifacts-toggle-btn")?.focus(); }
 
   function switchTab(tab) {
+    if (tab === store.getState().artifactScopeTab) { setListOpen(!listOpen); return; }
     store.setArtifactScopeTab(tab);
     artTabBtn.setAttribute("aria-selected", tab === "artifacts" ? "true" : "false");
     scratchTabBtn.setAttribute("aria-selected", tab === "scratch" ? "true" : "false");
+    setListOpen(true);
   }
 
   tablistEl.addEventListener("keydown", (ev) => {
@@ -169,7 +171,6 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
   });
 
   searchInput.addEventListener("input", () => { listFilter = searchInput.value.trim().toLowerCase(); renderList(store.getState()); });
-  compactSelect.addEventListener("change", () => { if (compactSelect.value) selectKey(compactSelect.value); });
 
   const onKeydown = (ev) => {
     if (ev.altKey && ev.shiftKey && ev.key.toLowerCase() === "a") {
@@ -177,8 +178,9 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
       store.setArtifactPanelOpen(!store.getState().artifactPanelOpen);
       return;
     }
-    if (ev.key === "Escape" && store.getState().artifactPanelOpen && (rootEl.clientWidth || window.innerWidth) <= 900) {
-      closePanel();
+    if (ev.key === "Escape" && store.getState().artifactPanelOpen) {
+      if (listOpen) { ev.preventDefault(); setListOpen(false); (store.getState().artifactScopeTab === "scratch" ? scratchTabBtn : artTabBtn).focus(); return; }
+      if ((rootEl.clientWidth || window.innerWidth) <= 900) closePanel();
     }
   };
   window.addEventListener("keydown", onKeydown);
@@ -251,6 +253,7 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
     const sameKey = state.activeArtifactKey === key;
     const item = [...Array.from(state.artifactsById.values()).map((a) => ({ key: `artifact:${a.id}`, ...a })), ...state.scratchFiles.map((f) => ({ key: `scratch:${f.rel_path}`, ...f }))].find((x) => x.key === key) || null;
     if (item) { viewMode = defaultModeForKind(item.kind); htmlPreviewAllowed = false; loadedKey = ""; }
+    setListOpen(false);
     store.setActiveArtifactKey(key);
     if (sameKey && item) loadAndRenderActive(store.getState());
   }
@@ -260,6 +263,7 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
     scratchTabCount.textContent = String(state.scratchFiles.length);
     artTabBtn.setAttribute("aria-selected", state.artifactScopeTab === "artifacts" ? "true" : "false");
     scratchTabBtn.setAttribute("aria-selected", state.artifactScopeTab === "scratch" ? "true" : "false");
+    syncTabListOpenAttr(state.artifactScopeTab);
     truncBanner.hidden = !(state.artifactScopeTab === "artifacts" ? state.artifactsTruncated : state.scratchTruncated);
 
     const items = getItems(state);
@@ -273,7 +277,6 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
           ? "No scratch scripts yet. Ask the agent to write a helper script to @scratch/."
           : "No conversation artifacts yet. Plans, reports, diagrams, and exports written to @artifacts/ appear here.";
       replaceContent(listEl, h("li", { className: "agent-art-state", text: msg }));
-      replaceContent(compactSelect, h("option", { value: "", text: msg }));
       return;
     }
 
@@ -289,8 +292,6 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
         h("span", { className: "agent-art-item-meta", text: `${item.kind} · ${formatBytes(item.size_bytes)} · ${formatCompactAge(item.updated_at)}` })
       ));
     }));
-
-    replaceContent(compactSelect, filtered.map((item) => h("option", { value: item.key, selected: state.activeArtifactKey === item.key ? true : null, text: item.title || item.rel_path })));
   }
 
   function renderToolbar(state, item) {
@@ -336,6 +337,7 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
           else await api.deleteScratchFile(sid, item.rel_path);
           await refreshLists(false);
           store.setActiveArtifactKey("");
+          setListOpen(true);
           announce(rootEl, `Deleted ${item.ref}`);
         } catch (err) {
           bridge?.showToast?.(err?.message || "Failed to delete file.", true);
@@ -459,6 +461,8 @@ export function createArtifactPanel({ rootEl, bodyGrid, store, api, bridge }) {
     }
     if (reason === "artifacts-panel" && isOpen) {
       refreshLists(false);
+      if (state.artifactJumpRef) setListOpen(false);
+      else if (!state.activeArtifactKey) setListOpen(true);
     }
     if (isOpen && state.artifactJumpRef) {
       resolvePendingJumpRef(state);
