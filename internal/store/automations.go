@@ -20,6 +20,7 @@ type executableSpecPayload struct {
 	TriggerType            string                  `json:"trigger_type"`
 	TriggerConfigJSON      string                  `json:"trigger_config_json"`
 	Prompt                 string                  `json:"prompt"`
+	GraphSpecJSON          string                  `json:"graph_spec_json,omitempty"`
 	SessionMode            string                  `json:"session_mode"`
 	PolicyMode             string                  `json:"policy_mode"`
 	PreflightScript        string                  `json:"preflight_script"`
@@ -52,6 +53,7 @@ func ComputeAutomationSpecHash(a Automation) string {
 		TriggerType:            string(a.TriggerType),
 		TriggerConfigJSON:      canonicalCfg,
 		Prompt:                 a.Prompt,
+		GraphSpecJSON:          canonicalizeGraphSpecJSON(a.GraphSpecJSON),
 		SessionMode:            a.SessionMode,
 		PolicyMode:             string(a.PolicyMode),
 		PreflightScript:        a.PreflightScript,
@@ -112,6 +114,20 @@ func canonicalSecretSnapshots(snaps []SecretBindingSnapshot, rawJSON string) []S
 	return out
 }
 
+func canonicalizeGraphSpecJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var obj any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+		if norm, err := json.Marshal(obj); err == nil {
+			return string(norm)
+		}
+	}
+	return trimmed
+}
+
 func canonicalizeBindingsJSON(raw string) string {
 	names := parseStringSliceJSON(raw)
 	if len(names) == 0 {
@@ -145,6 +161,7 @@ func normalizeAutomationDefaults(a *Automation, now time.Time) {
 		a.TriggerConfigJSON = "{}"
 	}
 	a.SecretBindingsJSON = canonicalizeBindingsJSON(a.SecretBindingsJSON)
+	a.GraphSpecJSON = canonicalizeGraphSpecJSON(a.GraphSpecJSON)
 	if a.SessionMode == "" {
 		a.SessionMode = "ephemeral"
 	}
@@ -188,15 +205,15 @@ INSERT INTO automations (
   preflight_script, no_agent, checkpoint_git, allow_unscreened_webhook, secret_bindings_json,
   idle_timeout_sec, retention_runs, max_runs_per_hour, notify_policy, allow_on_battery, webhook_slug,
   webhook_secret_gen, spec_sha256, consecutive_failures, auto_paused_reason, revision,
-  created_at, updated_at, max_steps, max_tokens_in, max_tokens_out, max_attempts
-) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'sandbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+  created_at, updated_at, max_steps, max_tokens_in, max_tokens_out, max_attempts, graph_spec_json
+) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'sandbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			a.ID, a.Name, a.Description, a.ProjectID, a.WorkspacePath, string(a.TriggerType), a.TriggerConfigJSON,
 			a.Prompt, a.SessionMode, a.ReuseSessionID, string(a.PolicyMode), a.ModelID, a.ReasoningEffort,
 			a.PreflightScript, boolToInt(a.NoAgent), boolToInt(a.CheckpointGit), boolToInt(a.AllowUnscreenedWebhook),
 			a.SecretBindingsJSON, a.IdleTimeoutSec, a.RetentionRuns, a.MaxRunsPerHour, a.NotifyPolicy, boolToInt(a.AllowOnBattery),
 			a.WebhookSlug, a.WebhookSecretGen, a.SpecSHA256, a.Revision,
 			a.CreatedAt.UnixMilli(), a.UpdatedAt.UnixMilli(),
-			a.MaxSteps, a.MaxTokensIn, a.MaxTokensOut, a.MaxAttempts,
+			a.MaxSteps, a.MaxTokensIn, a.MaxTokensOut, a.MaxAttempts, a.GraphSpecJSON,
 		); err != nil {
 			if isSQLiteUniqueConstraint(err) {
 				return fmt.Errorf("%w: automation name or webhook slug already exists", ErrConflict)
@@ -373,6 +390,9 @@ func applyAutomationExecPatch(a *Automation, p AutomationPatch) {
 	if p.Prompt != nil {
 		a.Prompt = *p.Prompt
 	}
+	if p.GraphSpecJSON != nil {
+		a.GraphSpecJSON = canonicalizeGraphSpecJSON(*p.GraphSpecJSON)
+	}
 	if p.SessionMode != nil {
 		a.SessionMode = *p.SessionMode
 	}
@@ -463,7 +483,7 @@ SET name = ?, description = ?, enabled = ?, project_id = ?, workspace_path = ?,
     idle_timeout_sec = ?, retention_runs = ?, max_runs_per_hour = ?, notify_policy = ?,
     allow_on_battery = ?, webhook_slug = ?, spec_sha256 = ?, auto_paused_reason = ?,
     revision = ?, updated_at = ?, max_steps = ?, max_tokens_in = ?, max_tokens_out = ?,
-    max_attempts = ?
+    max_attempts = ?, graph_spec_json = ?
 WHERE id = ? AND deleted_at IS NULL`,
 		a.Name, a.Description, boolToInt(a.Enabled), a.ProjectID, a.WorkspacePath,
 		string(a.TriggerType), a.TriggerConfigJSON, a.Prompt, a.SessionMode, a.ReuseSessionID,
@@ -471,7 +491,7 @@ WHERE id = ? AND deleted_at IS NULL`,
 		boolToInt(a.NoAgent), boolToInt(a.CheckpointGit), boolToInt(a.AllowUnscreenedWebhook),
 		a.SecretBindingsJSON, a.IdleTimeoutSec, a.RetentionRuns, a.MaxRunsPerHour, a.NotifyPolicy,
 		boolToInt(a.AllowOnBattery), a.WebhookSlug, a.SpecSHA256, a.AutoPausedReason,
-		a.Revision, a.UpdatedAt.UnixMilli(), a.MaxSteps, a.MaxTokensIn, a.MaxTokensOut, a.MaxAttempts, a.ID,
+		a.Revision, a.UpdatedAt.UnixMilli(), a.MaxSteps, a.MaxTokensIn, a.MaxTokensOut, a.MaxAttempts, a.GraphSpecJSON, a.ID,
 	); err != nil {
 		if isSQLiteUniqueConstraint(err) {
 			return fmt.Errorf("%w: automation name or webhook slug already exists", ErrConflict)
@@ -641,7 +661,7 @@ SELECT id, name, description, enabled, project_id, workspace_path, trigger_type,
        preflight_script, no_agent, checkpoint_git, allow_unscreened_webhook, secret_bindings_json,
        idle_timeout_sec, retention_runs, max_runs_per_hour, notify_policy, allow_on_battery, webhook_slug,
        webhook_secret_gen, spec_sha256, consecutive_failures, auto_paused_reason, revision,
-       created_at, updated_at, deleted_at, max_steps, max_tokens_in, max_tokens_out, max_attempts
+       created_at, updated_at, deleted_at, max_steps, max_tokens_in, max_tokens_out, max_attempts, graph_spec_json
 FROM automations`
 
 func scanAutomation(r rowScanner) (Automation, error) {
@@ -660,7 +680,7 @@ func scanAutomation(r rowScanner) (Automation, error) {
 		&noAgent, &ckpt, &allowUnscreened, &a.SecretBindingsJSON, &a.IdleTimeoutSec, &a.RetentionRuns,
 		&a.MaxRunsPerHour, &a.NotifyPolicy, &allowBattery, &slug, &a.WebhookSecretGen,
 		&a.SpecSHA256, &a.ConsecutiveFailures, &paused, &a.Revision,
-		&createdMS, &updatedMS, &deletedMS, &a.MaxSteps, &a.MaxTokensIn, &a.MaxTokensOut, &a.MaxAttempts,
+		&createdMS, &updatedMS, &deletedMS, &a.MaxSteps, &a.MaxTokensIn, &a.MaxTokensOut, &a.MaxAttempts, &a.GraphSpecJSON,
 	); err != nil {
 		return Automation{}, err
 	}

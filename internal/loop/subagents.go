@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	defaultSubagentMaxDepth      = 1
-	defaultSubagentMaxConcurrent = 3
-	maxSubagentSummaryBytes      = 8192
+	defaultSubagentMaxDepth             = 1
+	defaultSubagentMaxConcurrent        = 3
+	defaultAutomationGraphMaxConcurrent = 2
+	maxSubagentSummaryBytes             = 8192
 )
 
 // ErrSubagentNotFound reports a subagent run ID that does not exist.
@@ -45,6 +46,8 @@ type dagNode struct {
 	unattended   bool
 	autopilot    bool
 	grants       []store.SessionAllowRule
+	boundSecrets []string
+	automationID string
 }
 
 type dagStepResult struct {
@@ -53,8 +56,9 @@ type dagStepResult struct {
 }
 
 type subagentCoordinator struct {
-	mgr *Manager
-	sem chan struct{}
+	mgr     *Manager
+	sem     chan struct{}
+	autoSem chan struct{}
 
 	mu           sync.Mutex
 	byRunID      map[string]*subagentExec
@@ -67,11 +71,19 @@ func newSubagentCoordinator(mgr *Manager) *subagentCoordinator {
 	return &subagentCoordinator{
 		mgr:          mgr,
 		sem:          make(chan struct{}, defaultSubagentMaxConcurrent),
+		autoSem:      make(chan struct{}, defaultAutomationGraphMaxConcurrent),
 		byRunID:      make(map[string]*subagentExec),
 		byParent:     make(map[string]map[string]*subagentExec),
 		batchStops:   make(map[groupKey]context.CancelFunc),
 		activeGroups: make(map[groupKey]struct{}),
 	}
+}
+
+func (c *subagentCoordinator) nodeSem(unattended bool) chan struct{} {
+	if unattended {
+		return c.autoSem
+	}
+	return c.sem
 }
 
 func (c *subagentCoordinator) tryLockGroup(parentSessionID, groupID string) bool {
@@ -304,9 +316,10 @@ func (c *subagentCoordinator) executeNodeWithSemaphore(
 	hasOnFail bool,
 	deferEmptyCleanup bool,
 ) store.AgentRun {
+	sem := c.nodeSem(node.unattended)
 	select {
-	case c.sem <- struct{}{}:
-		defer func() { <-c.sem }()
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
 	case <-ctx.Done():
 		return c.markCancelledRun(parentSess.ID, node.run)
 	}
@@ -319,6 +332,8 @@ func (c *subagentCoordinator) executeNodeWithSemaphore(
 		unattended:        node.unattended,
 		autopilot:         node.autopilot,
 		grants:            slices.Clone(node.grants),
+		boundSecrets:      slices.Clone(node.boundSecrets),
+		automationID:      node.automationID,
 		groupBudget:       budget,
 		checkVerifierPass: node.spec.Role == store.AgentRoleVerifier && hasOnFail,
 		deferEmptyCleanup: deferEmptyCleanup,
@@ -388,6 +403,8 @@ func (c *subagentCoordinator) handleContinue(
 		unattended:   parentRun != nil && parentRun.unattended,
 		autopilot:    parentRun != nil && parentRun.autopilot,
 		grants:       slices.Clone(grantsOf(parentRun)),
+		boundSecrets: slices.Clone(boundSecretsOf(parentRun)),
+		automationID: automationIDOf(parentRun),
 		groupBudget:  newGroupTokenBudget(parentRun),
 	})
 	return tools.DelegateTaskResult{

@@ -51,6 +51,8 @@ type childTurnOpts struct {
 	unattended        bool
 	autopilot         bool
 	grants            []store.SessionAllowRule
+	boundSecrets      []string
+	automationID      string
 	groupBudget       *groupTokenBudget
 	checkVerifierPass bool
 	deferEmptyCleanup bool
@@ -76,6 +78,8 @@ func (c *subagentCoordinator) newChildActiveRun(
 		unattended:      opts.unattended,
 		autopilot:       opts.autopilot,
 		grants:          slices.Clone(opts.grants),
+		boundSecrets:    slices.Clone(opts.boundSecrets),
+		automationID:    opts.automationID,
 		groupBudget:     opts.groupBudget,
 		redactor:        vault.NewSessionRedactor(),
 		cancel:          cancel,

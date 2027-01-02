@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 15
+const CurrentSchemaVersion = 16
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
@@ -676,6 +676,7 @@ type Automation struct {
 	TriggerType            AutomationTriggerType   `json:"trigger_type"`
 	TriggerConfigJSON      string                  `json:"trigger_config_json"`
 	Prompt                 string                  `json:"prompt"`
+	GraphSpecJSON          string                  `json:"graph_spec_json,omitempty"`
 	SessionMode            string                  `json:"session_mode"` // "ephemeral" | "reuse"
 	ReuseSessionID         *string                 `json:"reuse_session_id,omitempty"`
 	PolicyMode             config.ApprovalMode     `json:"policy_mode"`     // "read-only" | "sandbox-auto"
@@ -718,6 +719,7 @@ type AutomationPatch struct {
 	TriggerType            *AutomationTriggerType
 	TriggerConfigJSON      *string
 	Prompt                 *string
+	GraphSpecJSON          *string
 	SessionMode            *string
 	ReuseSessionID         *string
 	ClearReuseSession      bool

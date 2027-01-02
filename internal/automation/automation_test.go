@@ -84,7 +84,7 @@ func newTestAutomationManager(t *testing.T, screener ScreenerClient, runner sand
 	}
 	hub := loop.NewEventHub(64)
 	ev, _ := policy.NewEvaluator(cfgMgr, nil)
-	reg, _ := tools.NewRegistry(tools.RegistryDeps{Blobs: st, Plans: st})
+	reg, _ := tools.NewRegistry(tools.RegistryDeps{Runner: runner, Blobs: st, Plans: st})
 	loopMgr, err := loop.NewManager(loop.Deps{
 		Store: st, Settings: cfgMgr, Engine: fakeEngine{}, Policy: ev, Tools: reg,
 		Hub: hub, DataDir: dataDir, AgentDataDir: filepath.Dir(dataDir), RealHomeDir: homeDir,

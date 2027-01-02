@@ -69,3 +69,10 @@ Retry semantics: only transient `agent_turn` failures (`IDLE_TIMEOUT`, `TURN_STA
 - `preflight_script` receives **zero** Vault secrets; `agent_turn` outcomes, permission hits, and summaries are scrubbed through the run's isolated `vault.SessionRedactor`.
 - Guided setup (`+ New Automation` / `builtin://automation/SKILL.md`) derives `trigger_type` and plain-English preflight rules automatically (event filter, Seatbelt `preflight_script` exit `0`/`2`, or Step-1 `vault_http` check when secrets are needed) and requires a plain-English Pre-Save Review confirmation via `ask_user` before creating a disabled draft.
 - Session-scoped secrets (`scope = 'session'`) cannot be bound to automations.
+
+## 8. Schema v16 — Headless Automation Graphs (Phase 3A)
+
+- `automations.graph_spec_json` (default `''`, Schema v16) stores a canonically validated `[]store.GraphNodeSpec` array (`1..8` nodes, `fork: true` rejected, `code` commands screened via `policy.ValidatePreflightScript`, `read-only` automations reject `coder` and mutating `code` nodes).
+- `graph_spec_json` is hashed canonically into `automations.spec_sha256`: edits via `PATCH /v1/agent/automations/{id}` (`graph_spec` / `graph_spec_json`) or `manage_automation` (`graph_spec`) recompute `spec_sha256` and auto-disable the automation.
+- When `graph_spec_json` is non-empty, `stepGraphRun` still runs `git_checkpoint`, `preflight`, `no_agent`, and fail-closed multi-chunk webhook `RerankScreen` **before** calling `loop.Manager.ExecuteGraph`. Trigger context is injected only into root non-`code` nodes (never into `code` commands).
+- `ExecuteGraph` uses a dedicated `autoSem` (cap `2`) separate from interactive `subagentCoordinator.sem`, enforces `Unattended: true` Seatbelt clamping (failing closed to `GRAPH_POLICY_BLOCKED` on `DecisionAsk`), and records `group_id`, `node_count`, `failed_count`, `tokens_input`, `tokens_output`, `permission_hits`, `runs`, and `summary` on the `agent_turn` `automation_steps` row. `StartDryRun` executes graph automations via `ExecuteGraph` on the dry-run session.

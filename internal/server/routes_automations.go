@@ -115,24 +115,26 @@ func (s *Server) handlePatchAutomation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name                   *string  `json:"name"`
-		Description            *string  `json:"description"`
-		WorkspacePath          *string  `json:"workspace_path"`
-		TriggerType            *string  `json:"trigger_type"`
-		TriggerConfigJSON      *string  `json:"trigger_config_json"`
-		Prompt                 *string  `json:"prompt"`
-		SessionMode            *string  `json:"session_mode"`
-		PolicyMode             *string  `json:"policy_mode"`
-		PreflightScript        *string  `json:"preflight_script"`
-		NoAgent                *bool    `json:"no_agent"`
-		CheckpointGit          *bool    `json:"checkpoint_git"`
-		AllowUnscreenedWebhook *bool    `json:"allow_unscreened_webhook"`
-		SecretBindings         []string `json:"secret_bindings"`
-		IdleTimeoutSec         *int     `json:"idle_timeout_sec"`
-		RetentionRuns          *int     `json:"retention_runs"`
-		MaxRunsPerHour         *int     `json:"max_runs_per_hour"`
-		NotifyPolicy           *string  `json:"notify_policy"`
-		AllowOnBattery         *bool    `json:"allow_on_battery"`
+		Name                   *string          `json:"name"`
+		Description            *string          `json:"description"`
+		WorkspacePath          *string          `json:"workspace_path"`
+		TriggerType            *string          `json:"trigger_type"`
+		TriggerConfigJSON      *string          `json:"trigger_config_json"`
+		Prompt                 *string          `json:"prompt"`
+		GraphSpec              *json.RawMessage `json:"graph_spec"`
+		GraphSpecJSON          *string          `json:"graph_spec_json"`
+		SessionMode            *string          `json:"session_mode"`
+		PolicyMode             *string          `json:"policy_mode"`
+		PreflightScript        *string          `json:"preflight_script"`
+		NoAgent                *bool            `json:"no_agent"`
+		CheckpointGit          *bool            `json:"checkpoint_git"`
+		AllowUnscreenedWebhook *bool            `json:"allow_unscreened_webhook"`
+		SecretBindings         []string         `json:"secret_bindings"`
+		IdleTimeoutSec         *int             `json:"idle_timeout_sec"`
+		RetentionRuns          *int             `json:"retention_runs"`
+		MaxRunsPerHour         *int             `json:"max_runs_per_hour"`
+		NotifyPolicy           *string          `json:"notify_policy"`
+		AllowOnBattery         *bool            `json:"allow_on_battery"`
 	}
 	if !decodeStrictJSON(w, r, controlMaxBodyBytes, false, &req) {
 		return
@@ -153,6 +155,15 @@ func (s *Server) handlePatchAutomation(w http.ResponseWriter, r *http.Request) {
 		MaxRunsPerHour:         req.MaxRunsPerHour,
 		NotifyPolicy:           req.NotifyPolicy,
 		AllowOnBattery:         req.AllowOnBattery,
+	}
+	if req.GraphSpec != nil {
+		raw := strings.TrimSpace(string(*req.GraphSpec))
+		if raw == "null" {
+			raw = ""
+		}
+		patch.GraphSpecJSON = &raw
+	} else if req.GraphSpecJSON != nil {
+		patch.GraphSpecJSON = req.GraphSpecJSON
 	}
 	if req.TriggerType != nil {
 		tt := store.AutomationTriggerType(strings.ToLower(strings.TrimSpace(*req.TriggerType)))

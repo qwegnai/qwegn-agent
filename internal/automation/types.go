@@ -111,6 +111,7 @@ type DraftInput struct {
 	TriggerType            string          `json:"trigger_type"`
 	TriggerConfig          json.RawMessage `json:"trigger_config,omitempty"`
 	Prompt                 string          `json:"prompt"`
+	GraphSpec              json.RawMessage `json:"graph_spec,omitempty"`
 	SessionMode            string          `json:"session_mode,omitempty"`
 	PolicyMode             string          `json:"policy_mode,omitempty"`
 	ModelID                *string         `json:"model_id,omitempty"`

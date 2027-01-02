@@ -44,6 +44,41 @@ func ManageAutomationToolDef() engine.ToolDef {
         "filter_expr": {"type": "string"},
         "preflight_script": {"type": "string"},
         "prompt_template": {"type": "string"},
+        "graph_spec": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "description": "Optional headless execution graph (replaces single-turn prompt when set). No fork allowed; code nodes run inside Seatbelt.",
+          "items": {
+            "type": "object",
+            "required": ["goal"],
+            "properties": {
+              "node_key": {"type": "string"},
+              "role": {"type": "string", "enum": ["research", "coder", "verifier", "challenger", "code"]},
+              "goal": {"type": "string"},
+              "context": {"type": "string"},
+              "command": {"type": "string"},
+              "read_only": {"type": "boolean"},
+              "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600},
+              "depends_on": {"type": "array", "items": {"type": "string"}},
+              "max_steps": {"type": "integer", "minimum": 0},
+              "max_attempts": {"type": "integer", "minimum": 1, "maximum": 3},
+              "workspace_mode": {"type": "string", "enum": ["inherit", "worktree"]},
+              "workspace_from": {"type": "string"},
+              "on_fail": {
+                "type": "object",
+                "required": ["retry_target"],
+                "properties": {
+                  "retry_target": {"type": "string"},
+                  "max_attempts": {"type": "integer", "minimum": 1, "maximum": 3}
+                },
+                "additionalProperties": false
+              },
+              "output_schema": {"type": "object"}
+            },
+            "additionalProperties": false
+          }
+        },
         "model_id": {"type": "string"},
         "reasoning_effort": {"type": "string"},
         "session_reuse": {"type": "string", "enum": ["per_run", "reuse_automation"]},

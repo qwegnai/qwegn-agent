@@ -38,9 +38,10 @@ func (c *subagentCoordinator) executeCodeNode(
 	node *dagNode,
 	execDir string,
 ) store.AgentRun {
+	sem := c.nodeSem(node.unattended)
 	select {
-	case c.sem <- struct{}{}:
-		defer func() { <-c.sem }()
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
 	case <-ctx.Done():
 		return c.markCancelledRun(parentSess.ID, node.run)
 	}

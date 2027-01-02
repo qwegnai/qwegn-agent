@@ -24,6 +24,12 @@ const (
 	MaxCodeNodeTimeoutSec = 600
 	// MaxCodeNodeCommandChars caps role='code' command length.
 	MaxCodeNodeCommandChars = 4096
+	// MaxGraphNodes caps total nodes in a headless automation graph.
+	MaxGraphNodes = 8
+	// MaxGraphGoalChars caps node goal length in a headless automation graph.
+	MaxGraphGoalChars = 4000
+	// MaxGraphContextChars caps node context length in a headless automation graph.
+	MaxGraphContextChars = 8000
 )
 
 // ErrInvalidGraph reports an invalid execution graph spec or edge configuration.
@@ -452,4 +458,60 @@ func DependsTransitively(depsByKey map[string][]string, target, ancestor string)
 		stack = append(stack, depsByKey[cur]...)
 	}
 	return false
+}
+
+// ParseAndValidateAutomationGraphSpec decodes, normalizes, and validates a headless
+// automation graph JSON array, returning normalized specs and canonical compact JSON.
+func ParseAndValidateAutomationGraphSpec(raw string) ([]GraphNodeSpec, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" {
+		return nil, "", nil
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	var specs []GraphNodeSpec
+	if err := dec.Decode(&specs); err != nil {
+		return nil, "", fmt.Errorf("%w: invalid graph_spec JSON: %w", ErrInvalidGraph, err)
+	}
+	if len(specs) == 0 {
+		return nil, "", fmt.Errorf("%w: graph_spec requires at least one node", ErrInvalidGraph)
+	}
+	if len(specs) > MaxGraphNodes {
+		return nil, "", fmt.Errorf("%w: graph_spec allows at most %d nodes (got %d)", ErrInvalidGraph, MaxGraphNodes, len(specs))
+	}
+	for i := range specs {
+		if err := normalizeAutomationGraphNode(i, &specs[i]); err != nil {
+			return nil, "", err
+		}
+	}
+	if _, err := ValidateGraphSpecs(specs); err != nil {
+		return nil, "", err
+	}
+	canonical, err := json.Marshal(specs)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: marshal canonical graph_spec: %w", ErrInvalidGraph, err)
+	}
+	return specs, string(canonical), nil
+}
+
+func normalizeAutomationGraphNode(i int, s *GraphNodeSpec) error {
+	s.NodeKey = strings.TrimSpace(s.NodeKey)
+	s.Goal = strings.TrimSpace(s.Goal)
+	s.Context = strings.TrimSpace(s.Context)
+	s.Command = strings.TrimSpace(s.Command)
+	s.WorkspaceMode = strings.TrimSpace(s.WorkspaceMode)
+	s.WorkspaceFrom = strings.TrimSpace(s.WorkspaceFrom)
+	if s.Role == "" {
+		s.Role = AgentRoleResearch
+	}
+	if s.Goal == "" || utf8.RuneCountInString(s.Goal) > MaxGraphGoalChars {
+		return fmt.Errorf("%w: node[%d] (%q) requires goal (1..%d chars)", ErrInvalidGraph, i, s.NodeKey, MaxGraphGoalChars)
+	}
+	if utf8.RuneCountInString(s.Context) > MaxGraphContextChars {
+		return fmt.Errorf("%w: node[%d] (%q) context exceeds %d chars", ErrInvalidGraph, i, s.NodeKey, MaxGraphContextChars)
+	}
+	if s.Fork {
+		return fmt.Errorf("%w: node %q: fork is not supported in headless automation graphs", ErrInvalidGraph, s.NodeKey)
+	}
+	return nil
 }

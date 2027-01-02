@@ -84,6 +84,8 @@ func (c *subagentCoordinator) createBatchRecords(
 			unattended:   parentRun != nil && parentRun.unattended,
 			autopilot:    parentRun != nil && parentRun.autopilot,
 			grants:       slices.Clone(grantsOf(parentRun)),
+			boundSecrets: slices.Clone(boundSecretsOf(parentRun)),
+			automationID: automationIDOf(parentRun),
 		}
 		nodes = append(nodes, n)
 		byKey[spec.NodeKey] = n
@@ -385,6 +387,8 @@ func (c *subagentCoordinator) rebuildNodesForRetry(
 			unattended:   parentRun != nil && parentRun.unattended,
 			autopilot:    parentRun != nil && parentRun.autopilot,
 			grants:       slices.Clone(grantsOf(parentRun)),
+			boundSecrets: slices.Clone(boundSecretsOf(parentRun)),
+			automationID: automationIDOf(parentRun),
 		})
 	}
 	edges := make([]store.AgentEdge, 0)

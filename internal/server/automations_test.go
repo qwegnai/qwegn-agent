@@ -163,3 +163,89 @@ func TestAutomationsRESTWebhookAndGlobalSSE(t *testing.T) {
 	}
 	_ = wakeResp.Body.Close()
 }
+
+func TestAutomationGraphRESTEndpoints(t *testing.T) {
+	t.Parallel()
+
+	env := newServerTestEnv(t, 4)
+	canonWS, _ := filepath.EvalSymlinks(env.wsDir)
+	autoMgr, err := automation.NewManager(automation.Deps{
+		Store: env.st, Settings: env.cfg, Hub: env.hub, DataDir: env.dataDir, AgentDataDir: filepath.Dir(env.dataDir),
+	})
+	if err != nil {
+		t.Fatalf("automation.NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = autoMgr.Shutdown(context.Background()) })
+
+	srv, err := server.New(server.Deps{
+		Listen:   server.ListenConfig{Mode: server.ListenLoopbackTCP, Address: "127.0.0.1:0", AuthToken: testToken, MaxSSEConns: 4},
+		Loop:     env.lp,
+		Store:    env.st,
+		Settings: env.cfg,
+		Engine:   env.eng,
+		DataDir:  env.dataDir,
+	}, server.WithAutomations(autoMgr))
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	createBody, _ := json.Marshal(map[string]any{
+		"name": "REST Graph", "workspace_path": canonWS, "trigger_type": "interval",
+		"trigger_config": map[string]any{"every": "15m"},
+		"graph_spec": []map[string]any{
+			{"node_key": "chk", "role": "code", "goal": "Check", "command": "echo ok"},
+		},
+	})
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/v1/agent/automations", bytes.NewReader(createBody))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create graph automation status=%v err=%v", resp, err)
+	}
+	var created struct {
+		Automation store.Automation `json:"automation"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	_ = resp.Body.Close()
+	if created.Automation.GraphSpecJSON == "" {
+		t.Fatalf("expected graph_spec_json persisted, got %+v", created.Automation)
+	}
+
+	patchBody, _ := json.Marshal(map[string]any{
+		"graph_spec": []map[string]any{
+			{"node_key": "chk", "role": "code", "goal": "Check2", "command": "echo ok2"},
+		},
+	})
+	pReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPatch, ts.URL+"/v1/agent/automations/"+created.Automation.ID, bytes.NewReader(patchBody))
+	pReq.Header.Set("Authorization", "Bearer "+testToken)
+	pReq.Header.Set("Content-Type", "application/json")
+	pResp, err := http.DefaultClient.Do(pReq)
+	if err != nil || pResp.StatusCode != http.StatusOK {
+		t.Fatalf("patch graph automation status=%v err=%v", pResp, err)
+	}
+	var patched struct {
+		Automation store.Automation `json:"automation"`
+	}
+	_ = json.NewDecoder(pResp.Body).Decode(&patched)
+	_ = pResp.Body.Close()
+	if patched.Automation.SpecSHA256 == created.Automation.SpecSHA256 {
+		t.Fatalf("expected SpecSHA256 to change after graph_spec PATCH")
+	}
+
+	badBody, _ := json.Marshal(map[string]any{
+		"graph_spec": []map[string]any{
+			{"node_key": "bad", "role": "research", "goal": "Bad", "fork": true},
+		},
+	})
+	bReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/v1/agent/automations", bytes.NewReader(badBody))
+	bReq.Header.Set("Authorization", "Bearer "+testToken)
+	bReq.Header.Set("Content-Type", "application/json")
+	bResp, err := http.DefaultClient.Do(bReq)
+	if err != nil || bResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid graph_spec, got %v err=%v", bResp, err)
+	}
+	_ = bResp.Body.Close()
+}

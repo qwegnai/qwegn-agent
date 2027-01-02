@@ -236,9 +236,7 @@ func ValidateDraft(
 	if strings.TrimSpace(draft.Name) == "" {
 		addErr("name is required")
 	}
-	if !draft.NoAgent && strings.TrimSpace(draft.Prompt) == "" {
-		addErr("prompt is required when no_agent is false")
-	}
+	validateDraftPromptAndGraph(draft, realHomeDir, rules, addErr)
 	if err := policy.ValidatePreflightScript(draft.PreflightScript, realHomeDir, rules); err != nil {
 		addErr(err.Error())
 	}
@@ -258,6 +256,24 @@ func ValidateDraft(
 		res.SpecSHA256 = store.ComputeAutomationSpecHash(a)
 	}
 	return res, sched
+}
+
+func validateDraftPromptAndGraph(draft DraftInput, realHomeDir string, rules config.ToolRules, addErr func(string)) {
+	hasGraph := hasRawJSON(draft.GraphSpec)
+	if !draft.NoAgent && !hasGraph && strings.TrimSpace(draft.Prompt) == "" {
+		addErr("prompt is required when no_agent is false and graph_spec is omitted")
+	}
+	if !hasGraph {
+		return
+	}
+	policyMode := config.ModeSandboxAuto
+	if strings.TrimSpace(draft.PolicyMode) == string(config.ModeReadOnly) {
+		policyMode = config.ModeReadOnly
+	}
+	_, gErrs := validateAutomationGraphSpec(draft.GraphSpec, policyMode, realHomeDir, rules)
+	for _, msg := range gErrs {
+		addErr(msg)
+	}
 }
 
 func validateDraftTrigger(draft DraftInput, softNofile int, now time.Time, res *ValidateDraftResult, addErr func(string)) *store.SchedulerJob {
@@ -524,11 +540,59 @@ func normalizeMisfire(m string) string {
 	return "run_once"
 }
 
+func hasRawJSON(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null"
+}
+
+func validateAutomationGraphSpec(
+	raw json.RawMessage,
+	policyMode config.ApprovalMode,
+	realHomeDir string,
+	rules config.ToolRules,
+) (string, []string) {
+	specs, canonical, err := store.ParseAndValidateAutomationGraphSpec(string(raw))
+	if err != nil {
+		return "", []string{err.Error()}
+	}
+	var errs []string
+	for _, s := range specs {
+		if policyMode == config.ModeReadOnly {
+			if s.Role == store.AgentRoleCoder {
+				errs = append(errs, fmt.Sprintf("graph_spec node %q: role='coder' is forbidden in read-only policy_mode", s.NodeKey))
+			}
+			if s.Role == store.AgentRoleCode && !s.IsReadOnlyCode() {
+				errs = append(errs, fmt.Sprintf("graph_spec node %q: mutating code node (read_only=false) is forbidden in read-only policy_mode", s.NodeKey))
+			}
+		}
+		if s.Role == store.AgentRoleCode {
+			if cmdErr := policy.ValidatePreflightScript(s.Command, realHomeDir, rules); cmdErr != nil {
+				errs = append(errs, fmt.Sprintf("graph_spec code node %q: %s", s.NodeKey, cmdErr.Error()))
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return "", errs
+	}
+	return canonical, nil
+}
+
 func rawOrEmpty(raw json.RawMessage) []byte {
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return []byte("{}")
 	}
 	return raw
+}
+
+func canonicalGraphSpecFromRaw(raw json.RawMessage) string {
+	if !hasRawJSON(raw) {
+		return ""
+	}
+	_, canon, err := store.ParseAndValidateAutomationGraphSpec(string(raw))
+	if err != nil {
+		return strings.TrimSpace(string(raw))
+	}
+	return canon
 }
 
 func draftToAutomation(d DraftInput) store.Automation {
@@ -548,6 +612,7 @@ func draftToAutomation(d DraftInput) store.Automation {
 		TriggerType:            store.AutomationTriggerType(strings.ToLower(strings.TrimSpace(d.TriggerType))),
 		TriggerConfigJSON:      string(rawOrEmpty(d.TriggerConfig)),
 		Prompt:                 d.Prompt,
+		GraphSpecJSON:          canonicalGraphSpecFromRaw(d.GraphSpec),
 		SessionMode:            d.SessionMode,
 		PolicyMode:             policyMode,
 		ModelID:                d.ModelID,

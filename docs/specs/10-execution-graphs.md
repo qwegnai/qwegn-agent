@@ -1,6 +1,6 @@
 # 10 — Execution Graphs (`delegate_task` Phase 1 & Roadmap)
 
-* **Status:** Phase 1 Implemented (`CurrentSchemaVersion = 15`)
+* **Status:** Phase 1 & Phase 3A Implemented (`CurrentSchemaVersion = 16`)
 * **Companion Specs:** [01-project-structure-and-packages.md](./01-project-structure-and-packages.md), [02-protocols-storage-and-security.md](./02-protocols-storage-and-security.md), [07-automations-and-triggers.md](./07-automations-and-triggers.md)
 
 ## 1. Purpose & Architecture
@@ -66,5 +66,5 @@ Every `code` node evaluates `m.policy.Evaluate` with `ToolName: "run_shell"` (cl
 ## 6. Deferred Phases
 
 - **Phase 2 (Remaining Optional — Schema v16):** Extend `session_plans` with optional `acceptance_criteria` and `hypotheses` (preserve-when-omitted on `update_plan`) only if real compacted Autopilot traces outgrow existing `SessionPlan` items/notes. *(Slim `SessionPlan` compaction snapshot and blob-first sibling handoffs are already implemented.)*
-- **Phase 3 (Optional Follow-On):** Headless `ExecuteGraph(ctx, GraphRunConfig)` for `automations.graph_spec_json` (separate automation semaphore, 7-site `spec_sha256` wiring). *(Offline SVG rendering `subagent-dag.js` and live `code` output streaming are already implemented.)*
+- **Phase 3A (Implemented — Schema v16):** Headless `Manager.ExecuteGraph(ctx, GraphRunConfig)` runs `automations.graph_spec_json` inside unattended Seatbelt-sealed sessions using a dedicated `autoSem` (cap `2`) so background graphs never starve interactive subagent slots (`sem`). `store.ParseAndValidateAutomationGraphSpec` is shared across L1/L4.5, rejects `fork: true`, and `graph_spec_json` is canonically hashed into `automations.spec_sha256` (TOCTOU `/enable`). *(Offline SVG rendering `subagent-dag.js` and live `code` output streaming are also implemented.)*
 - **Explicit Non-Goals:** `role: "human_gate"` (use parent `ask_user` + `subagent-panel.js` Diff/Merge/Discard), boot-resumable `paused` graphs via `RecoverOnBoot`, external JS/Python workflow runtimes, SQLite `knowledge_edges` / Neo4j (GraphRAG stays in `qwegine` Cognitive Vault v2 behind `qwg_vault_query`).

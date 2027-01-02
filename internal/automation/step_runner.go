@@ -90,7 +90,11 @@ func (m *Manager) executeRunPipeline(ctx context.Context, run store.AutomationRu
 		return out
 	}
 
-	m.stepAgentTurn(ctx, run, auto, &out)
+	if strings.TrimSpace(auto.GraphSpecJSON) != "" {
+		m.stepGraphRun(ctx, run, auto, &out)
+	} else {
+		m.stepAgentTurn(ctx, run, auto, &out)
+	}
 	if !out.retryable {
 		m.stepNotify(ctx, run, auto, out)
 	}
@@ -361,6 +365,155 @@ func (m *Manager) stepAgentTurn(ctx context.Context, run store.AutomationRun, au
 	})
 	m.upsertStep(ctx, store.AutomationStep{
 		RunID: run.ID, StepKey: "agent_turn", Status: store.AutoStepCompleted,
+		OutputJSON: string(stepOut), StartedAt: start, FinishedAt: &fin,
+	})
+}
+
+func (m *Manager) stepGraphRun(ctx context.Context, run store.AutomationRun, auto store.Automation, out *runOutcome) {
+	start := m.nowFn().UTC()
+	m.upsertStep(ctx, store.AutomationStep{RunID: run.ID, StepKey: "agent_turn", Status: store.AutoStepRunning, StartedAt: start})
+
+	triggerCtx, err := m.renderTurnPrompt(ctx, auto, run)
+	if err != nil {
+		out.status = store.AutoRunFailed
+		out.errCode = "WEBHOOK_SCREEN_BLOCKED"
+		out.errText = err.Error()
+		out.summary = truncateRunes(err.Error(), notifyMaxRunes)
+		m.failStep(ctx, run.ID, "agent_turn", start, err.Error(), nil)
+		return
+	}
+
+	nodes, _, err := store.ParseAndValidateAutomationGraphSpec(auto.GraphSpecJSON)
+	if err != nil {
+		out.status = store.AutoRunFailed
+		out.errCode = "GRAPH_SPEC_INVALID"
+		out.errText = err.Error()
+		out.summary = truncateRunes(err.Error(), notifyMaxRunes)
+		m.failStep(ctx, run.ID, "agent_turn", start, err.Error(), nil)
+		return
+	}
+
+	sess, err := m.resolveOrCreateAutomationSession(ctx, auto, run.ID)
+	if err != nil {
+		out.status = store.AutoRunFailed
+		out.errCode = "SESSION_CREATE_FAILED"
+		out.errText = err.Error()
+		out.summary = truncateRunes(err.Error(), notifyMaxRunes)
+		m.failStep(ctx, run.ID, "agent_turn", start, err.Error(), nil)
+		return
+	}
+	out.sessionID = &sess.ID
+	_ = m.store.SetAutomationRunSession(ctx, run.ID, &sess.ID, out.checkpointRef)
+
+	grants := m.loadActiveSessionAllowRules(ctx, auto.ID)
+	idleTimeout := time.Duration(auto.IdleTimeoutSec) * time.Second
+	if idleTimeout <= 0 {
+		idleTimeout = DefaultIdleTimeoutSec * time.Second
+	}
+
+	turnCtx, cancelTurn := context.WithCancel(ctx)
+	defer cancelTurn()
+	var (
+		timerMu   sync.Mutex
+		timedOut  bool
+		idleTimer = time.AfterFunc(idleTimeout, func() {
+			timerMu.Lock()
+			timedOut = true
+			timerMu.Unlock()
+			cancelTurn()
+		})
+	)
+	defer idleTimer.Stop()
+
+	res, err := m.loop.ExecuteGraph(turnCtx, loop.GraphRunConfig{
+		SessionID:      sess.ID,
+		AutomationID:   auto.ID,
+		TriggerContext: triggerCtx,
+		Nodes:          nodes,
+		MaxSteps:       auto.MaxSteps,
+		MaxTokensIn:    auto.MaxTokensIn,
+		MaxTokensOut:   auto.MaxTokensOut,
+		Grants:         grants,
+		BoundSecrets:   parseBoundSecretsJSON(auto.SecretBindingsJSON),
+		OnActivity: func() {
+			timerMu.Lock()
+			if !timedOut {
+				idleTimer.Reset(idleTimeout)
+			}
+			timerMu.Unlock()
+		},
+	})
+	timerMu.Lock()
+	wasIdleTimeout := timedOut
+	timerMu.Unlock()
+	m.applyGraphRunOutcome(ctx, run.ID, sess.ID, start, idleTimeout, wasIdleTimeout, res, err, out)
+}
+
+func (m *Manager) applyGraphRunOutcome(
+	ctx context.Context,
+	runID, sessionID string,
+	start time.Time,
+	idleTimeout time.Duration,
+	wasIdleTimeout bool,
+	res loop.GraphRunResult,
+	err error,
+	out *runOutcome,
+) {
+	fin := m.nowFn().UTC()
+	out.permissionHits = res.PermissionHits
+	out.changed = res.AllSucceeded && res.Summary != ""
+
+	if wasIdleTimeout {
+		out.status = store.AutoRunFailed
+		out.errCode = "IDLE_TIMEOUT"
+		out.retryable = true
+		out.errText = fmt.Sprintf("automation graph idle for %s", idleTimeout)
+		out.summary = out.errText
+		m.failStep(ctx, runID, "agent_turn", start, out.errText, nil)
+		return
+	}
+	if ctx.Err() != nil {
+		out.status = store.AutoRunCancelled
+		out.errCode = "CANCELLED"
+		out.errText = ctx.Err().Error()
+		out.summary = "Automation graph cancelled"
+		m.failStep(ctx, runID, "agent_turn", start, out.errText, nil)
+		return
+	}
+	if err != nil {
+		out.status = store.AutoRunFailed
+		out.errCode = "GRAPH_START_FAILED"
+		out.retryable = isTransientAgentError(out.errCode)
+		out.errText = err.Error()
+		out.summary = truncateRunes(err.Error(), notifyMaxRunes)
+		m.failStep(ctx, runID, "agent_turn", start, err.Error(), nil)
+		return
+	}
+	if !res.AllSucceeded || res.ErrorCode != "" {
+		out.status = store.AutoRunFailed
+		out.errCode = res.ErrorCode
+		out.errText = res.ErrorText
+		out.summary = truncateRunes(res.Summary, notifyMaxRunes)
+		m.failStep(ctx, runID, "agent_turn", start, res.ErrorText, nil)
+		return
+	}
+	out.summary = truncateRunes(res.Summary, notifyMaxRunes)
+	if out.summary == "" {
+		out.summary = "Automation graph completed"
+	}
+	stepOut, _ := json.Marshal(map[string]any{
+		"session_id":      sessionID,
+		"group_id":        res.GroupID,
+		"node_count":      len(res.Runs),
+		"failed_count":    res.FailedCount,
+		"tokens_input":    res.TokensInput,
+		"tokens_output":   res.TokensOutput,
+		"permission_hits": res.PermissionHits,
+		"runs":            res.Runs,
+		"summary":         out.summary,
+	})
+	m.upsertStep(ctx, store.AutomationStep{
+		RunID: runID, StepKey: "agent_turn", Status: store.AutoStepCompleted,
 		OutputJSON: string(stepOut), StartedAt: start, FinishedAt: &fin,
 	})
 }

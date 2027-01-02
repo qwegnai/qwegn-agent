@@ -266,6 +266,26 @@ func (m *Manager) Update(ctx context.Context, id string, patch store.AutomationP
 	if err := m.validatePatchSecretPolicy(ctx, id, &patch); err != nil {
 		return store.Automation{}, false, err
 	}
+	if patch.GraphSpecJSON != nil && strings.TrimSpace(*patch.GraphSpecJSON) != "" {
+		existing, err := m.store.GetAutomation(ctx, id)
+		if err != nil {
+			return store.Automation{}, false, err
+		}
+		pm := existing.PolicyMode
+		if patch.PolicyMode != nil {
+			pm = *patch.PolicyMode
+		}
+		canon, errs := validateAutomationGraphSpec(
+			json.RawMessage(*patch.GraphSpecJSON),
+			pm,
+			m.realHomeDir,
+			m.settings.Get().Locked.ToolRules,
+		)
+		if len(errs) > 0 {
+			return store.Automation{}, false, fmt.Errorf("%w: %s", ErrInvalidAutomation, strings.Join(errs, "; "))
+		}
+		patch.GraphSpecJSON = &canon
+	}
 	updated, disabled, err := m.store.UpdateAutomation(ctx, id, patch, nil)
 	if err != nil {
 		return store.Automation{}, false, err
@@ -506,37 +526,15 @@ func (m *Manager) StartDryRun(ctx context.Context, id string) (DryRunStartResult
 	}
 	_ = m.store.SetAutomationRunSession(ctx, run.ID, &sess.ID, nil)
 
+	if strings.TrimSpace(a.GraphSpecJSON) != "" {
+		return m.startGraphDryRun(ctx, a, run, sess)
+	}
+	return m.startTurnDryRun(ctx, a, run, sess)
+}
+
+func (m *Manager) startTurnDryRun(ctx context.Context, a store.Automation, run store.AutomationRun, sess store.Session) (DryRunStartResult, error) {
 	info, err := m.loop.StartDryRunTurn(ctx, sess.ID, a.Prompt, func(res loop.AutomationTurnResult, harvested []loop.HarvestedGrantCandidate) {
-		bgCtx := context.Background()
-		for _, g := range harvested {
-			status := "candidate"
-			from := "dry_run_once"
-			if g.Source == "approved_session" && !isSecretGrantCandidate(g.ToolName, g.Pattern) {
-				status = "active"
-				from = "dry_run_session"
-			} else if g.Source == "approved_session" {
-				from = "dry_run_session"
-			}
-			_, _ = m.store.UpsertAutomationGrant(bgCtx, store.AutomationGrant{
-				AutomationID:  a.ID,
-				Pattern:       g.Pattern,
-				ToolName:      g.ToolName,
-				BlastRadius:   g.BlastRadius,
-				Status:        status,
-				HarvestedFrom: from,
-			})
-		}
-		finalStatus := store.AutoRunCompleted
-		if res.ErrorCode != "" {
-			finalStatus = store.AutoRunFailed
-		}
-		_, _ = m.store.FinalizeAutomationRun(bgCtx, run.ID, finalStatus, truncateRunes(res.AssistantText, notifyMaxRunes), nil, nil)
-		m.publishAutomationEvent("automation.dry_run.completed", a.ID, map[string]any{
-			"run_id":          run.ID,
-			"session_id":      sess.ID,
-			"harvested_count": len(harvested),
-		})
-		m.publishAutomationEvent("automation.updated", a.ID, map[string]any{"dry_run_completed": run.ID})
+		m.finalizeTurnDryRun(a.ID, run.ID, sess.ID, res, harvested)
 	})
 	if err != nil {
 		_, _ = m.store.FinalizeAutomationRun(ctx, run.ID, store.AutoRunFailed, err.Error(), nil, nil)
@@ -548,6 +546,39 @@ func (m *Manager) StartDryRun(ctx context.Context, id string) (DryRunStartResult
 		SessionID:    sess.ID,
 		TurnID:       info.TurnID,
 	}, nil
+}
+
+func (m *Manager) finalizeTurnDryRun(autoID, runID, sessID string, res loop.AutomationTurnResult, harvested []loop.HarvestedGrantCandidate) {
+	bgCtx := context.Background()
+	for _, g := range harvested {
+		status := "candidate"
+		from := "dry_run_once"
+		if g.Source == "approved_session" && !isSecretGrantCandidate(g.ToolName, g.Pattern) {
+			status = "active"
+			from = "dry_run_session"
+		} else if g.Source == "approved_session" {
+			from = "dry_run_session"
+		}
+		_, _ = m.store.UpsertAutomationGrant(bgCtx, store.AutomationGrant{
+			AutomationID:  autoID,
+			Pattern:       g.Pattern,
+			ToolName:      g.ToolName,
+			BlastRadius:   g.BlastRadius,
+			Status:        status,
+			HarvestedFrom: from,
+		})
+	}
+	finalStatus := store.AutoRunCompleted
+	if res.ErrorCode != "" {
+		finalStatus = store.AutoRunFailed
+	}
+	_, _ = m.store.FinalizeAutomationRun(bgCtx, runID, finalStatus, truncateRunes(res.AssistantText, notifyMaxRunes), nil, nil)
+	m.publishAutomationEvent("automation.dry_run.completed", autoID, map[string]any{
+		"run_id":          runID,
+		"session_id":      sessID,
+		"harvested_count": len(harvested),
+	})
+	m.publishAutomationEvent("automation.updated", autoID, map[string]any{"dry_run_completed": runID})
 }
 
 // HandleManageAutomation implements the post-prefix manage_automation tool callback.
@@ -647,6 +678,10 @@ func draftToPatch(d DraftInput) store.AutomationPatch {
 		v := d.Prompt
 		p.Prompt = &v
 	}
+	if hasRawJSON(d.GraphSpec) {
+		v := canonicalGraphSpecFromRaw(d.GraphSpec)
+		p.GraphSpecJSON = &v
+	}
 	if d.PreflightScript != "" {
 		v := d.PreflightScript
 		p.PreflightScript = &v
@@ -660,6 +695,55 @@ func draftToPatch(d DraftInput) store.AutomationPatch {
 	p.MaxTokensOut = &d.MaxTokensOut
 	p.MaxAttempts = &d.MaxAttempts
 	return p
+}
+
+func (m *Manager) startGraphDryRun(ctx context.Context, a store.Automation, run store.AutomationRun, sess store.Session) (DryRunStartResult, error) {
+	if a.PolicyMode == config.ModeReadOnly {
+		ro := config.ModeReadOnly
+		_, _ = m.store.UpdateSession(ctx, sess.ID, store.SessionPatch{ApprovalMode: &ro})
+	}
+	nodes, _, err := store.ParseAndValidateAutomationGraphSpec(a.GraphSpecJSON)
+	if err != nil {
+		_, _ = m.store.FinalizeAutomationRun(ctx, run.ID, store.AutoRunFailed, err.Error(), nil, nil)
+		return DryRunStartResult{}, fmt.Errorf("%w: %s", ErrInvalidAutomation, err.Error())
+	}
+	grants := m.loadActiveSessionAllowRules(ctx, a.ID)
+	bound := parseBoundSecretsJSON(a.SecretBindingsJSON)
+	m.wg.Go(func() {
+		bgCtx := context.Background()
+		res, execErr := m.loop.ExecuteGraph(bgCtx, loop.GraphRunConfig{
+			SessionID:      sess.ID,
+			AutomationID:   a.ID,
+			TriggerContext: a.Prompt,
+			Nodes:          nodes,
+			MaxSteps:       a.MaxSteps,
+			MaxTokensIn:    a.MaxTokensIn,
+			MaxTokensOut:   a.MaxTokensOut,
+			Grants:         grants,
+			BoundSecrets:   bound,
+		})
+		finalStatus := store.AutoRunCompleted
+		summary := res.Summary
+		if execErr != nil {
+			finalStatus = store.AutoRunFailed
+			summary = execErr.Error()
+		} else if !res.AllSucceeded {
+			finalStatus = store.AutoRunFailed
+		}
+		_, _ = m.store.FinalizeAutomationRun(bgCtx, run.ID, finalStatus, truncateRunes(summary, notifyMaxRunes), nil, nil)
+		m.publishAutomationEvent("automation.dry_run.completed", a.ID, map[string]any{
+			"run_id":          run.ID,
+			"session_id":      sess.ID,
+			"harvested_count": 0,
+		})
+		m.publishAutomationEvent("automation.updated", a.ID, map[string]any{"dry_run_completed": run.ID})
+	})
+	return DryRunStartResult{
+		AutomationID: a.ID,
+		RunID:        run.ID,
+		SessionID:    sess.ID,
+		TurnID:       "graph_" + run.ID,
+	}, nil
 }
 
 func (m *Manager) handleFSWatchFire(automationID string, env EventEnv) {
