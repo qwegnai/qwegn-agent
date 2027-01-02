@@ -674,6 +674,14 @@ func (c *subagentCoordinator) flushReadyCoalescedRetries(
 		resetNodeFlags(targetKey, st)
 		st.remDeps[targetKey] = 0
 		c.resetRetryDescendants(ctx, parentSessionID, desc, resetScope, st)
+		resetNodes := make([]*dagNode, 0, len(desc)+1)
+		resetNodes = append(resetNodes, target)
+		for dKey := range desc {
+			if dn := st.byKey[dKey]; dn != nil {
+				resetNodes = append(resetNodes, dn)
+			}
+		}
+		c.emitSubagentStarted(parentSessionID, target.run.GroupID, resetNodes, nil)
 		relaunch = append(relaunch, targetKey)
 	}
 	return relaunch, allReset

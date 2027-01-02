@@ -356,7 +356,34 @@ func TestDiamondOnFailCoalescedRetryAndWorktreeVisibility(t *testing.T) {
 
 	mgr, st, sessID, ws := newGraphTestManager(t, eng, runner, nil, config.ModeSandboxAuto)
 	parentWS = ws
+	evCh, _, _, unsub := mgr.Subscribe(t.Context(), sessID, nil)
+	defer unsub()
 	runParentTurn(t, mgr, sessID, "run diamond")
+
+	var sawRetryStarted bool
+	for drain := true; drain; {
+		select {
+		case ev := <-evCh:
+			if ev.Type != "subagent.started" {
+				continue
+			}
+			var payload struct {
+				Runs []loop.AgentRunDTO `json:"runs"`
+			}
+			if err := json.Unmarshal(ev.Payload, &payload); err == nil {
+				for _, dto := range payload.Runs {
+					if dto.NodeKey == "pkg_a" && dto.Attempt == 2 && dto.AttemptsCount >= 1 {
+						sawRetryStarted = true
+					}
+				}
+			}
+		default:
+			drain = false
+		}
+	}
+	if !sawRetryStarted {
+		t.Fatal("expected subagent.started SSE on coalesced on_fail retry with pkg_a attempt=2 and archived attempt")
+	}
 
 	if coderAttempt.Load() != 2 {
 		t.Fatalf("coderAttempt = %d, want 2 (coalesced retry from test_a + verify_a)", coderAttempt.Load())

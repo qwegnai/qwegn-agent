@@ -6,6 +6,7 @@
 import { h } from "../dom.js";
 import { renderToolCard } from "./tool-card.js";
 import { normalizeAutomation } from "../store-automations.js";
+import { graphSpecToDagData } from "./subagent-dag.js";
 
 function parseAutomationPayload(run) {
   if (!run?.output_inline) return null;
@@ -19,6 +20,7 @@ function parseAutomationPayload(run) {
 }
 
 const TRIGGER_LABELS = { interval: "Interval", cron: "Schedule", fs_watch: "File watch", webhook: "Webhook", oneshot: "One-shot" };
+const POLICY_LABELS = { "sandbox-auto": "Sandbox (Auto)", "read-only": "Read-Only", ask: "Ask" };
 
 function renderAutomationCard(run, state, opts = {}) {
   const embedded = parseAutomationPayload(run);
@@ -28,11 +30,14 @@ function renderAutomationCard(run, state, opts = {}) {
   const auto = live || embedded;
   const tone = auto.auto_paused_reason ? "error" : (auto.enabled ? "ok" : "warn");
   const statusLabel = auto.auto_paused_reason ? "Auto-Paused" : (auto.enabled ? "Active" : "Draft");
+  const graphData = graphSpecToDagData(auto.graph_spec_json);
+  const isGraph = graphData.specs.length > 0;
 
   const dryRunBtn = h("button", {
     type: "button",
     className: "btn btn-sm",
-    text: "Run Dry-Run",
+    text: "Test Run",
+    title: isGraph ? "Runs the execution graph unattended inside Seatbelt sandbox." : "Opens an interactive Ask-mode session to record permissions.",
     on: {
       click: async () => {
         dryRunBtn.disabled = true;
@@ -76,13 +81,18 @@ function renderAutomationCard(run, state, opts = {}) {
       "div",
       { className: "agent-auto-inline-head" },
       h("strong", { text: auto.name || "Untitled Automation" }),
-      h("span", { className: "agent-auto-badge", dataset: { tone }, text: statusLabel })
+      h(
+        "div",
+        { className: "agent-row-actions" },
+        isGraph ? h("span", { className: "agent-auto-badge", dataset: { tone: "running" }, text: `Graph · ${graphData.specs.length}` }) : null,
+        h("span", { className: "agent-auto-badge", dataset: { tone }, text: statusLabel })
+      )
     ),
     h(
       "div",
       { className: "agent-auto-card-meta" },
       h("span", { text: `Trigger: ${TRIGGER_LABELS[auto.trigger_type] || auto.trigger_type}` }),
-      h("span", { text: `Policy: ${auto.policy_mode}` }),
+      h("span", { text: POLICY_LABELS[auto.policy_mode] || auto.policy_mode }),
       auto.workspace_path ? h("span", { className: "mono agent-auto-path", title: auto.workspace_path, text: auto.workspace_path }) : null
     ),
     auto.auto_paused_reason ? h("p", { className: "agent-auto-pause-banner", text: auto.auto_paused_reason }) : null,

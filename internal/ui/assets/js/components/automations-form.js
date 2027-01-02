@@ -1,6 +1,7 @@
 /**
  * View C inside #agent-automations-dialog: Manual Automation Form with
- * dirty-state guard, Escape -> cancel confirm, and AbortController validation preview.
+ * dirty-state guard, smart trigger templates, optional Phase 3A graph_spec JSON,
+ * and AbortController validation preview.
  */
 
 import { h } from "../dom.js";
@@ -9,13 +10,22 @@ import { exposureLabel } from "./vault-presets.js";
 
 const TRIGGER_OPTIONS = [
   ["auto-trig-interval", "interval", "Interval"],
-  ["auto-trig-cron", "cron", "Cron"],
-  ["auto-trig-watch", "fs_watch", "Watch"],
+  ["auto-trig-cron", "cron", "Schedule"],
+  ["auto-trig-watch", "fs_watch", "File watch"],
   ["auto-trig-hook", "webhook", "Webhook"],
   ["auto-trig-once", "oneshot", "One-shot"],
 ];
 
-export function createAutomationsForm({ store, api, bridge, onCancel, onSaved }) {
+const TRIGGER_DEFAULTS = {
+  interval: '{"every":"5m"}',
+  cron: '{"expr":"0 * * * *","timezone":"UTC"}',
+  fs_watch: '{"include":["**/*.go"]}',
+  webhook: "{}",
+  oneshot: '{"run_at":""}',
+};
+const DEFAULT_TEMPLATE_SET = new Set(Object.values(TRIGGER_DEFAULTS));
+
+export function createAutomationsForm({ store, api, bridge, onCancel, onSaved, onGuideAutomation }) {
   let editingId = "";
   let dirty = false;
   let validateAbort = null;
@@ -37,11 +47,26 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
   const trigLabel = h("span", { id: "agent-auto-trig-label", className: "agent-field-label", text: "Trigger Type" });
   const trigSeg = createSegmentedRadios("agent-auto-trig-type", TRIGGER_OPTIONS, "agent-auto-trig-label");
   const cfgInput = h("textarea", { rows: "3", className: "input mono", placeholder: '{"every":"5m"}' });
-  const preflightInput = h("input", { type: "text", className: "input select-sm mono", placeholder: "Optional preflight command (exit 2 skips)" });
+  const preflightInput = h("input", { type: "text", className: "input select-sm mono", placeholder: "Optional shell command" });
   const promptInput = h("textarea", { rows: "4", className: "input", placeholder: "Instructions executed inside Seatbelt sandbox…" });
+  const graphInput = h("textarea", {
+    rows: "5",
+    className: "input mono",
+    placeholder: '[{"node_key":"chk","role":"code","goal":"Run tests","command":"go test ./..."}]',
+  });
+  const graphDetails = h(
+    "details",
+    { className: "agent-auto-section" },
+    h("summary", { text: "Execution Graph Spec (Advanced JSON, optional)" }),
+    h("div", { className: "agent-auto-field-stack" },
+      h("span", { className: "agent-vault-hint", text: "When set, runs this headless node DAG instead of a single prompt (1–8 nodes, no fork)." }),
+      graphInput
+    )
+  );
+
   const secretsListEl = h("div", { id: "agent-auto-secrets-list", className: "agent-auto-secret-list" });
   const unscreenedHookCb = h("input", { id: "agent-auto-unscreened-hook", type: "checkbox" });
-  const unscreenedHookNote = h("span", { className: "agent-vault-hint", text: "Unavailable while secrets are bound." });
+  const unscreenedHookNote = h("span", { className: "agent-vault-hint", text: "Skips prompt-injection screening; unavailable while secrets are bound." });
   const selectedSecrets = new Set();
   let availableSecrets = [];
 
@@ -49,7 +74,9 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
     const hasSecrets = selectedSecrets.size > 0;
     unscreenedHookCb.disabled = hasSecrets;
     if (hasSecrets) unscreenedHookCb.checked = false;
-    unscreenedHookNote.hidden = !hasSecrets;
+    unscreenedHookNote.textContent = hasSecrets
+      ? "Disabled while secrets are bound (screening is mandatory)."
+      : "Skips prompt-injection screening on incoming webhook payloads.";
   }
 
   function renderSecretCheckboxes() {
@@ -86,15 +113,14 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
   };
 
   const markDirty = () => { dirty = true; };
-  for (const el of [nameInput, wsInput, cfgInput, preflightInput, promptInput]) el.addEventListener("input", markDirty);
+  for (const el of [nameInput, wsInput, cfgInput, preflightInput, promptInput, graphInput]) el.addEventListener("input", markDirty);
   for (const inp of trigSeg.inputs) {
     inp.addEventListener("change", () => {
       markDirty();
-      const val = inp.value;
-      if (val === "interval" && !cfgInput.value.trim()) cfgInput.value = '{"every":"5m"}';
-      else if (val === "cron" && !cfgInput.value.trim()) cfgInput.value = '{"expr":"0 * * * *","timezone":"UTC"}';
-      else if (val === "fs_watch" && !cfgInput.value.trim()) cfgInput.value = '{"include":["**/*.go"]}';
-      else if (val === "webhook" && !cfgInput.value.trim()) cfgInput.value = '{}';
+      const cur = cfgInput.value.trim();
+      if (!cur || DEFAULT_TEMPLATE_SET.has(cur)) {
+        cfgInput.value = TRIGGER_DEFAULTS[inp.value] || "{}";
+      }
     });
   }
 
@@ -125,7 +151,16 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
     } catch (_) {
       triggerConfig = null;
     }
-    return {
+    let graphSpec;
+    const rawGraph = graphInput.value.trim();
+    if (rawGraph) {
+      try {
+        graphSpec = JSON.parse(rawGraph);
+      } catch (_) {
+        return { error: "Invalid graph_spec JSON." };
+      }
+    }
+    const draft = {
       name: nameInput.value.trim(),
       workspace_path: wsInput.value.trim(),
       trigger_type: trigType,
@@ -135,6 +170,8 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
       secret_bindings: Array.from(selectedSecrets).sort(),
       allow_unscreened_webhook: selectedSecrets.size === 0 && Boolean(unscreenedHookCb.checked),
     };
+    if (graphSpec !== undefined) draft.graph_spec = graphSpec;
+    return draft;
   }
 
   const validateBtn = h("button", {
@@ -144,10 +181,8 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
     on: {
       click: async () => {
         const draft = readDraft();
-        if (draft.trigger_config === null) {
-          setError("Invalid trigger_config JSON.");
-          return;
-        }
+        if (draft.error) return setError(draft.error);
+        if (draft.trigger_config === null) return setError("Invalid trigger_config JSON.");
         if (validateAbort) validateAbort.abort();
         validateAbort = new AbortController();
         setPreview("Validating…");
@@ -171,19 +206,17 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
   const saveBtn = h("button", {
     type: "button",
     className: "btn btn-primary btn-sm",
-    text: "Save Disabled Draft",
+    text: "Save Draft",
     on: {
       click: async () => {
         const draft = readDraft();
-        if (draft.trigger_config === null) {
-          setError("Invalid trigger_config JSON.");
-          return;
-        }
+        if (draft.error) return setError(draft.error);
+        if (draft.trigger_config === null) return setError("Invalid trigger_config JSON.");
         saveBtn.disabled = true;
         try {
           let resp;
           if (editingId) {
-            resp = await api.patchAutomation(editingId, {
+            const patch = {
               name: draft.name,
               workspace_path: draft.workspace_path,
               trigger_type: draft.trigger_type,
@@ -192,7 +225,9 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
               prompt: draft.prompt,
               secret_bindings: draft.secret_bindings,
               allow_unscreened_webhook: draft.allow_unscreened_webhook,
-            });
+              graph_spec_json: graphInput.value.trim(),
+            };
+            resp = await api.patchAutomation(editingId, patch);
           } else {
             resp = await api.createAutomation(draft);
           }
@@ -211,19 +246,34 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
     },
   });
 
+  const guidedTipBtn = onGuideAutomation
+    ? h("div", { className: "agent-auto-field-stack" },
+      h("button", {
+        type: "button",
+        className: "btn btn-sm",
+        text: "Switch to Guided Setup",
+        on: { click: () => { dirty = false; dirtyBar.hidden = true; onGuideAutomation(); } },
+      })
+    )
+    : null;
+
   const el = h(
     "section",
     { className: "agent-auto-view", dataset: { view: "form", active: "false" }, hidden: true },
     h(
       "div",
       { className: "agent-auto-form-grid" },
-      h("p", { className: "agent-vault-hint", text: "Tip: Use + New Automation (Guided Setup) to describe your schedule and preflight condition in plain English with a Pre-Save Review." }),
+      guidedTipBtn,
       h("label", { for: "agent-auto-name" }, h("span", { className: "agent-field-label", text: "Name" }), nameInput),
       h("div", { className: "agent-auto-field-stack" }, h("label", { for: "agent-auto-ws", className: "agent-field-label", text: "Workspace" }), h("div", { className: "agent-auto-input-row" }, wsInput, pickBtn)),
       h("div", { className: "agent-auto-field-stack" }, trigLabel, trigSeg.groupEl),
-      h("label", null, h("span", { className: "agent-field-label", text: "Trigger Config (Advanced JSON)" }), cfgInput),
-      h("label", null, h("span", { className: "agent-field-label", text: "Preflight Script (optional)" }), preflightInput),
+      h("label", null, h("span", { className: "agent-field-label", text: "Trigger Config (JSON)" }), cfgInput),
+      h("div", { className: "agent-auto-field-stack" },
+        h("label", null, h("span", { className: "agent-field-label", text: "Preflight Script (optional)" }), preflightInput),
+        h("span", { className: "agent-vault-hint", text: "Exit 0 runs, exit 2 skips quietly, any other non-zero fails." })
+      ),
       h("label", null, h("span", { className: "agent-field-label", text: "Prompt" }), promptInput),
+      graphDetails,
       h("fieldset", { className: "agent-vault-fieldset" }, h("legend", { text: "Secret Bindings (optional)" }), secretsListEl),
       h("div", { className: "agent-auto-field-stack" },
         h("label", { for: "agent-auto-unscreened-hook", className: "agent-vault-radio-opt" }, unscreenedHookCb, h("span", { text: "Allow unscreened webhook payloads" })),
@@ -256,9 +306,21 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
     wsInput.value = existing?.workspace_path || store.getState().activeSession?.workspace_root || "";
     const tType = existing?.trigger_type || "interval";
     for (const inp of trigSeg.inputs) inp.checked = inp.value === tType;
-    cfgInput.value = existing?.trigger_config_json || '{"every":"5m"}';
+    cfgInput.value = existing?.trigger_config_json || TRIGGER_DEFAULTS[tType] || '{"every":"5m"}';
     preflightInput.value = existing?.preflight_script || "";
     promptInput.value = existing?.prompt || "";
+    const rawGraph = String(existing?.graph_spec_json || "").trim();
+    if (rawGraph) {
+      try {
+        graphInput.value = JSON.stringify(JSON.parse(rawGraph), null, 2);
+      } catch (_) {
+        graphInput.value = rawGraph;
+      }
+      graphDetails.open = true;
+    } else {
+      graphInput.value = "";
+      graphDetails.open = false;
+    }
     selectedSecrets.clear();
     try {
       const parsed = JSON.parse(existing?.secret_bindings_json || "[]");
@@ -271,7 +333,7 @@ export function createAutomationsForm({ store, api, bridge, onCancel, onSaved })
       availableSecrets = Array.isArray(res?.secrets) ? res.secrets : [];
       renderSecretCheckboxes();
     }).catch(() => {});
-    saveBtn.textContent = editingId ? "Save Changes" : "Save Disabled Draft";
+    saveBtn.textContent = editingId ? "Save Changes" : "Save Draft";
   }
 
   return {

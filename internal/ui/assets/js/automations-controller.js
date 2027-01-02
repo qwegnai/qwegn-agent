@@ -131,7 +131,11 @@ export function createAutomationsController({ store, api, bridge, rootEl, confir
     try {
       const res = await api.dryRunAutomation(autoItem.id);
       if (res?.session_id) {
-        bridge?.showToast?.("Dry-run started in interactive Ask mode.", false);
+        const isGraph = Boolean(autoItem?.graph_spec_json && String(autoItem.graph_spec_json).trim());
+        bridge?.showToast?.(
+          isGraph ? "Graph test run started in unattended Seatbelt sandbox." : "Test run started in interactive Ask mode.",
+          false
+        );
         await onOpenSession?.(res.session_id);
       }
       return res;

@@ -139,7 +139,13 @@
     .agent-mcp-add-btn,
     .agent-context-chip-x,
     .agent-attachment-remove,
-    .agent-warning-dismiss-btn
+    .agent-warning-dismiss-btn,
+    .agent-subagent-summary,
+    .agent-subagent-out > summary,
+    .agent-auto-section > summary,
+    .agent-subagent-view-btn,
+    .agent-subagent-batch-chip,
+    .agent-subagent-stats .btn-sm
   ) {
     min-inline-size: 44px;
     min-block-size: 44px;

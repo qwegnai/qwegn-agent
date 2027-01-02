@@ -27,7 +27,7 @@
   & input:not([type="checkbox"], [type="radio"]),
   & textarea { min-block-size: var(--agent-target-min); }
 
-  & [aria-disabled="true"] { opacity: 0.62; cursor: not-allowed; }
+  & [aria-disabled="true"] { opacity: 0.65; cursor: not-allowed; }
 }
 
 #agent-root :focus-visible,

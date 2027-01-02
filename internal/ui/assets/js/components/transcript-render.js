@@ -100,7 +100,7 @@ function findToolRunForPart(msg, part, toolRunsById) {
 
 export function renderEmptyConversationStage(rootEl, emptyStageEl, composerInput, state) {
   const sess = state.activeSession;
-  const isEmpty = !sess || (state.messages.length === 0 && !state.liveTurn);
+  const isEmpty = !sess || (state.messages.length === 0 && !state.liveTurn && (state.subagents?.length || 0) === 0);
   rootEl.classList.toggle("is-empty-chat", isEmpty);
   emptyStageEl.hidden = !isEmpty;
   if (!isEmpty) return;

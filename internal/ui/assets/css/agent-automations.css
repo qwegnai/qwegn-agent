@@ -129,12 +129,12 @@
 :is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="running"] { color: var(--accent, #67c8ff); background: var(--accent-soft, rgba(103, 200, 255, 0.12)); }
 :is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="warn"] { color: var(--agent-warn-ink, #fbbf24); background: var(--agent-warn-bg, rgba(240, 180, 41, 0.13)); }
 :is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="error"] { color: var(--error, #f87171); background: var(--error-soft, rgba(248, 113, 113, 0.14)); }
-:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="muted"] { color: #cbd5e1; background: rgba(203, 213, 225, 0.12); }
+:is(.agent-auto-badge, .agent-auto-dock-glyph)[data-tone="muted"] { color: var(--ink-secondary, #cbd5e1); background: rgba(203, 213, 225, 0.12); }
 
 /* Sidebar dock parity: the Automations count badge mirrors the soft MCP summary pill
  * (faint border + neutral background at rest) so both dock headers read identically. */
 .agent-auto-dock-title > .agent-auto-badge { border-color: rgba(255, 255, 255, 0.14); }
-.agent-auto-dock-title > .agent-auto-badge[data-tone="muted"] { color: #cdd4e0; background: rgba(255, 255, 255, 0.05); border-color: rgba(255, 255, 255, 0.1); }
+.agent-auto-dock-title > .agent-auto-badge[data-tone="muted"] { color: var(--ink-secondary, #cdd4e0); background: rgba(255, 255, 255, 0.05); border-color: rgba(255, 255, 255, 0.1); }
 
 /* Inline transcript <automation-card> */
 .agent-auto-inline-card {
@@ -172,6 +172,7 @@
 
 /* Slide-Over Drawer Shell */
 dialog#agent-automations-dialog { box-sizing: border-box; inline-size: min(480px, 94vw); }
+dialog#agent-automations-dialog .agent-drawer-sheet { container: auto-drawer / inline-size; }
 dialog#agent-automations-dialog .agent-drawer-head {
   flex-wrap: nowrap;
   gap: 8px;
@@ -181,7 +182,7 @@ dialog#agent-automations-dialog .agent-drawer-head {
 dialog#agent-automations-dialog .agent-drawer-title { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 dialog#agent-automations-dialog .agent-row-actions { flex-wrap: nowrap; gap: 6px; }
 dialog#agent-automations-dialog .btn { white-space: nowrap; }
-dialog#agent-automations-dialog .btn-danger { color: #fca5a5; }
+dialog#agent-automations-dialog .btn-danger { color: var(--agent-diff-del-ink, #fca5a5); }
 dialog#agent-automations-dialog .agent-drawer-foot { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
 dialog#agent-automations-dialog .agent-drawer-foot > .agent-row-actions { justify-content: flex-end; flex-wrap: nowrap; }
 
@@ -215,7 +216,7 @@ dialog#agent-automations-dialog .agent-drawer-foot > .agent-row-actions { justif
 #agent-root .agent-auto-filter-chip:hover { border-color: rgba(255, 255, 255, 0.4); background: rgba(255, 255, 255, 0.05); }
 #agent-root .agent-auto-filter-chip[aria-pressed="true"] { border-color: var(--accent, #67c8ff); background: var(--accent-soft, rgba(103, 200, 255, 0.12)); color: var(--accent, #67c8ff); }
 @media (pointer: coarse) {
-  #agent-root .agent-auto-filter-chip { min-block-size: 36px; block-size: auto; padding: 4px 12px; }
+  #agent-root .agent-auto-filter-chip { block-size: auto; padding: 4px 12px; }
 }
 
 /* Cards & Metadata — single-line headers and non-wrapping meta row */
@@ -341,8 +342,16 @@ dialog#agent-automations-dialog .agent-drawer-foot > .agent-row-actions { justif
   border-radius: var(--radius-sm, 6px);
   border: 1px solid rgba(248, 113, 113, 0.48);
   background: var(--error-soft, rgba(248, 113, 113, 0.14));
-  color: #fca5a5;
+  color: var(--agent-diff-del-ink, #fca5a5);
   font-size: 12px;
+}
+
+@container auto-drawer (max-width: 420px) {
+  dialog#agent-automations-dialog .agent-drawer-head { flex-wrap: wrap; }
+  dialog#agent-automations-dialog .agent-drawer-head .agent-row-actions { flex-wrap: wrap; }
+  .agent-auto-insp-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .agent-auto-pipeline { grid-template-columns: 1fr; }
+  .agent-auto-form-grid .agent-segmented { grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); }
 }
 .agent-auto-dirty-bar {
   display: flex;

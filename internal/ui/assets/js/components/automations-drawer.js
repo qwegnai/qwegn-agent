@@ -7,12 +7,13 @@
 import { h, replaceContent } from "../dom.js";
 import { createAutomationsInspector } from "./automations-inspector.js";
 import { createAutomationsForm } from "./automations-form.js";
+import { graphSpecToDagData } from "./subagent-dag.js";
 
 const FILTERS = [
   ["all", "All"],
   ["enabled", "Active"],
-  ["disabled", "Disabled"],
-  ["paused", "Needs Attention"],
+  ["disabled", "Draft"],
+  ["paused", "Auto-Paused"],
 ];
 
 function shortWorkspace(p) {
@@ -29,6 +30,8 @@ const TRIGGER_LABELS = {
   oneshot: "One-shot",
 };
 
+const POLICY_LABELS = { "sandbox-auto": "Sandbox (Auto)", "read-only": "Read-Only", ask: "Ask" };
+
 function autoStatePill(auto) {
   if (auto.auto_paused_reason) return { tone: "error", label: "Auto-Paused" };
   if (auto.enabled) return { tone: "ok", label: "Active" };
@@ -40,6 +43,7 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
   let activeFilter = "all";
   let searchQuery = "";
   let selectedId = "";
+  let lastListSig = "";
   let openerEl = null;
   const focusStack = []; // [{ view, autoId, triggerEl }]
 
@@ -131,7 +135,7 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
     onDeleted: () => {
       focusStack.length = 0;
       selectedId = "";
-      switchView("list", "backward", () => {
+      switchView("list", () => {
         const firstCard = listContainer.querySelector("[data-auto-id]");
         if (firstCard instanceof HTMLElement) firstCard.focus();
         else if (newManualBtn.isConnected) newManualBtn.focus();
@@ -148,6 +152,7 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
     api,
     bridge,
     onCancel: () => popView(),
+    onGuideAutomation: onGuideAutomation ? () => { close(); void onGuideAutomation(); } : null,
     onSaved: async (saved) => {
       store.upsertAutomation(saved);
       selectedId = saved.id;
@@ -201,7 +206,7 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
     if (openerEl && openerEl.isConnected) openerEl.focus();
   });
 
-  function switchView(next, _dir = "forward", restoreFocus = null) {
+  function switchView(next, restoreFocus = null) {
     activeView = next;
     const isList = next === "list";
     const isInsp = next === "inspector";
@@ -216,14 +221,17 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
     titleEl.textContent = isForm ? (form.isEditing() ? "Edit Automation" : "New Automation") : (isInsp ? "Automation Inspector" : "Automations");
     guideBtn.hidden = !isList;
     newManualBtn.hidden = !isList;
-    if (isList) renderList(store.getState());
+    if (isList) {
+      lastListSig = "";
+      renderList(store.getState());
+    }
     if (restoreFocus) restoreFocus();
   }
 
   function popView() {
     const prev = focusStack.pop();
     const targetView = prev?.view || "list";
-    switchView(targetView, "backward", () => {
+    switchView(targetView, () => {
       if (prev?.triggerEl && prev.triggerEl.isConnected) {
         prev.triggerEl.focus();
         return;
@@ -243,8 +251,10 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
       if (sum.low_power) parts.push("Low power");
       if (sum.interactive_busy) parts.push("Yielding to chat");
       summaryEl.textContent = parts.join("  ");
+      summaryEl.title = "Active background worker slots and filesystem watch directories";
     } else {
       summaryEl.textContent = "";
+      summaryEl.title = "";
     }
     const allItems = Array.from((state.automationsById || new Map()).values());
     const items = allItems
@@ -256,6 +266,11 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
         return true;
       })
       .sort((a, b) => a.name.localeCompare(b.name));
+
+    const sig = `${activeFilter}|${searchQuery}|${items.map((a) => `${a.id}:${a.enabled}:${a.auto_paused_reason || ""}:${a.revision}:${a.graph_spec_json ? 1 : 0}`).join(";")}`;
+    if (sig === lastListSig) return;
+    lastListSig = sig;
+    const focusedAutoId = document.activeElement instanceof HTMLElement ? document.activeElement.dataset?.autoId || "" : "";
 
     if (allItems.length === 0) {
       replaceContent(listContainer, [
@@ -277,6 +292,7 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
     }
     replaceContent(listContainer, items.map((a) => {
       const pill = autoStatePill(a);
+      const graphCount = graphSpecToDagData(a.graph_spec_json).specs.length;
       return h(
         "article",
         { className: "agent-auto-card" },
@@ -289,30 +305,38 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
             dataset: { autoId: a.id, action: "inspect" },
             on: { click: (ev) => openInspector(a.id, ev.currentTarget, true) },
           }, h("strong", { text: a.name || "Untitled" })),
-          h("span", { className: "agent-auto-badge", dataset: { tone: pill.tone }, text: pill.label })
+          h("div", { className: "agent-row-actions" },
+            graphCount > 0 ? h("span", { className: "agent-auto-badge", dataset: { tone: "running" }, text: `Graph · ${graphCount}` }) : null,
+            h("span", { className: "agent-auto-badge", dataset: { tone: pill.tone }, text: pill.label })
+          )
         ),
         h(
           "div",
           { className: "agent-auto-card-meta" },
           h("span", { text: TRIGGER_LABELS[a.trigger_type] || a.trigger_type }),
-          h("span", { text: a.policy_mode }),
+          h("span", { text: POLICY_LABELS[a.policy_mode] || a.policy_mode }),
           a.workspace_path ? h("span", { className: "mono agent-auto-path", title: a.workspace_path, text: shortWorkspace(a.workspace_path) }) : null
         )
       );
     }));
+    if (focusedAutoId) {
+      const safeId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(focusedAutoId) : focusedAutoId.replace(/"/g, "");
+      const restored = listContainer.querySelector(`[data-auto-id="${safeId}"]`);
+      if (restored instanceof HTMLElement) restored.focus();
+    }
   }
 
-  async function openInspector(id, triggerEl = null, push = true, animate = true) {
+  async function openInspector(id, triggerEl = null, push = true) {
     if (push) focusStack.push({ view: activeView, autoId: selectedId || id, triggerEl });
     selectedId = id;
-    switchView("inspector", "forward", null, animate);
+    switchView("inspector", () => inspector.focusInitial?.());
     await inspector.load(id);
   }
 
   function openForm(existing, triggerEl = null) {
     focusStack.push({ view: activeView, autoId: selectedId, triggerEl });
     form.load(existing);
-    switchView("form", "forward");
+    switchView("form");
   }
 
   function showDialog() {
@@ -343,17 +367,15 @@ export function createAutomationsDrawer(rootEl, { store, api, bridge, controller
 
   return {
     open(automationId = "") {
-      const wasOpen = dialog.open;
       showDialog();
-      if (automationId) openInspector(automationId, null, true, wasOpen);
-      else switchView("list", "backward", null, wasOpen);
+      if (automationId) openInspector(automationId, null, true);
+      else switchView("list");
     },
     openNewManual() {
-      const wasOpen = dialog.open;
       showDialog();
       focusStack.length = 0;
       form.load(null);
-      switchView("form", "forward", null, wasOpen);
+      switchView("form");
     },
     close,
     update(state) {

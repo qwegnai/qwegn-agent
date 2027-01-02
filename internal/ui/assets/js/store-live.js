@@ -145,14 +145,18 @@ export function applySubagentSse(state, eventName, data) {
     return;
   }
   if (eventName === "subagent.progress" && data?.subagent_id) {
+    const nextStatus = data.status || "running";
+    const clearErr = nextStatus === "running" || nextStatus === "queued";
     state.subagents = (state.subagents || []).map((r) => {
       if (r.id !== data.subagent_id) return r;
       const liveOutput = typeof data.output_tail === "string" ? data.output_tail : r.live_output;
       return {
         ...r,
-        status: data.status || "running",
+        status: nextStatus,
         steps_used: data.step ?? r.steps_used,
         live_output: liveOutput,
+        error_text: clearErr ? null : r.error_text,
+        failure_class: clearErr ? "" : r.failure_class,
       };
     });
     return;

@@ -59,7 +59,7 @@ export function createTranscript(container, store, api, bridge, callbacks) {
   const lastToolStatusById = new Map();
   const isAutoCollapseTools = () => { try { return window.localStorage?.getItem("qwg.agent.autoCollapseSucceededTools") !== "false"; } catch (_) { return true; } };
   const announcedQuestions = new Set();
-  const sessionPanels = createSessionPanels({ store, api, bridge, rootEl: callbacks.rootEl, onOpenAutomations: callbacks.onOpenAutomations });
+  const sessionPanels = createSessionPanels({ store, api, bridge, rootEl: callbacks.rootEl, toolDialogs: callbacks.toolDialogs, onOpenAutomations: callbacks.onOpenAutomations });
   const emptyStageEl = h("div", { id: "agent-empty-stage", className: "agent-empty-stage", hidden: true });
   const historyHostEl = h("div", { className: "agent-history-host" });
   const liveHostEl = h("div", { className: "agent-live-host" });

@@ -13,7 +13,8 @@ import { createSubagentPanel } from "./subagent-panel.js";
  * Constructs and coordinates the Plan, Subagent, Background Process, and Automation banners.
  * @param {{ store: Record<string, any>, api: Record<string, any>, bridge: Record<string, any>, rootEl: HTMLElement, onOpenAutomations?: (id: string) => void }} ctx
  */
-export function createSessionPanels({ store, api, bridge, rootEl, onOpenAutomations }) {
+export function createSessionPanels({ store, api, bridge, rootEl, toolDialogs, onOpenAutomations }) {
+  let lastAutoId = "";
   const autoBannerText = h("span", { text: "Automation Run" });
   const autoBannerEl = h(
     "div",
@@ -23,7 +24,7 @@ export function createSessionPanels({ store, api, bridge, rootEl, onOpenAutomati
       type: "button",
       className: "btn btn-sm",
       text: "Back to Automation",
-      on: { click: () => onOpenAutomations?.("") },
+      on: { click: () => onOpenAutomations?.(lastAutoId) },
     })
   );
 
@@ -43,7 +44,7 @@ export function createSessionPanels({ store, api, bridge, rootEl, onOpenAutomati
       }
     },
   });
-  const subagentPanel = createSubagentPanel({ api, bridge, rootEl });
+  const subagentPanel = createSubagentPanel({ api, bridge, rootEl, toolDialogs });
   const processPanel = createProcessPanel({ api, bridge, rootEl });
 
   function updateAutoBanner(state) {
@@ -52,9 +53,27 @@ export function createSessionPanels({ store, api, bridge, rootEl, onOpenAutomati
     autoBannerEl.hidden = !isAuto;
     if (!isAuto) return;
     const isDryRun = String(sess.title || "").startsWith("[Dry-Run]");
-    autoBannerText.textContent = isDryRun
-      ? "Dry-Run Session: approve actions to harvest automation grants."
-      : "Automation Run: unattended sandbox execution history.";
+    const cleanTitle = String(sess.title || "").replace(/^\[Dry-Run\]\s*/i, "").trim().toLowerCase();
+    let matched = null;
+    if (state.automationsById instanceof Map) {
+      for (const a of state.automationsById.values()) {
+        if (cleanTitle && String(a.name || "").toLowerCase().startsWith(cleanTitle.slice(0, 20))) {
+          matched = a;
+          lastAutoId = a.id;
+          break;
+        }
+      }
+    }
+    const isGraph = Boolean(matched?.graph_spec_json) || ((state.agentEdges?.length || 0) > 0 && (state.messages?.length || 0) === 0);
+    if (isDryRun && isGraph) {
+      autoBannerText.textContent = "Graph Test Run: executing unattended inside the Seatbelt sandbox.";
+    } else if (isDryRun) {
+      autoBannerText.textContent = "Test Run Session: approve actions to record automation permissions.";
+    } else {
+      autoBannerText.textContent = isGraph
+        ? "Automation Graph Run: unattended Seatbelt execution history."
+        : "Automation Run: unattended sandbox execution history.";
+    }
   }
 
   return {

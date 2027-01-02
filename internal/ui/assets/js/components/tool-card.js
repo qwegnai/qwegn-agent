@@ -25,6 +25,18 @@ function summarizeToolTarget(run) {
   if (run.edited_path) return run.edited_path;
   const args = run.args;
   if (!args || typeof args !== "object") return "";
+  if (run.tool_name === "delegate_task") {
+    const action = String(args.action || "spawn").trim();
+    if (action === "spawn" && Array.isArray(args.tasks) && args.tasks.length > 0) {
+      const names = args.tasks.map((t) => t?.id || t?.role || "task").slice(0, 4).join(", ");
+      const more = args.tasks.length > 4 ? ", …" : "";
+      const summary = `${action} · ${args.tasks.length} node${args.tasks.length === 1 ? "" : "s"} (${names}${more})`;
+      return summary.length > 72 ? `${summary.slice(0, 72)}…` : summary;
+    }
+    const target = String(args.node_key || args.subagent_id || args.group || "").trim();
+    const label = target ? `${action} · ${target}` : action;
+    return label.length > 72 ? `${label.slice(0, 72)}…` : label;
+  }
   const str = String(args.path || args.url || args.dest_path || args.command || args.query || args.question || args.title || args.server_name || args.subagent_id || args.action || args.pattern || "").replace(/\s+/g, " ").trim();
   return str.length > 72 ? `${str.slice(0, 72)}…` : str;
 }
