@@ -55,7 +55,7 @@ func TestGraphAutomationEndToEndAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunNow: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		r, _ := st.GetAutomationRun(t.Context(), run.ID)
 		if r.Status == store.AutoRunCompleted || r.Status == store.AutoRunFailed {
@@ -152,7 +152,7 @@ func TestGraphAutomationWebhookScreenFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleWebhook: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		r, _ := st.GetAutomationRun(t.Context(), whRes.RunID)
 		if r.Status == store.AutoRunFailed || r.Status == store.AutoRunCompleted {

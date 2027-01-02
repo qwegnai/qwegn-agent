@@ -54,5 +54,5 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("check_macho.go: PASS (%s: darwin/arm64, %d allowed system dylibs)\n", path, len(libs))
+	fmt.Printf("check_macho: PASS (%s: darwin/arm64, %d allowed system dylibs)\n", path, len(libs))
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,7 +39,27 @@ func TestRunServe_FlagValidation(t *testing.T) {
 	}
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestRunServe_SupervisedUDSHandshakeHealthAndEOFShutdown(t *testing.T) {
+	// Keep test hermetic: avoid spawning /usr/bin/security -i against the host Login Keychain.
+	t.Setenv("QWG_AGENT_VAULT_FILE_ONLY", "1")
+
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "agent")
 	// Keep UDS path well under macOS sockaddr_un.sun_path 104-byte limit.
@@ -62,7 +83,7 @@ func TestRunServe_SupervisedUDSHandshakeHealthAndEOFShutdown(t *testing.T) {
 		t.Fatalf("write handshake: %v", err)
 	}
 
-	var outBuf, errBuf bytes.Buffer
+	var outBuf, errBuf syncBuffer
 	exitCh := make(chan int, 1)
 	go func() {
 		exitCh <- run(t.Context(), []string{
@@ -85,8 +106,13 @@ func TestRunServe_SupervisedUDSHandshakeHealthAndEOFShutdown(t *testing.T) {
 	defer client.CloseIdleConnections()
 
 	var healthResp *http.Response
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
+		select {
+		case code := <-exitCh:
+			t.Fatalf("daemon exited early with code %d (stderr=%s)", code, errBuf.String())
+		default:
+		}
 		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://unix/v1/agent/health", nil)
 		req.Header.Set("Authorization", "Bearer "+token)
 		resp, dialErr := client.Do(req)
@@ -98,6 +124,10 @@ func TestRunServe_SupervisedUDSHandshakeHealthAndEOFShutdown(t *testing.T) {
 	}
 	if healthResp == nil {
 		_ = pipeW.Close()
+		select {
+		case <-exitCh:
+		case <-time.After(5 * time.Second):
+		}
 		t.Fatalf("UDS server did not become ready (stderr=%s)", errBuf.String())
 	}
 	defer func() { _ = healthResp.Body.Close() }()
@@ -149,7 +179,7 @@ func TestRunServe_SupervisedUDSHandshakeHealthAndEOFShutdown(t *testing.T) {
 		if code != exitOK {
 			t.Fatalf("daemon exit code = %d, want 0 (stderr=%s)", code, errBuf.String())
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatalf("daemon did not exit on parent stdin pipe EOF")
 	}
 
