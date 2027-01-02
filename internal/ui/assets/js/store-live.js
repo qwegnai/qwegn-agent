@@ -134,7 +134,9 @@ export function applySubagentSse(state, eventName, data) {
   if (eventName === "subagent.started") {
     const incoming = Array.isArray(data?.runs) ? data.runs : [];
     const byId = new Map((state.subagents || []).map((r) => [r.id, r]));
-    for (const r of incoming) if (r?.id) byId.set(r.id, { ...r });
+    for (const r of incoming) {
+      if (r?.id) byId.set(r.id, { ...r, live_output: "" });
+    }
     state.subagents = Array.from(byId.values());
     const edges = Array.isArray(data?.edges) ? data.edges : [];
     const edgeById = new Map((state.agentEdges || []).map((e) => [e.id, e]));
@@ -143,18 +145,25 @@ export function applySubagentSse(state, eventName, data) {
     return;
   }
   if (eventName === "subagent.progress" && data?.subagent_id) {
-    state.subagents = (state.subagents || []).map((r) =>
-      r.id === data.subagent_id ? { ...r, status: data.status || "running", steps_used: data.step ?? r.steps_used } : r
-    );
+    state.subagents = (state.subagents || []).map((r) => {
+      if (r.id !== data.subagent_id) return r;
+      const liveOutput = typeof data.output_tail === "string" ? data.output_tail : r.live_output;
+      return {
+        ...r,
+        status: data.status || "running",
+        steps_used: data.step ?? r.steps_used,
+        live_output: liveOutput,
+      };
+    });
     return;
   }
   if (eventName === "subagent.completed" && data?.run?.id) {
     const idx = (state.subagents || []).findIndex((r) => r.id === data.run.id);
     if (idx >= 0) {
-      state.subagents[idx] = { ...state.subagents[idx], ...data.run };
+      state.subagents[idx] = { ...state.subagents[idx], ...data.run, live_output: "" };
       state.subagents = state.subagents.slice();
     } else {
-      state.subagents = [...(state.subagents || []), { ...data.run }];
+      state.subagents = [...(state.subagents || []), { ...data.run, live_output: "" }];
     }
   }
 }

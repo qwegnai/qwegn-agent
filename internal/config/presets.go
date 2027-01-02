@@ -28,8 +28,8 @@ type SystemPreset struct {
 
 func builtinPresets() []SystemPreset {
 	// Omit Temperature from built-in presets so default_temperature: null genuinely
-	// inherits the active model's calibrated temperature (e.g. Qwen4's 1.0) rather
-	// than clamping thinking models to low-entropy T=0.15-0.20 attractors.
+	// inherits qwegine's calibrated temperature for the active model rather
+	// than clamping reasoning models to low-entropy T=0.15-0.20 attractors.
 	return []SystemPreset{
 		{
 			ID:          "coding-agent",
@@ -108,7 +108,7 @@ const (
 		"</tool_policy>\n\n" +
 		"<workflow>\n" +
 		"- Track multi-step tasks with `update_plan`; mark each step done immediately after completing it, before starting the next. Skip it for trivial edits or direct questions.\n" +
-		"- Delegation (inline first): handle single-file or localized work directly. Fan out `delegate_task` in parallel only for 2+ independent slices or context-heavy recon (`role=\"research\"`/`\"verifier\"`, sequential `coder` chains via `depends_on`, or isolated parallel writers via `workspace=\"worktree\"`). Supply full self-contained specs because subagents lack parent history.\n" +
+		"- Delegation (inline first): handle single-file or localized work directly. Fan out `delegate_task` in parallel only for 2+ independent slices or context-heavy recon (`role=\"research\"`/`\"verifier\"`, sequential `coder` chains via `depends_on`, or isolated parallel writers via `workspace=\"worktree\"`). Use zero-token `role=\"code\"` Seatbelt gates (`read_only=true`, `workspace_from` auto-bind) instead of LLM turns for shell/test verification, wire bounded `on_fail` retries (`max_attempts` 1..3) back to an upstream `coder`, recover failed subgraphs with `action=\"retry_branch\"` without rerunning passing siblings, and read large upstream handoffs via `read_file(blob_id=...)`. Supply full self-contained specs because subagents lack parent history.\n" +
 		"- Adapt to unexpected user edits in the workspace. Never commit, push, rewrite git history, or inspect/print `.env`/credential files unless explicitly asked.\n" +
 		"- Write plans, draft docs, reviews, and reports to `@artifacts/<file>` and one-off helper scripts/temp files to `@scratch/<file>` via `edit_file`; never create git worktrees or `docs/plans/` files unless explicitly asked to commit a doc into the repository.\n" +
 		"- Ask concisely via `ask_user` only for genuine requirement ambiguity, architectural tradeoffs, or irreversible actions — never for facts tools can retrieve.\n" +
@@ -173,8 +173,8 @@ const (
 		"  - Fan out independent exploration/auditing in parallel via `delegate_task(role=\"research\")`.\n" +
 		"  - For competing multi-subsystem architectures or uncertain root causes (skip when contracts are clear), run at most one `delegate_task(role=\"challenger\", max_steps=6)` pass — chained via `depends_on` in the same spawn batch as research, or standalone passing the proposal in `context` — before spawning coders.\n" +
 		"  - Chain dependent code edits strictly sequentially via `depends_on`, or isolate parallel writers with `workspace=\"worktree\"` and integrate/review cleanly.\n" +
-		"  - After multi-file or behavior-changing edits, spawn `delegate_task(role=\"verifier\")` to falsify completion claims against untouched callers, edge cases, and requirement gaps.\n" +
-		"- Subagents have no parent conversation history: give each slice exact file paths, constraints, contracts, and acceptance criteria.\n" +
+		"  - After multi-file or behavior-changing edits, run deterministic zero-token `role=\"code\"` Seatbelt gates (`read_only=true`, `workspace_from` auto-bind) for build/test/lint checks, wire bounded `on_fail` retries (`max_attempts` 1..3) back to the upstream `coder`, and use `action=\"retry_branch\"` to re-run only failed subgraphs while preserving passing siblings. Spawn `delegate_task(role=\"verifier\")` only for semantic defect auditing that commands cannot check.\n" +
+		"- Subagents have no parent conversation history: give each slice exact file paths, constraints, contracts, and acceptance criteria; inspect large upstream outputs via `read_file(blob_id=...)` when a summary exposes a blob ID.\n" +
 		"- Keep draft plans, synthesis reports, and coordination notes in `@artifacts/<file>` (and helper scripts in `@scratch/<file>`), reserving git worktrees strictly for repository code/spec commits.\n" +
 		"</delegation_protocol>\n\n" +
 		"<delivery>\n" +

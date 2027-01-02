@@ -12,6 +12,7 @@ import (
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
+	"github.com/qwegnai/qwegn-agent/internal/vault"
 )
 
 const (
@@ -131,6 +132,45 @@ func (c *subagentCoordinator) insertBatchEdges(
 		}
 	}
 	return edges, nil
+}
+
+// RetrySubagentBranch restarts a failed/cancelled/blocked node and its transitive
+// depends_on descendants asynchronously without spawning a parent LLM turn.
+func (m *Manager) RetrySubagentBranch(ctx context.Context, runID string) (SubagentRetryDTO, error) {
+	if m.subagents == nil {
+		return tools.DelegateTaskResult{}, errors.New("subagent coordinator unavailable")
+	}
+	run, err := m.store.GetAgentRun(ctx, runID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return tools.DelegateTaskResult{}, ErrSubagentNotFound
+		}
+		return tools.DelegateTaskResult{}, err
+	}
+	parentSess, err := m.store.GetSession(ctx, run.ParentSessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return tools.DelegateTaskResult{}, ErrSubagentNotFound
+		}
+		return tools.DelegateTaskResult{}, err
+	}
+	m.mu.Lock()
+	_, busy := m.activeRuns[parentSess.ID]
+	m.mu.Unlock()
+	if busy {
+		return tools.DelegateTaskResult{}, ErrSessionBusy
+	}
+	syntheticParent := &activeRun{
+		sessionID:  parentSess.ID,
+		autopilot:  ResolveSessionAutopilot(parentSess.ParamsJSON).Enabled,
+		unattended: false,
+		redactor:   vault.NewSessionRedactor(),
+	}
+	return m.subagents.handleRetryBranch(ctx, syntheticParent, parentSess, tools.DelegateTaskRequest{
+		Action:     "retry_branch",
+		SubagentID: runID,
+		Wait:       false,
+	})
 }
 
 func (c *subagentCoordinator) handleRetryBranch(

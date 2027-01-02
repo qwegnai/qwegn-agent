@@ -657,6 +657,21 @@ func (m *Manager) emitSubagentProgress(parentSessionID, subagentID string, step,
 	})
 }
 
+func (m *Manager) emitSubagentCodeOutput(parentSessionID, subagentID, outputTail string) {
+	payload, _ := json.Marshal(map[string]any{
+		"subagent_id": subagentID,
+		"status":      string(store.AgentRunRunning),
+		"step":        1,
+		"max_steps":   1,
+		"output_tail": outputTail,
+	})
+	m.hub.Publish(parentSessionID, Event{
+		Type:      "subagent.progress",
+		Payload:   payload,
+		Timestamp: m.nowFn().UTC(),
+	})
+}
+
 func (c *subagentCoordinator) emitSubagentCompleted(parentSessionID string, run store.AgentRun) {
 	payload, _ := json.Marshal(map[string]any{
 		"run": ToAgentRunDTO(run),

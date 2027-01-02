@@ -82,6 +82,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/agent/approvals/{id}", s.handleResolveApproval)
 	mux.HandleFunc("POST /v1/agent/questions/{id}/answer", s.handleAnswerQuestion)
 	mux.HandleFunc("POST /v1/agent/subagents/{id}/stop", s.handleStopSubagent)
+	mux.HandleFunc("POST /v1/agent/subagents/{id}/retry-branch", s.handleRetrySubagentBranch)
 	mux.HandleFunc("POST /v1/agent/subagents/{id}/merge", s.handleMergeSubagent)
 	mux.HandleFunc("POST /v1/agent/subagents/{id}/discard", s.handleDiscardSubagent)
 	mux.HandleFunc("GET /v1/agent/subagents/{id}/diff", s.handleSubagentDiff)

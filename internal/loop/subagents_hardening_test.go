@@ -2,6 +2,7 @@ package loop_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -406,4 +407,176 @@ func TestRetryBranchReadOnlyGuardAndMergeActiveGroupBusy(t *testing.T) {
 		}
 		close(release)
 	})
+}
+
+func TestToAgentRunDTODecodesAttempts(t *testing.T) {
+	t.Parallel()
+
+	dto := loop.ToAgentRunDTO(store.AgentRun{
+		ID:           "run-1",
+		GroupID:      "g1",
+		NodeKey:      "chk",
+		Role:         store.AgentRoleCode,
+		Status:       store.AgentRunSucceeded,
+		Attempt:      2,
+		MaxAttempts:  3,
+		AttemptsJSON: `[{"attempt":1,"status":"failed","failure_class":"failed_verification","error_text":"exit 1","output_summary":"fail summary","output_blob_id":"abc123","steps_used":1,"tokens_input":10,"tokens_output":20,"finished_at_ms":1700000000000}]`,
+	})
+	if dto.AttemptsCount != 1 || len(dto.Attempts) != 1 {
+		t.Fatalf("expected 1 decoded attempt, got count=%d len=%d", dto.AttemptsCount, len(dto.Attempts))
+	}
+	a := dto.Attempts[0]
+	if a.Attempt != 1 || a.Status != "failed" || a.FailureClass != "failed_verification" || a.ErrorText != "exit 1" || a.OutputBlobID != "abc123" || a.TokensOutput != 20 {
+		t.Fatalf("unexpected decoded attempt: %+v", a)
+	}
+}
+
+func TestCodeNodeEmitsLiveOutputTail(t *testing.T) {
+	t.Parallel()
+
+	runner := &fakeCodeRunner{
+		runFn: func(_ context.Context, req sandbox.ShellRequest) (sandbox.ShellResult, error) {
+			if req.OnOutput != nil {
+				req.OnOutput("stdout", []byte("running checks...\n"))
+			}
+			return sandbox.ShellResult{Stdout: []byte("running checks...\nok\n"), ExitCode: 0, Sandboxed: true}, nil
+		},
+	}
+	eng := &fakeEngine{
+		chatHandler: func(_ context.Context, call int, _ engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			if call == 1 {
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index: 0, ID: "c1", Type: "function",
+						Function: engine.ToolCallFunction{
+							Name:      "delegate_task",
+							Arguments: `{"group":"g-live","tasks":[{"id":"chk","goal":"Check","role":"code","command":"go test"}]}`,
+						},
+					}},
+					FinishReason: "tool_calls",
+				})
+			}
+			return onChunk(engine.ChatChunk{TextDelta: "done", FinishReason: "stop"})
+		},
+	}
+	mgr, _, sessID, _ := newGraphTestManager(t, eng, runner, nil, config.ModeSandboxAuto)
+	evCh, _, _, unsub := mgr.Subscribe(t.Context(), sessID, nil)
+	defer unsub()
+
+	runParentTurn(t, mgr, sessID, "stream")
+
+	foundTail := false
+	drain := true
+	for drain {
+		select {
+		case ev := <-evCh:
+			if ev.Type != "subagent.progress" {
+				continue
+			}
+			var payload struct {
+				OutputTail string `json:"output_tail"`
+			}
+			if err := json.Unmarshal(ev.Payload, &payload); err == nil && strings.Contains(payload.OutputTail, "running checks...") {
+				foundTail = true
+			}
+		default:
+			drain = false
+		}
+	}
+	if !foundTail {
+		t.Fatal("expected subagent.progress event with live output_tail")
+	}
+}
+
+func TestManagerRetrySubagentBranch(t *testing.T) {
+	t.Parallel()
+
+	var sibCalls, codeCalls atomic.Int32
+	runner := &fakeCodeRunner{
+		runFn: func(_ context.Context, req sandbox.ShellRequest) (sandbox.ShellResult, error) {
+			if strings.Contains(req.Command, "sib") {
+				sibCalls.Add(1)
+				return sandbox.ShellResult{Stdout: []byte("sib ok\n"), ExitCode: 0, Sandboxed: true}, nil
+			}
+			if codeCalls.Add(1) == 1 {
+				return sandbox.ShellResult{Stderr: []byte("transient\n"), ExitCode: 1, Sandboxed: true}, nil
+			}
+			return sandbox.ShellResult{Stdout: []byte("recovered\n"), ExitCode: 0, Sandboxed: true}, nil
+		},
+	}
+	eng := &fakeEngine{
+		chatHandler: func(_ context.Context, call int, _ engine.ChatRequest, onChunk func(engine.ChatChunk) error) error {
+			if call == 1 {
+				return onChunk(engine.ChatChunk{
+					ToolCallDeltas: []engine.ToolCallDelta{{
+						Index: 0, ID: "s1", Type: "function",
+						Function: engine.ToolCallFunction{
+							Name:      "delegate_task",
+							Arguments: `{"group":"g-ui-rb","tasks":[{"id":"sib","goal":"Sibling","role":"code","command":"echo sib"},{"id":"chk","goal":"Check","role":"code","command":"echo chk"}]}`,
+						},
+					}},
+					FinishReason: "tool_calls",
+				})
+			}
+			return onChunk(engine.ChatChunk{TextDelta: "done", FinishReason: "stop"})
+		},
+	}
+	mgr, st, sessID, _ := newGraphTestManager(t, eng, runner, nil, config.ModeSandboxAuto)
+	runParentTurn(t, mgr, sessID, "spawn")
+
+	if _, err := mgr.RetrySubagentBranch(t.Context(), "nonexistent-id"); !errors.Is(err, loop.ErrSubagentNotFound) {
+		t.Fatalf("unknown ID err = %v, want ErrSubagentNotFound", err)
+	}
+
+	runs, _ := st.ListAgentRunsByGroup(t.Context(), sessID, "g-ui-rb")
+	var chkID string
+	for _, r := range runs {
+		if r.NodeKey == "chk" {
+			chkID = r.ID
+		}
+	}
+	if chkID == "" {
+		t.Fatal("missing chk run")
+	}
+
+	if _, err := mgr.RetrySubagentBranch(t.Context(), chkID); err != nil {
+		t.Fatalf("RetrySubagentBranch: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err := st.GetAgentRun(t.Context(), chkID)
+		if err == nil && r.Status == store.AgentRunSucceeded {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	chk, _ := st.GetAgentRun(t.Context(), chkID)
+	if chk.Status != store.AgentRunSucceeded {
+		t.Fatalf("expected chk succeeded after RetrySubagentBranch, got %s (%v)", chk.Status, chk.ErrorText)
+	}
+	if sibCalls.Load() != 1 || codeCalls.Load() != 2 {
+		t.Fatalf("sibCalls=%d codeCalls=%d, want 1 and 2", sibCalls.Load(), codeCalls.Load())
+	}
+
+	// Read-only session mode must reject mutating code branch retries.
+	ro := config.ModeReadOnly
+	if _, err := st.UpdateSession(t.Context(), sessID, store.SessionPatch{ApprovalMode: &ro}); err != nil {
+		t.Fatalf("switch to read-only: %v", err)
+	}
+	mutRun, err := st.CreateAgentRun(t.Context(), store.AgentRun{
+		ParentSessionID: sessID,
+		GroupID:         "g-ro",
+		NodeKey:         "mut",
+		Role:            store.AgentRoleCode,
+		Goal:            "Mutate",
+		Status:          store.AgentRunFailed,
+		WorkspaceMode:   "inherit",
+		SpecJSON:        `{"node_key":"mut","role":"code","goal":"Mutate","command":"touch x","read_only":false,"timeout_sec":30,"workspace_mode":"inherit"}`,
+	})
+	if err != nil {
+		t.Fatalf("create mut run: %v", err)
+	}
+	if _, err := mgr.RetrySubagentBranch(t.Context(), mutRun.ID); err == nil || !strings.Contains(err.Error(), "read-only") {
+		t.Fatalf("expected read-only rejection, got %v", err)
+	}
 }

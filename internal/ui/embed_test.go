@@ -67,6 +67,7 @@ func TestAssetsManifestAndOfflineInvariants(t *testing.T) {
 		"js/components/context-meter.js",
 		"js/components/settings-drawer.js",
 		"js/components/composer-drafts.js",
+		"js/components/subagent-dag.js",
 		"js/components/transcript.js",
 		"css/agent-artifacts.css",
 		"js/api-artifacts.js",

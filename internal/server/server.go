@@ -56,6 +56,7 @@ type LoopController interface {
 	ResolveSecretRequest(ctx context.Context, sessionID, reqID string, res loop.SecretRequestResolution) (store.SecretRequest, error)
 	GrantSessionSecret(sessionID, name string)
 	StopSubagent(ctx context.Context, runID string) (store.AgentRun, error)
+	RetrySubagentBranch(ctx context.Context, runID string) (loop.SubagentRetryDTO, error)
 	MergeSubagent(ctx context.Context, runID string, force bool) (store.AgentRun, loop.SubagentMergeDTO, error)
 	DiscardSubagent(ctx context.Context, runID string) (store.AgentRun, error)
 	SubagentDiff(ctx context.Context, runID string) (loop.SubagentDiffDTO, error)

@@ -306,6 +306,33 @@ func (s *Server) handleStopSubagent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleRetrySubagentBranch(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct{}
+	if !decodeStrictJSON(w, r, controlMaxBodyBytes, true, &req) {
+		return
+	}
+	res, err := s.loop.RetrySubagentBranch(r.Context(), id)
+	if err != nil {
+		switch {
+		case errors.Is(err, loop.ErrSubagentNotFound), errors.Is(err, store.ErrNotFound):
+			writeAPIError(w, r, http.StatusNotFound, "not_found_error", "SUBAGENT_NOT_FOUND", "Subagent run not found.", nil)
+		case errors.Is(err, loop.ErrSessionBusy):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "SESSION_BUSY", "Session or subagent group is currently busy.", nil)
+		case strings.Contains(err.Error(), "WORKTREE_MISSING"):
+			writeAPIError(w, r, http.StatusConflict, "conflict_error", "WORKTREE_MISSING", err.Error(), nil)
+		case strings.Contains(err.Error(), "delegate_task:"):
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request_error", "RETRY_BRANCH_INVALID", err.Error(), nil)
+		default:
+			writeAPIError(w, r, http.StatusInternalServerError, "server_error", "SUBAGENT_RETRY_ERROR", "Failed to retry subagent branch.", nil)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"result": res,
+	})
+}
+
 func (s *Server) handleListProcesses(w http.ResponseWriter, r *http.Request) {
 	sessID := r.PathValue("id")
 	if _, err := s.store.GetSession(r.Context(), sessID); err != nil {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
+	"github.com/qwegnai/qwegn-agent/internal/tools"
 )
 
 const rfc3339MillisUTC = "2006-01-02T15:04:05.000Z"
@@ -359,32 +360,47 @@ func ToLiveTurnDTO(lt *LiveTurnSnapshot) *LiveTurnDTO {
 	}
 }
 
+// AgentAttemptDTO is the wire representation of one archived entry in agent_runs.attempts_json.
+type AgentAttemptDTO struct {
+	Attempt       int    `json:"attempt"`
+	Status        string `json:"status"`
+	FailureClass  string `json:"failure_class,omitempty"`
+	ErrorText     string `json:"error_text,omitempty"`
+	OutputSummary string `json:"output_summary,omitempty"`
+	OutputBlobID  string `json:"output_blob_id,omitempty"`
+	StepsUsed     int    `json:"steps_used"`
+	TokensInput   int    `json:"tokens_input"`
+	TokensOutput  int    `json:"tokens_output"`
+	FinishedAtMS  int64  `json:"finished_at_ms"`
+}
+
 // AgentRunDTO is the canonical wire representation of one agent_runs row.
 type AgentRunDTO struct {
-	ID             string  `json:"id"`
-	ChildSessionID string  `json:"child_session_id,omitempty"`
-	ParentRunID    *string `json:"parent_run_id,omitempty"`
-	GroupID        string  `json:"group_id"`
-	NodeKey        string  `json:"node_key"`
-	Role           string  `json:"role"`
-	Goal           string  `json:"goal"`
-	Depth          int     `json:"depth"`
-	Status         string  `json:"status"`
-	FailureClass   string  `json:"failure_class,omitempty"`
-	Attempt        int     `json:"attempt"`
-	MaxAttempts    int     `json:"max_attempts"`
-	AttemptsCount  int     `json:"attempts_count,omitempty"`
-	WorkspaceMode  string  `json:"workspace_mode"`
-	HasWorktree    bool    `json:"has_worktree"`
-	OutputSummary  *string `json:"output_summary"`
-	OutputBlobID   *string `json:"output_blob_id"`
-	ErrorText      *string `json:"error_text"`
-	StepsUsed      int     `json:"steps_used"`
-	TokensInput    int     `json:"tokens_input"`
-	TokensOutput   int     `json:"tokens_output"`
-	CreatedAt      string  `json:"created_at"`
-	StartedAt      *string `json:"started_at"`
-	FinishedAt     *string `json:"finished_at"`
+	ID             string            `json:"id"`
+	ChildSessionID string            `json:"child_session_id,omitempty"`
+	ParentRunID    *string           `json:"parent_run_id,omitempty"`
+	GroupID        string            `json:"group_id"`
+	NodeKey        string            `json:"node_key"`
+	Role           string            `json:"role"`
+	Goal           string            `json:"goal"`
+	Depth          int               `json:"depth"`
+	Status         string            `json:"status"`
+	FailureClass   string            `json:"failure_class,omitempty"`
+	Attempt        int               `json:"attempt"`
+	MaxAttempts    int               `json:"max_attempts"`
+	AttemptsCount  int               `json:"attempts_count,omitempty"`
+	Attempts       []AgentAttemptDTO `json:"attempts,omitempty"`
+	WorkspaceMode  string            `json:"workspace_mode"`
+	HasWorktree    bool              `json:"has_worktree"`
+	OutputSummary  *string           `json:"output_summary"`
+	OutputBlobID   *string           `json:"output_blob_id"`
+	ErrorText      *string           `json:"error_text"`
+	StepsUsed      int               `json:"steps_used"`
+	TokensInput    int               `json:"tokens_input"`
+	TokensOutput   int               `json:"tokens_output"`
+	CreatedAt      string            `json:"created_at"`
+	StartedAt      *string           `json:"started_at"`
+	FinishedAt     *string           `json:"finished_at"`
 }
 
 // SubagentDiffDTO describes uncommitted changes produced inside an isolated subagent worktree.
@@ -395,6 +411,9 @@ type SubagentDiffDTO struct {
 	Deleted     []string `json:"deleted"`
 	DiffUnified string   `json:"diff_unified"`
 }
+
+// SubagentRetryDTO is the wire representation returned by POST /v1/agent/subagents/{id}/retry-branch.
+type SubagentRetryDTO = tools.DelegateTaskResult
 
 // SubagentMergeDTO lists the files applied when merging an isolated worktree back into parent.
 type SubagentMergeDTO struct {
@@ -413,6 +432,7 @@ type AgentEdgeDTO struct {
 
 // ToAgentRunDTO converts a store.AgentRun into an AgentRunDTO.
 func ToAgentRunDTO(r store.AgentRun) AgentRunDTO {
+	attempts := parseArchivedAttempts(r.AttemptsJSON)
 	return AgentRunDTO{
 		ID:             r.ID,
 		ChildSessionID: r.ChildSessionID,
@@ -426,7 +446,8 @@ func ToAgentRunDTO(r store.AgentRun) AgentRunDTO {
 		FailureClass:   string(r.FailureClass),
 		Attempt:        max(r.Attempt, 1),
 		MaxAttempts:    max(r.MaxAttempts, 1),
-		AttemptsCount:  countArchivedAttempts(r.AttemptsJSON),
+		AttemptsCount:  len(attempts),
+		Attempts:       attempts,
 		WorkspaceMode:  r.WorkspaceMode,
 		HasWorktree:    r.WorktreePath != "",
 		OutputSummary:  r.OutputSummary,
@@ -441,16 +462,19 @@ func ToAgentRunDTO(r store.AgentRun) AgentRunDTO {
 	}
 }
 
-func countArchivedAttempts(attemptsJSON string) int {
+func parseArchivedAttempts(attemptsJSON string) []AgentAttemptDTO {
 	trimmed := strings.TrimSpace(attemptsJSON)
 	if trimmed == "" || trimmed == "[]" {
-		return 0
+		return nil
 	}
-	var items []json.RawMessage
+	var items []AgentAttemptDTO
 	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
-		return 0
+		return nil
 	}
-	return len(items)
+	if len(items) == 0 {
+		return nil
+	}
+	return items
 }
 
 // ToAgentEdgeDTO converts a store.AgentEdge into an AgentEdgeDTO.

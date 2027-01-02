@@ -218,6 +218,138 @@
   word-break: break-word;
 }
 
+.agent-subagent-summary-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-subagent-view-toggle {
+  display: inline-flex;
+  border: 1px solid var(--border-control, rgba(255, 255, 255, 0.36));
+  border-radius: var(--radius-sm, 5px);
+  overflow: hidden;
+}
+
+.agent-subagent-view-btn {
+  border: 0;
+  background: transparent;
+  color: var(--agent-ink-muted, #8b94a5);
+  font-size: 11px;
+  padding: 2px 8px;
+  cursor: pointer;
+  &.is-active {
+    background: var(--bg-elevated, #0e1014);
+    color: var(--ink, #f5f7fa);
+  }
+}
+
+.agent-subagent-dag-wrap {
+  margin-top: 8px;
+  padding: 6px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  background: var(--bg-elevated, #0e1014);
+  overflow-x: auto;
+}
+
+.agent-subagent-dag-svg {
+  display: block;
+  min-inline-size: min-content;
+}
+
+.agent-subagent-dag-edge {
+  fill: none;
+  stroke: var(--agent-ink-muted, #8b94a5);
+  stroke-width: 1.4;
+  &.is-on-fail {
+    stroke: var(--agent-warn-ink, #fbbf24);
+    stroke-dasharray: 4 3;
+  }
+}
+
+.agent-subagent-dag-node {
+  cursor: pointer;
+  & rect {
+    fill: var(--bg-card, #14171d);
+    stroke: var(--border-control, rgba(255, 255, 255, 0.36));
+    stroke-width: 1.1;
+  }
+  &.is-running rect { stroke: #60a5fa; }
+  &.is-succeeded rect { stroke: var(--active, #34d399); }
+  &.is-failed rect, &.is-blocked rect { stroke: var(--error, #f87171); }
+  &:focus-visible rect {
+    stroke: var(--accent, #67c8ff);
+    stroke-width: 2;
+  }
+}
+
+.agent-subagent-dag-glyph {
+  font-size: 12px;
+  font-weight: 700;
+  fill: var(--agent-ink-muted, #8b94a5);
+  &.is-running { fill: #60a5fa; }
+  &.is-succeeded { fill: var(--active, #34d399); }
+  &.is-failed, &.is-blocked { fill: var(--error, #f87171); }
+}
+
+.agent-subagent-dag-key {
+  font-size: 12px;
+  font-weight: 600;
+  fill: var(--ink, #f5f7fa);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.agent-subagent-dag-meta {
+  font-size: 10.5px;
+  fill: var(--agent-ink-muted, #8b94a5);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.agent-subagent-card.is-highlighted {
+  border-color: var(--accent, #67c8ff);
+  box-shadow: 0 0 0 1px var(--accent, #67c8ff);
+}
+
+.agent-subagent-live {
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  background: var(--bg-card, #14171d);
+  color: var(--ink, #f5f7fa);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-block-size: 120px;
+  overflow-y: auto;
+}
+
+.agent-subagent-attempt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.agent-subagent-attempt-row {
+  padding: 5px 7px;
+  border-radius: var(--radius-sm, 4px);
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  background: var(--bg-card, #14171d);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.agent-subagent-attempt-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
 @media (forced-colors: active) {
   .agent-subagent-panel,
   .agent-subagent-card { border: 1px solid CanvasText; }

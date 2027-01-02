@@ -56,6 +56,20 @@ func TestPresetsResolution(t *testing.T) {
 		}
 	}
 
+	for _, id := range []string{"coding-agent", "orchestrator"} {
+		p := ResolveSystemPrompt(id, "")
+		for _, tok := range []string{`role="code"`, "on_fail", "retry_branch", "read_file(blob_id="} {
+			if !strings.Contains(p, tok) {
+				t.Errorf("preset %q prompt should guide usage of %q", id, tok)
+			}
+		}
+	}
+	for _, p := range all {
+		if strings.Contains(strings.ToLower(p.Prompt), "qwen") {
+			t.Errorf("preset %q prompt must stay model-agnostic across qwegine models (found 'qwen')", p.ID)
+		}
+	}
+
 	codingPrompt := ResolveSystemPrompt("coding-agent", "")
 	for _, tok := range []string{"edit_file", "run_shell", "load_skill"} {
 		if !strings.Contains(codingPrompt, tok) {

@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/policy"
@@ -198,9 +200,19 @@ func (c *subagentCoordinator) runCodeNodeShell(
 		ReadOnlyWorkspace:      readOnly,
 		ToolTimeout:            timeout,
 	}
-	if parentRun != nil && parentRun.onActivity != nil {
-		env.OnOutput = func(_ string, _ []byte) { parentRun.onActivity() }
+	var onActivity func()
+	if parentRun != nil {
+		onActivity = parentRun.onActivity
 	}
+	streamer := &codeOutputStreamer{
+		minInterval: codeLiveEmitInterval,
+		redactor:    redactor,
+		onActivity:  onActivity,
+		emit: func(tail string) {
+			c.mgr.emitSubagentCodeOutput(parentSess.ID, run.ID, tail)
+		},
+	}
+	env.OnOutput = streamer.OnOutput
 
 	budgeted, execErr := c.mgr.tools.Execute(cmdCtx, env, "run_shell", argsJSON)
 	if errors.Is(ctx.Err(), context.Canceled) {
@@ -584,6 +596,52 @@ func summarizeNodes(nodes []*dagNode) []tools.DelegateRunSummary {
 		out = append(out, toDelegateRunSummary(n.run))
 	}
 	return out
+}
+
+const (
+	maxCodeLiveOutputBytes = 4096
+	codeLiveEmitInterval   = 250 * time.Millisecond
+)
+
+type codeOutputStreamer struct {
+	mu          sync.Mutex
+	buf         []byte
+	lastEmit    time.Time
+	minInterval time.Duration
+	redactor    *vault.SessionRedactor
+	onActivity  func()
+	emit        func(tail string)
+}
+
+func (s *codeOutputStreamer) OnOutput(_ string, chunk []byte) {
+	if s.onActivity != nil {
+		s.onActivity()
+	}
+	if len(chunk) == 0 || s.emit == nil {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	s.buf = append(s.buf, chunk...)
+	if len(s.buf) > maxCodeLiveOutputBytes {
+		drop := len(s.buf) - maxCodeLiveOutputBytes
+		for drop < len(s.buf) && !utf8.RuneStart(s.buf[drop]) {
+			drop++
+		}
+		s.buf = append([]byte(nil), s.buf[drop:]...)
+	}
+	if !s.lastEmit.IsZero() && now.Sub(s.lastEmit) < s.minInterval {
+		s.mu.Unlock()
+		return
+	}
+	snapshot := string(s.buf)
+	s.lastEmit = now
+	s.mu.Unlock()
+
+	if s.redactor != nil {
+		snapshot = s.redactor.RedactString(snapshot)
+	}
+	s.emit(snapshot)
 }
 
 func parseVerifierPassed(raw string) (passed bool, err error) {

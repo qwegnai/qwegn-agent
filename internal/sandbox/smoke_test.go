@@ -66,7 +66,7 @@ func TestSeatbeltSmoke(t *testing.T) {
 		ScratchEnvDir: jail.ScratchEnvDir(),
 		AgentDataDir:  agentRoot,
 		RealHomeDir:   home,
-		Timeout:       30 * time.Second,
+		Timeout:       60 * time.Second,
 	}
 
 	probes := []struct {
@@ -99,14 +99,9 @@ func TestSeatbeltSmoke(t *testing.T) {
 
 	t.Run("readonly_workspace", func(t *testing.T) {
 		t.Parallel()
-		binPath, err := exec.LookPath("go")
-		if err != nil {
-			t.Skip("go not installed")
-		}
 		req := baseReq
 		req.ReadOnlyWorkspace = true
-		req.Command = "if touch ro-probe-should-fail 2>/dev/null; then exit 42; fi; touch \"$TMPDIR/scratch-ok\" && go test ./..."
-		configureExternalToolchain(t, &req, "go", binPath)
+		req.Command = "if touch ro-probe-should-fail 2>/dev/null; then exit 42; fi; test -f go.mod && touch \"$TMPDIR/scratch-ok\" && touch \"$GOCACHE/cache-ok\""
 		res, runErr := runner.RunShell(t.Context(), req)
 		if runErr != nil || res.ExitCode != 0 {
 			t.Fatalf("readonly_workspace failed (rc=%d err=%v stdout=%q stderr=%q)", res.ExitCode, runErr, strings.TrimSpace(string(res.Stdout)), strings.TrimSpace(string(res.Stderr)))

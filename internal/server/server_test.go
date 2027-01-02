@@ -74,6 +74,7 @@ type fakeLoop struct {
 	approvalErr        error
 	continueErr        error
 	startTurnErr       error
+	retryErr           error
 	stopped            bool
 	releasedWorkspaces []string
 }
@@ -203,6 +204,23 @@ func (f *fakeLoop) StopSubagent(ctx context.Context, runID string) (store.AgentR
 		_ = f.st.UpdateAgentRun(ctx, run)
 	}
 	return run, nil
+}
+
+func (f *fakeLoop) RetrySubagentBranch(ctx context.Context, runID string) (loop.SubagentRetryDTO, error) {
+	if f.retryErr != nil {
+		return loop.SubagentRetryDTO{}, f.retryErr
+	}
+	run, err := f.st.GetAgentRun(ctx, runID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return loop.SubagentRetryDTO{}, loop.ErrSubagentNotFound
+		}
+		return loop.SubagentRetryDTO{}, err
+	}
+	return loop.SubagentRetryDTO{
+		Action:  "retry_branch",
+		GroupID: run.GroupID,
+	}, nil
 }
 
 func (f *fakeLoop) MergeSubagent(ctx context.Context, runID string, force bool) (store.AgentRun, loop.SubagentMergeDTO, error) {

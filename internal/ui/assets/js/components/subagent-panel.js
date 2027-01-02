@@ -4,6 +4,7 @@
 
 import { h, replaceContent } from "../dom.js";
 import { announce } from "../platform.js";
+import { renderSubagentDag } from "./subagent-dag.js";
 
 const STATUS_GLYPHS = {
   queued: "○",
@@ -20,22 +21,59 @@ const STATUS_GLYPHS = {
  */
 export function createSubagentPanel({ api, bridge, rootEl }) {
   const openBySession = new Map();
+  const viewBySession = new Map();
   const diffCache = new Map();
   const diffOpen = new Set();
   const transcriptCache = new Map();
   const forceConflictIds = new Set();
   let currentSessionId = "";
   let programmatic = false;
+  let lastState = null;
 
   const badgeEl = h("span", { className: "agent-subagent-badge mono", text: "0 subagents" });
+  const listToggleBtn = h("button", {
+    type: "button",
+    className: "agent-subagent-view-btn",
+    text: "List",
+    "aria-pressed": "true",
+    on: {
+      click: (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (currentSessionId) viewBySession.set(currentSessionId, "list");
+        if (lastState) update(lastState);
+      },
+    },
+  });
+  const graphToggleBtn = h("button", {
+    type: "button",
+    className: "agent-subagent-view-btn",
+    text: "Graph",
+    "aria-pressed": "false",
+    on: {
+      click: (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (currentSessionId) viewBySession.set(currentSessionId, "graph");
+        if (lastState) update(lastState);
+      },
+    },
+  });
+  const toggleGroupEl = h(
+    "span",
+    { className: "agent-subagent-view-toggle", hidden: true, role: "group", "aria-label": "Subagent view mode" },
+    listToggleBtn,
+    graphToggleBtn
+  );
   const chevEl = h("span", { className: "agent-pill-chev", "aria-hidden": "true", text: "▸" });
 
   const summaryEl = h(
     "summary",
     { className: "agent-subagent-summary" },
     h("span", { className: "agent-subagent-summary-left" }, h("span", { className: "agent-subagent-heading", text: "Subagents" }), badgeEl),
-    chevEl
+    h("span", { className: "agent-subagent-summary-right" }, toggleGroupEl, chevEl)
   );
+  const dagEl = h("div", { className: "agent-subagent-dag-host", hidden: true });
   const listEl = h("div", { className: "agent-subagent-list" });
   const detailsEl = h(
     "details",
@@ -50,6 +88,7 @@ export function createSubagentPanel({ api, bridge, rootEl }) {
       },
     },
     summaryEl,
+    dagEl,
     listEl
   );
 
@@ -177,7 +216,58 @@ export function createSubagentPanel({ api, bridge, rootEl }) {
     );
   }
 
-  function renderCard(r, depsByTarget) {
+  async function retryBranchRun(run, btn) {
+    btn.setAttribute("aria-disabled", "true");
+    btn.disabled = true;
+    try {
+      await api.retrySubagentBranch(run.id);
+      bridge?.showToast?.(`Retrying branch from ${run.node_key || run.id}.`);
+      announce(rootEl, `Retrying subagent branch ${run.node_key || run.id}`);
+    } catch (err) {
+      btn.removeAttribute("aria-disabled");
+      btn.disabled = false;
+      bridge?.showToast?.(err?.message || "Failed to retry subagent branch.", true);
+    }
+  }
+
+  function focusRunCard(run) {
+    if (!run?.id) return;
+    for (const card of listEl.querySelectorAll(".agent-subagent-card")) {
+      card.classList.remove("is-highlighted");
+    }
+    const target = listEl.querySelector(`.agent-subagent-card[data-subagent-id="${CSS.escape(String(run.id))}"]`);
+    if (!target) return;
+    target.classList.add("is-highlighted");
+    target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    setTimeout(() => target.classList.remove("is-highlighted"), 1600);
+  }
+
+  function renderAttemptsSection(attempts) {
+    if (!Array.isArray(attempts) || attempts.length === 0) return null;
+    const rows = attempts.map((a) =>
+      h(
+        "div",
+        { className: "agent-subagent-attempt-row" },
+        h(
+          "div",
+          { className: "agent-subagent-attempt-head mono" },
+          h("span", { text: `#${a.attempt || "?"}` }),
+          h("span", { text: String(a.status || "") }),
+          a.failure_class ? h("span", { className: "agent-subagent-fclass", text: a.failure_class }) : null
+        ),
+        a.error_text ? h("div", { className: "agent-subagent-err", text: a.error_text }) : null,
+        a.output_summary ? h("pre", { className: "mono", text: a.output_summary }) : null
+      )
+    );
+    return h(
+      "details",
+      { className: "agent-subagent-out agent-subagent-attempts" },
+      h("summary", { text: `Attempts (${attempts.length})` }),
+      h("div", { className: "agent-subagent-attempt-list" }, rows)
+    );
+  }
+
+  function renderCard(r, depsByTarget, groupActive) {
     const st = r.status || "queued";
     const role = r.role || "research";
     const deps = depsByTarget.get(r.id) || [];
@@ -216,29 +306,47 @@ export function createSubagentPanel({ api, bridge, rootEl }) {
           on: { click: (ev) => stopRun(r, ev.currentTarget) },
         })
       );
-    } else if (r.has_worktree && api.mergeSubagent) {
-      const needForce = forceConflictIds.has(r.id);
-      statsChildren.push(
-        h("button", {
-          type: "button",
-          className: "btn btn-sm",
-          text: "Diff",
-          on: { click: (ev) => toggleDiff(r, diffBox, ev.currentTarget) },
-        }),
-        h("button", {
-          type: "button",
-          className: "btn btn-sm",
-          text: needForce ? "Force Merge" : "Merge",
-          on: { click: (ev) => mergeRun(r, ev.currentTarget, forceConflictIds.has(r.id)) },
-        }),
-        h("button", {
-          type: "button",
-          className: "btn btn-sm",
-          text: "Discard",
-          on: { click: (ev) => discardRun(r, ev.currentTarget) },
-        })
-      );
+    } else {
+      if (!groupActive && (st === "failed" || st === "cancelled" || st === "blocked") && api.retrySubagentBranch) {
+        statsChildren.push(
+          h("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "Retry Branch",
+            on: { click: (ev) => retryBranchRun(r, ev.currentTarget) },
+          })
+        );
+      }
+      if (r.has_worktree && api.mergeSubagent) {
+        const needForce = forceConflictIds.has(r.id);
+        statsChildren.push(
+          h("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "Diff",
+            on: { click: (ev) => toggleDiff(r, diffBox, ev.currentTarget) },
+          }),
+          h("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: needForce ? "Force Merge" : "Merge",
+            on: { click: (ev) => mergeRun(r, ev.currentTarget, forceConflictIds.has(r.id)) },
+          }),
+          h("button", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "Discard",
+            on: { click: (ev) => discardRun(r, ev.currentTarget) },
+          })
+        );
+      }
     }
+
+    const liveEl = st === "running" && r.live_output
+      ? h("pre", { className: "agent-subagent-live mono", text: r.live_output })
+      : null;
+
+    const attemptsEl = renderAttemptsSection(r.attempts);
 
     const outEl = r.output_summary
       ? h("details", { className: "agent-subagent-out" }, h("summary", { text: "Summary" }), h("pre", { className: "mono", text: r.output_summary }))
@@ -270,25 +378,31 @@ export function createSubagentPanel({ api, bridge, rootEl }) {
       h("div", { className: "agent-subagent-card-head" }, h("div", { className: "agent-subagent-meta" }, metaChildren), h("div", { className: "agent-subagent-stats mono" }, statsChildren)),
       h("div", { className: "agent-subagent-goal", text: r.goal || "" }),
       errEl,
+      liveEl,
       diffBox,
+      attemptsEl,
       outEl,
       txEl
     );
   }
 
   function update(state) {
+    lastState = state;
     const runs = Array.isArray(state?.subagents) ? state.subagents : [];
     const edges = Array.isArray(state?.agentEdges) ? state.agentEdges : [];
     currentSessionId = state?.activeSessionId || "";
 
     if (!currentSessionId || runs.length === 0) {
       detailsEl.hidden = true;
+      dagEl.hidden = true;
+      dagEl.replaceChildren();
       listEl.replaceChildren();
       return;
     }
 
     const byId = new Map(runs.map((r) => [r.id, r]));
     const depsByTarget = new Map();
+    const activeGroups = new Set();
     for (const e of edges) {
       const src = byId.get(e.from_run_id);
       const label = src?.node_key || String(e.from_run_id || "").slice(0, 8);
@@ -298,9 +412,21 @@ export function createSubagentPanel({ api, bridge, rootEl }) {
 
     let runningCount = 0;
     for (const r of runs) {
-      if (r.status === "running" || r.status === "queued") runningCount++;
+      if (r.status === "running" || r.status === "queued") {
+        runningCount++;
+        if (r.group_id) activeGroups.add(r.group_id);
+      }
     }
     badgeEl.textContent = runningCount > 0 ? `${runningCount} active, ${runs.length} total` : `${runs.length} completed`;
+
+    const hasGraph = edges.length > 0;
+    toggleGroupEl.hidden = !hasGraph;
+    const viewMode = hasGraph ? viewBySession.get(currentSessionId) || "list" : "list";
+    const isGraph = viewMode === "graph";
+    listToggleBtn.classList.toggle("is-active", !isGraph);
+    listToggleBtn.setAttribute("aria-pressed", String(!isGraph));
+    graphToggleBtn.classList.toggle("is-active", isGraph);
+    graphToggleBtn.setAttribute("aria-pressed", String(isGraph));
 
     const shouldOpen = openBySession.has(currentSessionId) ? openBySession.get(currentSessionId) : runningCount > 0;
     if (detailsEl.open !== shouldOpen) {
@@ -311,7 +437,15 @@ export function createSubagentPanel({ api, bridge, rootEl }) {
     }
     detailsEl.hidden = false;
 
-    replaceContent(listEl, runs.map((r) => renderCard(r, depsByTarget)));
+    if (isGraph) {
+      replaceContent(dagEl, renderSubagentDag(runs, edges, { onSelectRun: focusRunCard }));
+      dagEl.hidden = false;
+    } else {
+      dagEl.hidden = true;
+      dagEl.replaceChildren();
+    }
+
+    replaceContent(listEl, runs.map((r) => renderCard(r, depsByTarget, activeGroups.has(r.group_id))));
   }
 
   return { el: detailsEl, update };

@@ -36,6 +36,8 @@ export function createCatalogApiMethods(requestJson) {
       requestJson("POST", `/v1/agent/questions/${encodeURIComponent(questionId)}/answer`, payload),
     stopSubagent: (runId) =>
       requestJson("POST", `/v1/agent/subagents/${encodeURIComponent(runId)}/stop`, {}),
+    retrySubagentBranch: (runId) =>
+      requestJson("POST", `/v1/agent/subagents/${encodeURIComponent(runId)}/retry-branch`, {}),
     getSubagentDiff: (runId) =>
       requestJson("GET", `/v1/agent/subagents/${encodeURIComponent(runId)}/diff`),
     mergeSubagent: (runId, force = false) =>
