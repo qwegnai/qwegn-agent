@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
@@ -37,6 +36,17 @@ func (c *subagentCoordinator) executeCodeNode(
 	node *dagNode,
 	execDir string,
 ) store.AgentRun {
+	select {
+	case c.sem <- struct{}{}:
+		defer func() { <-c.sem }()
+	case <-ctx.Done():
+		return c.markCancelledRun(parentSess.ID, node.run)
+	}
+
+	childCtx, childCancel := context.WithCancel(ctx)
+	execRec := c.registerActiveExec(node.run, childCancel)
+	defer c.unregisterActiveExec(execRec)
+
 	now := c.mgr.nowFn().UTC()
 	run := node.run
 	run.StartedAt = &now
@@ -51,7 +61,10 @@ func (c *subagentCoordinator) executeCodeNode(
 	}
 
 	readOnly := node.spec.IsReadOnlyCode()
-	evalRes, evalErr := c.evaluateCodeNodePolicy(ctx, parentRun, parentSess, node, execDir, readOnly)
+	evalRes, evalErr := c.evaluateCodeNodePolicy(childCtx, parentRun, parentSess, node, execDir, readOnly)
+	if errors.Is(childCtx.Err(), context.Canceled) {
+		return c.markCancelledRun(parentSess.ID, run)
+	}
 	if evalErr != nil {
 		return c.finalizeCodeNodeError(parentSess.ID, run, store.FailureClassBlockedPolicy, evalErr.Error())
 	}
@@ -71,7 +84,7 @@ func (c *subagentCoordinator) executeCodeNode(
 		wsLock.Lock()
 		defer wsLock.Unlock()
 	}
-	return c.runCodeNodeShell(ctx, parentRun, parentSess, node, run, execDir, readOnly)
+	return c.runCodeNodeShell(childCtx, parentRun, parentSess, node, run, execDir, readOnly)
 }
 
 func (c *subagentCoordinator) evaluateCodeNodePolicy(
@@ -86,10 +99,7 @@ func (c *subagentCoordinator) evaluateCodeNodePolicy(
 		return policy.EvalResult{Decision: policy.DecisionDeny, Reason: "policy evaluator unavailable"}, nil
 	}
 	mode := parentSess.ApprovalMode
-	if mode == config.ModeFullAccess {
-		mode = config.ModeSandboxAuto
-	}
-	if mode == "" {
+	if mode == config.ModeFullAccess || mode == "" {
 		mode = config.ModeSandboxAuto
 	}
 
@@ -97,7 +107,8 @@ func (c *subagentCoordinator) evaluateCodeNodePolicy(
 		"command":         node.spec.Command,
 		"timeout_seconds": codeNodeTimeoutSec(node.spec),
 	})
-	allowPatterns, allowSubcommands := splitToolAllowRules(parentRun, "run_shell", node.grants)
+	rules := c.mgr.loadEffectiveAllowRules(ctx, parentRun, parentSess)
+	allowPatterns, allowSubcommands := splitToolAllowRules(parentRun, "run_shell", rules)
 	req := policy.EvalRequest{
 		SessionID:               parentSess.ID,
 		Mode:                    mode,
@@ -131,11 +142,17 @@ func (c *subagentCoordinator) runCodeNodeShell(
 		return c.finalizeCodeNodeError(parentSess.ID, run, store.FailureClassBlockedEnv, "tool registry unavailable")
 	}
 	settings := c.mgr.settings.Get()
+	scratchWorkDir := filepath.Join(c.mgr.dataDir, "scratch", run.ID, "work")
+	extraWrites := settings.Locked.SandboxExtraWritePaths
+	if readOnly {
+		scratchWorkDir = ""
+		extraWrites = nil
+	}
 	bundle, err := OpenSessionJailBundleForArtifacts(
 		execDir,
 		run.ID,
 		"",
-		filepath.Join(c.mgr.dataDir, "scratch", run.ID, "work"),
+		scratchWorkDir,
 		c.mgr.dataDir,
 		settings,
 		codeNodeParamsJSON,
@@ -149,8 +166,10 @@ func (c *subagentCoordinator) runCodeNodeShell(
 		_ = os.RemoveAll(filepath.Join(c.mgr.dataDir, "scratch", run.ID))
 	}()
 
-	redactor := vault.NewSessionRedactor()
-	defer redactor.Clear()
+	var redactor *vault.SessionRedactor
+	if parentRun != nil {
+		redactor = parentRun.redactor
+	}
 
 	timeoutSec := codeNodeTimeoutSec(node.spec)
 	timeout := time.Duration(timeoutSec) * time.Second
@@ -166,13 +185,14 @@ func (c *subagentCoordinator) runCodeNodeShell(
 		RequestID:              "code_" + store.NewID(),
 		UserGoal:               node.spec.Goal,
 		WorkspaceRoot:          execDir,
-		AgentDataDir:           c.mgr.dataDir,
+		AgentDataDir:           c.mgr.agentDataDir,
 		RealHomeDir:            c.mgr.realHomeDir,
 		Jail:                   bundle.Jail,
 		ExecutionScope:         config.ScopeSandbox,
 		EnvAllowlist:           settings.Locked.ShellEnvAllowlist,
+		EnvVars:                settings.Ergonomic.ShellEnvVars,
 		SandboxExtraReadPaths:  settings.Locked.SandboxExtraReadPaths,
-		SandboxExtraWritePaths: settings.Locked.SandboxExtraWritePaths,
+		SandboxExtraWritePaths: extraWrites,
 		AllowHostExec:          false,
 		FullAccessHostEnv:      false,
 		ReadOnlyWorkspace:      readOnly,
@@ -183,6 +203,9 @@ func (c *subagentCoordinator) runCodeNodeShell(
 	}
 
 	budgeted, execErr := c.mgr.tools.Execute(cmdCtx, env, "run_shell", argsJSON)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return c.markCancelledRun(parentSess.ID, run)
+	}
 	return c.persistCodeNodeOutcome(parentSess.ID, node, run, readOnly, budgeted, execErr, cmdCtx.Err(), redactor)
 }
 
@@ -204,7 +227,9 @@ func (c *subagentCoordinator) persistCodeNodeOutcome(
 	if rawOut == "" && execErr != nil {
 		rawOut = execErr.Error()
 	}
-	rawOut = redactor.RedactString(rawOut)
+	if redactor != nil {
+		rawOut = redactor.RedactString(rawOut)
+	}
 
 	exitCode := budgeted.ExitCode
 	errCode := budgeted.ErrorCode
@@ -250,7 +275,7 @@ func isCodeEnvFailure(exitCode *int, errCode string, execErr error) (string, boo
 	if exitCode != nil && (*exitCode == 126 || *exitCode == 127) {
 		return fmt.Sprintf("code node exec failed (exit %d)", *exitCode), true
 	}
-	if execErr != nil && exitCode == nil {
+	if execErr != nil {
 		return execErr.Error(), true
 	}
 	return "", false
@@ -288,38 +313,40 @@ func codeNodeTimeoutSec(spec tools.DelegateTaskSpec) int {
 	return store.DefaultCodeNodeTimeoutSec
 }
 
+// groupTokenBudget charges concurrent subagent token deltas directly onto parentRun's
+// atomic counters so exhausted (0 remaining) and sequential batches cannot overspend.
 type groupTokenBudget struct {
-	capIn   int64
-	capOut  int64
-	usedIn  atomic.Int64
-	usedOut atomic.Int64
+	parent    *activeRun
+	hasCapIn  bool
+	hasCapOut bool
+	capIn     int64
+	capOut    int64
 }
 
 func newGroupTokenBudget(parent *activeRun) *groupTokenBudget {
 	if parent == nil || (parent.tokenCapIn <= 0 && parent.tokenCapOut <= 0) {
 		return nil
 	}
-	var capIn, capOut int64
-	if parent.tokenCapIn > 0 {
-		capIn = max(0, int64(parent.tokenCapIn)-parent.tokenUsedIn.Load())
+	return &groupTokenBudget{
+		parent:    parent,
+		hasCapIn:  parent.tokenCapIn > 0,
+		hasCapOut: parent.tokenCapOut > 0,
+		capIn:     int64(parent.tokenCapIn),
+		capOut:    int64(parent.tokenCapOut),
 	}
-	if parent.tokenCapOut > 0 {
-		capOut = max(0, int64(parent.tokenCapOut)-parent.tokenUsedOut.Load())
-	}
-	return &groupTokenBudget{capIn: capIn, capOut: capOut}
 }
 
 func (b *groupTokenBudget) charge(inDelta, outDelta int64) (string, string) {
-	if b == nil {
+	if b == nil || b.parent == nil {
 		return "", ""
 	}
-	inUsed := b.usedIn.Add(inDelta)
-	outUsed := b.usedOut.Add(outDelta)
-	if b.capIn > 0 && inUsed > b.capIn {
-		return "TOKEN_BUDGET_EXCEEDED", fmt.Sprintf("graph used %d input tokens, exceeding remaining cap %d", inUsed, b.capIn)
+	inUsed := b.parent.tokenUsedIn.Add(inDelta)
+	outUsed := b.parent.tokenUsedOut.Add(outDelta)
+	if b.hasCapIn && inUsed > b.capIn {
+		return "TOKEN_BUDGET_EXCEEDED", fmt.Sprintf("graph used %d input tokens, exceeding cap %d", inUsed, b.capIn)
 	}
-	if b.capOut > 0 && outUsed > b.capOut {
-		return "TOKEN_BUDGET_EXCEEDED", fmt.Sprintf("graph used %d output tokens, exceeding remaining cap %d", outUsed, b.capOut)
+	if b.hasCapOut && outUsed > b.capOut {
+		return "TOKEN_BUDGET_EXCEEDED", fmt.Sprintf("graph used %d output tokens, exceeding cap %d", outUsed, b.capOut)
 	}
 	return "", ""
 }
@@ -329,6 +356,7 @@ type defectEntry struct {
 	Role         string                  `json:"role"`
 	FailureClass store.AgentFailureClass `json:"failure_class"`
 	Summary      string                  `json:"summary"`
+	StderrTail   string                  `json:"stderr_tail,omitempty"`
 }
 
 type defectPacket struct {
@@ -340,26 +368,240 @@ type defectPacket struct {
 
 func buildDefectEntry(run store.AgentRun) defectEntry {
 	summary := ""
+	stderrTail := ""
 	if run.ErrorText != nil {
 		summary = *run.ErrorText
-	} else if run.OutputSummary != nil {
-		summary = *run.OutputSummary
+	}
+	if run.OutputSummary != nil && *run.OutputSummary != "" {
+		if run.Role == store.AgentRoleCode {
+			var payload codeNodeOutputPayload
+			if json.Unmarshal([]byte(*run.OutputSummary), &payload) == nil && payload.Output != "" {
+				stderrTail = tailUTF8Bytes(payload.Output, 512)
+			}
+		}
+		if summary == "" {
+			summary = *run.OutputSummary
+		}
 	}
 	return defectEntry{
 		NodeKey:      run.NodeKey,
 		Role:         string(run.Role),
 		FailureClass: run.FailureClass,
-		Summary:      truncateUTF8Bytes(summary, 1024),
+		Summary:      truncateUTF8Bytes(summary, 512),
+		StderrTail:   stderrTail,
 	}
 }
 
+func tailUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && (s[start]&0xC0) == 0x80 {
+		start++
+	}
+	return s[start:]
+}
+
 func formatDefectPacket(targetKey string, attempt, maxAttempts int, defects []defectEntry) string {
-	raw, _ := json.Marshal(defectPacket{
+	trimmed := make([]defectEntry, len(defects))
+	copy(trimmed, defects)
+	pkt := defectPacket{
 		Attempt:     attempt,
 		MaxAttempts: maxAttempts,
 		TargetNode:  targetKey,
-		Defects:     defects,
-	})
-	body := truncateUTF8Bytes(string(raw), maxDefectPacketBytes)
-	return "Correction pass requested by downstream check gate(s). Fix ONLY the defects below inside your current workspace and verify.\n\n[DefectPacket]\n" + body
+		Defects:     trimmed,
+	}
+	raw, _ := json.Marshal(pkt)
+	for len(raw) > maxDefectPacketBytes && len(pkt.Defects) > 0 {
+		for i := range pkt.Defects {
+			pkt.Defects[i].StderrTail = truncateUTF8Bytes(pkt.Defects[i].StderrTail, len(pkt.Defects[i].StderrTail)/2)
+			pkt.Defects[i].Summary = truncateUTF8Bytes(pkt.Defects[i].Summary, max(len(pkt.Defects[i].Summary)/2, 64))
+		}
+		raw, _ = json.Marshal(pkt)
+		if len(raw) > maxDefectPacketBytes && len(pkt.Defects) > 1 {
+			pkt.Defects = pkt.Defects[:len(pkt.Defects)-1]
+			raw, _ = json.Marshal(pkt)
+		}
+	}
+	return "Correction pass requested by downstream check gate(s). Fix ONLY the defects below inside your current workspace and verify.\n\n[DefectPacket]\n" + string(raw)
+}
+
+func archiveAndResetNode(ctx context.Context, st SessionStore, node *dagNode, nextAttempt int) {
+	appendAttemptHistory(&node.run)
+	node.run.Attempt = max(nextAttempt, 1)
+	node.run.Status = store.AgentRunQueued
+	node.run.FailureClass = store.FailureClassNone
+	node.run.ErrorText = nil
+	node.run.OutputSummary = nil
+	node.run.OutputBlobID = nil
+	node.run.FinishedAt = nil
+	_ = st.UpdateAgentRun(ctx, node.run)
+}
+
+func appendAttemptHistory(run *store.AgentRun) {
+	if run.Status == store.AgentRunQueued {
+		return
+	}
+	var history []store.AgentRunAttempt
+	if run.AttemptsJSON != "" && run.AttemptsJSON != "[]" {
+		_ = json.Unmarshal([]byte(run.AttemptsJSON), &history)
+	}
+	entry := store.AgentRunAttempt{
+		Attempt:      run.Attempt,
+		Status:       run.Status,
+		FailureClass: run.FailureClass,
+		StepsUsed:    run.StepsUsed,
+		TokensInput:  run.TokensInput,
+		TokensOutput: run.TokensOutput,
+	}
+	if run.ErrorText != nil {
+		entry.ErrorText = truncateUTF8Bytes(*run.ErrorText, 512)
+	}
+	if run.OutputSummary != nil {
+		entry.OutputSummary = truncateUTF8Bytes(*run.OutputSummary, maxAttemptSummaryBytes)
+	}
+	if run.OutputBlobID != nil {
+		entry.OutputBlobID = *run.OutputBlobID
+	}
+	if run.FinishedAt != nil {
+		entry.FinishedAtMS = run.FinishedAt.UTC().UnixMilli()
+	}
+	history = append(history, entry)
+	if enc, err := json.Marshal(history); err == nil {
+		run.AttemptsJSON = string(enc)
+	}
+}
+
+func isDescendantOfPendingRetry(nodeKey string, st *dagExecState) bool {
+	for targetKey, defects := range st.pendingDefects {
+		if len(defects) == 0 {
+			continue
+		}
+		if collectTransitiveDescendants(targetKey, st.revAdj)[nodeKey] {
+			return true
+		}
+	}
+	return false
+}
+
+func filterNotInSet(in []string, skip map[string]bool) []string {
+	if len(skip) == 0 {
+		return in
+	}
+	out := make([]string, 0, len(in))
+	for _, k := range in {
+		if !skip[k] {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func resolveCoalescedMaxAttempts(target *dagNode, defects []defectEntry, onFailCeil map[string]int) int {
+	m := max(target.run.MaxAttempts, 1)
+	for _, d := range defects {
+		if c := onFailCeil[d.NodeKey]; c > 0 && c < m {
+			m = c
+		}
+	}
+	return m
+}
+
+func collectTransitiveDescendants(rootKey string, revAdj map[string][]string) map[string]bool {
+	out := make(map[string]bool)
+	queue := append([]string(nil), revAdj[rootKey]...)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if out[cur] {
+			continue
+		}
+		out[cur] = true
+		queue = append(queue, revAdj[cur]...)
+	}
+	return out
+}
+
+func anyNodeInFlight(set, inFlight map[string]bool) bool {
+	for k := range set {
+		if inFlight[k] {
+			return true
+		}
+	}
+	return false
+}
+
+func resetNodeFlags(key string, st *dagExecState) {
+	delete(st.started, key)
+	delete(st.settled, key)
+	delete(st.inFlight, key)
+}
+
+func effectiveMaxAttempts(target *dagNode, ceilOverride int) int {
+	m := max(target.run.MaxAttempts, 1)
+	if ceilOverride > 0 && ceilOverride < m {
+		return ceilOverride
+	}
+	return m
+}
+
+func resolveWorkspaceFromDir(node *dagNode, byKey map[string]*dagNode) string {
+	if node.spec.WorkspaceFrom == "" {
+		return ""
+	}
+	up := byKey[node.spec.WorkspaceFrom]
+	if up == nil {
+		return ""
+	}
+	return up.run.WorktreePath
+}
+
+func nodeHasDownstreamRef(key string, st *dagExecState) bool {
+	if len(st.revAdj[key]) > 0 {
+		return true
+	}
+	for _, target := range st.onFailTarget {
+		if target == key {
+			return true
+		}
+	}
+	return false
+}
+
+func hasActiveGroupRun(runs []store.AgentRun) bool {
+	for _, r := range runs {
+		if r.Status == store.AgentRunQueued || r.Status == store.AgentRunRunning {
+			return true
+		}
+	}
+	return false
+}
+
+func summarizeNodes(nodes []*dagNode) []tools.DelegateRunSummary {
+	out := make([]tools.DelegateRunSummary, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, toDelegateRunSummary(n.run))
+	}
+	return out
+}
+
+func parseVerifierPassed(raw string) (passed bool, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false, errors.New("empty verifier output")
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return false, err
+	}
+	val, ok := obj["passed"]
+	if !ok {
+		return false, errors.New("verifier JSON missing 'passed' field")
+	}
+	b, ok := val.(bool)
+	if !ok {
+		return false, fmt.Errorf("verifier 'passed' must be boolean, got %T", val)
+	}
+	return b, nil
 }

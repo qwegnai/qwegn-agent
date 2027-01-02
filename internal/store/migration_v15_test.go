@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 )
 
@@ -133,10 +132,31 @@ PRAGMA user_version = 14;`)
 		t.Fatalf("unexpected code run round-trip: %+v", got)
 	}
 
-	// Blob ownership & GC protection for agent_runs.output_blob_id.
+	// Blob ownership for parent, producing child, AND sibling subagent session.
 	owned, err := st.BlobOwnedBySession(t.Context(), "p1", blob.SHA256)
 	if err != nil || !owned {
-		t.Fatalf("BlobOwnedBySession = (%v, %v), want true", owned, err)
+		t.Fatalf("BlobOwnedBySession(parent) = (%v, %v), want true", owned, err)
+	}
+	if _, err := st.CreateSession(t.Context(), store.Session{ID: "c2", ParentSessionID: new("p1"), Title: "Sibling", ApprovalMode: "read-only"}); err != nil {
+		t.Fatalf("CreateSession sibling c2: %v", err)
+	}
+	ownedChild, err := st.BlobOwnedBySession(t.Context(), "c1", blob.SHA256)
+	if err != nil || !ownedChild {
+		t.Fatalf("BlobOwnedBySession(child c1) = (%v, %v), want true", ownedChild, err)
+	}
+	ownedSib, err := st.BlobOwnedBySession(t.Context(), "c2", blob.SHA256)
+	if err != nil || !ownedSib {
+		t.Fatalf("BlobOwnedBySession(sibling c2) = (%v, %v), want true", ownedSib, err)
+	}
+	// Archive blob into attempts_json and clear live output_blob_id; GC & ownership must still protect it.
+	codeRun.AttemptsJSON = `[{"attempt":1,"status":"failed","output_blob_id":"` + blob.SHA256 + `"}]`
+	codeRun.OutputBlobID = nil
+	if err := st.UpdateAgentRun(t.Context(), codeRun); err != nil {
+		t.Fatalf("UpdateAgentRun archive blob: %v", err)
+	}
+	ownedArch, err := st.BlobOwnedBySession(t.Context(), "c2", blob.SHA256)
+	if err != nil || !ownedArch {
+		t.Fatalf("BlobOwnedBySession(archived sibling) = (%v, %v), want true", ownedArch, err)
 	}
 	removed, err := st.SweepUnreferencedBlobs(t.Context(), time.Now().Add(time.Hour))
 	if err != nil {
@@ -144,7 +164,7 @@ PRAGMA user_version = 14;`)
 	}
 	for _, sha := range removed {
 		if sha == blob.SHA256 {
-			t.Fatalf("SweepUnreferencedBlobs deleted live agent_runs.output_blob_id %s", sha)
+			t.Fatalf("SweepUnreferencedBlobs deleted archived attempts_json output_blob_id %s", sha)
 		}
 	}
 
@@ -184,10 +204,5 @@ VALUES ('bad1', 'p1', 'code', 'Bad', 'succeeded', 'failed_verification', 2000)`)
 	_ = rawDB.Close()
 	if _, err := store.Open(t.Context(), dir); !errors.Is(err, store.ErrSchemaNewerThanBinary) {
 		t.Fatalf("expected ErrSchemaNewerThanBinary for v99, got %v", err)
-	}
-
-	// Keep config import used for mode check sanity.
-	if !config.ModeSandboxAuto.Valid() {
-		t.Fatal("ModeSandboxAuto should be valid")
 	}
 }

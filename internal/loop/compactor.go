@@ -128,6 +128,43 @@ func hasToolCallPart(parts []store.MessagePart) bool {
 }
 
 // buildSummaryText merges tier-1 stubs or LLM/extractive summaries into the prior summary.
+const (
+	planSnapshotHeader   = "\n\n[Active Plan Snapshot]\n"
+	maxPlanSnapshotBytes = 2048
+)
+
+func (m *Manager) appendPlanSnapshot(ctx context.Context, sessionID, summaryText string) string {
+	plan, ok, err := m.store.GetSessionPlan(ctx, sessionID)
+	if err != nil || !ok || len(plan.Items) == 0 {
+		return summaryText
+	}
+	base := stripPlanSnapshot(summaryText)
+	var sb strings.Builder
+	sb.WriteString(planSnapshotHeader)
+	if title := strings.TrimSpace(plan.Title); title != "" {
+		fmt.Fprintf(&sb, "Plan: %s\n", title)
+	}
+	for _, it := range plan.Items {
+		line := fmt.Sprintf("- [%s] %s: %s", it.Status, it.ID, it.Title)
+		if note := strings.TrimSpace(it.Note); note != "" {
+			line += " (" + note + ")"
+		}
+		line += "\n"
+		if sb.Len()+len(line) > maxPlanSnapshotBytes {
+			break
+		}
+		sb.WriteString(line)
+	}
+	return base + sb.String()
+}
+
+func stripPlanSnapshot(s string) string {
+	if before, _, ok := strings.Cut(s, planSnapshotHeader); ok {
+		return strings.TrimRight(before, "\n")
+	}
+	return s
+}
+
 func (m *Manager) buildSummaryText(
 	ctx context.Context,
 	sess store.Session,
@@ -230,6 +267,7 @@ func (m *Manager) compactSession(
 	)
 
 	summaryText := m.buildSummaryText(ctx, sess, priorSummary, summarizedGroups, tier1Stubs, partsByMsg)
+	summaryText = m.appendPlanSnapshot(ctx, sess.ID, summaryText)
 
 	summarizedIDs := collectGroupMessageIDs(summarizedGroups)
 	droppedIDs := collectGroupMessageIDs(droppedGroups)

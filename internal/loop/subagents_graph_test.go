@@ -451,8 +451,8 @@ func TestRetryBranchPreservesSiblingsAndGroupTokenBudgetRace(t *testing.T) {
 		if r.Status != store.AgentRunSucceeded {
 			t.Fatalf("expected %s succeeded after retry_branch, got %s", r.NodeKey, r.Status)
 		}
-		if r.NodeKey == "chk" && (r.Attempt != 2 || r.AttemptsJSON == "[]") {
-			t.Fatalf("expected chk attempt=2 with archived failure, got %+v", r)
+		if r.NodeKey == "chk" && (r.Attempt != 1 || r.AttemptsJSON == "[]") {
+			t.Fatalf("expected chk attempt=1 with archived failure, got %+v", r)
 		}
 	}
 }

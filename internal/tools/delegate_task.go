@@ -174,27 +174,7 @@ func normalizeTaskSpecs(raw []delegateTaskInSpec) ([]DelegateTaskSpec, error) {
 	if _, err := store.ValidateGraphSpecs(graphSpecs); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidArgs, err)
 	}
-	specs := make([]DelegateTaskSpec, 0, len(graphSpecs))
-	for _, gs := range graphSpecs {
-		specs = append(specs, DelegateTaskSpec{
-			NodeKey:       gs.NodeKey,
-			Goal:          gs.Goal,
-			Context:       gs.Context,
-			Role:          gs.Role,
-			Command:       gs.Command,
-			ReadOnly:      gs.ReadOnly,
-			TimeoutSec:    gs.TimeoutSec,
-			DependsOn:     gs.DependsOn,
-			MaxSteps:      gs.MaxSteps,
-			MaxAttempts:   gs.MaxAttempts,
-			WorkspaceMode: gs.WorkspaceMode,
-			WorkspaceFrom: gs.WorkspaceFrom,
-			Fork:          gs.Fork,
-			OnFail:        gs.OnFail,
-			OutputSchema:  gs.OutputSchema,
-		})
-	}
-	return specs, nil
+	return graphSpecs, nil
 }
 
 func normalizeOneGraphSpec(idx int, in delegateTaskInSpec, seen map[string]struct{}) (store.GraphNodeSpec, error) {

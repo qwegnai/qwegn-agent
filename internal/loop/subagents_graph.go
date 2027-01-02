@@ -5,9 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
-	"strings"
 
+	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
@@ -55,18 +56,10 @@ func (c *subagentCoordinator) createBatchRecords(
 	byKey := make(map[string]*dagNode, len(specs))
 	for _, spec := range specs {
 		_, allowed := resolveChildCapabilities(spec.Role, parentSess.ApprovalMode)
-		maxAtt := max(spec.MaxAttempts, 1)
-		if spec.OnFail != nil && spec.OnFail.MaxAttempts > maxAtt {
-			// On-fail ceiling is capped by coder max_attempts when coder explicitly declares one.
-			if spec.Role != store.AgentRoleCoder && spec.MaxAttempts == 0 {
-				maxAtt = 1
-			}
-		}
-		specJSON, _ := json.Marshal(delegateSpecToGraphSpec(spec))
+		specJSON, _ := json.Marshal(spec)
 		agentRun, err := c.mgr.store.CreateAgentRun(ctx, store.AgentRun{
 			ID:              store.NewID(),
 			ParentSessionID: parentSess.ID,
-			ChildSessionID:  "",
 			ParentRunID:     parentRunIDPtr,
 			GroupID:         groupID,
 			NodeKey:         spec.NodeKey,
@@ -77,7 +70,7 @@ func (c *subagentCoordinator) createBatchRecords(
 			WorkspaceMode:   spec.WorkspaceMode,
 			SpecJSON:        string(specJSON),
 			Attempt:         1,
-			MaxAttempts:     maxAtt,
+			MaxAttempts:     max(spec.MaxAttempts, 1),
 			AttemptsJSON:    "[]",
 		})
 		if err != nil {
@@ -150,44 +143,19 @@ func (c *subagentCoordinator) handleRetryBranch(
 	if err != nil {
 		return tools.DelegateTaskResult{}, err
 	}
-	if !c.tryLockGroup(groupID) {
+	if !c.tryLockGroup(parentSess.ID, groupID) {
 		return tools.DelegateTaskResult{}, ErrSessionBusy
 	}
 
-	runs, err := c.mgr.store.ListAgentRunsByGroup(ctx, parentSess.ID, groupID)
+	nodes, edges, st, resetSet, err := c.prepareRetryBranch(ctx, parentRun, parentSess, groupID, targetKey)
 	if err != nil {
-		c.unlockGroup(groupID)
+		c.unlockGroup(parentSess.ID, groupID)
 		return tools.DelegateTaskResult{}, err
 	}
-	allEdges, err := c.mgr.store.ListAgentEdges(ctx, parentSess.ID)
-	if err != nil {
-		c.unlockGroup(groupID)
-		return tools.DelegateTaskResult{}, err
-	}
-	if hasActiveGroupRun(runs) {
-		c.unlockGroup(groupID)
-		return tools.DelegateTaskResult{}, ErrSessionBusy
-	}
-
-	nodes, edges, err := c.rebuildNodesForRetry(parentRun, parentSess, runs, allEdges)
-	if err != nil {
-		c.unlockGroup(groupID)
-		return tools.DelegateTaskResult{}, err
-	}
-	st := buildDAGState(nodes, edges, parentRun)
-	resetSet := collectTransitiveDescendants(targetKey, st.revAdj)
-	resetSet[targetKey] = true
-
-	for key := range resetSet {
-		n := st.byKey[key]
-		if n == nil {
-			continue
-		}
-		archiveAndResetNode(ctx, c.mgr.store, n, n.run.Attempt+1)
-	}
+	c.emitSubagentStarted(parentSess.ID, groupID, nodes, edges)
 
 	if req.Wait {
-		defer c.unlockGroup(groupID)
+		defer c.unlockGroup(parentSess.ID, groupID)
 		results := c.runBatchDAGWithState(ctx, parentSess, nodes, edges, st, resetSet)
 		return tools.DelegateTaskResult{
 			Action:  "retry_branch",
@@ -197,20 +165,132 @@ func (c *subagentCoordinator) handleRetryBranch(
 		}, nil
 	}
 
+	initialRuns := summarizeNodes(nodes)
+	initialEdges := toDelegateEdgeSummaries(nodes, edges)
 	bgCtx, bgCancel := context.WithCancel(context.Background())
-	c.registerBatchCancel(groupID, bgCancel)
+	c.registerBatchCancel(parentSess.ID, groupID, bgCancel)
 	c.mgr.wg.Go(func() {
-		defer c.unlockGroup(groupID)
-		defer c.unregisterBatchCancel(groupID)
+		defer c.unlockGroup(parentSess.ID, groupID)
+		defer c.unregisterBatchCancel(parentSess.ID, groupID)
 		defer bgCancel()
 		c.runBatchDAGWithState(bgCtx, parentSess, nodes, edges, st, resetSet)
 	})
 	return tools.DelegateTaskResult{
 		Action:  "retry_branch",
 		GroupID: groupID,
-		Runs:    summarizeNodes(nodes),
-		Edges:   toDelegateEdgeSummaries(nodes, edges),
+		Runs:    initialRuns,
+		Edges:   initialEdges,
 	}, nil
+}
+
+func (c *subagentCoordinator) prepareRetryBranch(
+	ctx context.Context,
+	parentRun *activeRun,
+	parentSess store.Session,
+	groupID, targetKey string,
+) ([]*dagNode, []store.AgentEdge, *dagExecState, map[string]bool, error) {
+	runs, err := c.mgr.store.ListAgentRunsByGroup(ctx, parentSess.ID, groupID)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	allEdges, err := c.mgr.store.ListAgentEdges(ctx, parentSess.ID)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if hasActiveGroupRun(runs) {
+		return nil, nil, nil, nil, ErrSessionBusy
+	}
+
+	nodes, edges, err := c.rebuildNodesForRetry(parentRun, parentSess, runs, allEdges)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	st := buildDAGState(nodes, edges, parentRun)
+	resetSet := collectTransitiveDescendants(targetKey, st.revAdj)
+	resetSet[targetKey] = true
+
+	if err := c.validateRetryBranchPreconditions(ctx, parentSess, st, resetSet); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	for key := range resetSet {
+		n := st.byKey[key]
+		if n == nil {
+			continue
+		}
+		archiveAndResetNode(ctx, c.mgr.store, n, 1)
+	}
+	return nodes, edges, st, resetSet, nil
+}
+
+func (c *subagentCoordinator) validateRetryBranchPreconditions(
+	ctx context.Context,
+	parentSess store.Session,
+	st *dagExecState,
+	resetSet map[string]bool,
+) error {
+	var specs []tools.DelegateTaskSpec
+	for key := range resetSet {
+		n := st.byKey[key]
+		if n == nil {
+			continue
+		}
+		specs = append(specs, n.spec)
+		for _, depKey := range st.depsByKey[key] {
+			if resetSet[depKey] {
+				continue
+			}
+			up := st.byKey[depKey]
+			if up == nil || up.run.Status != store.AgentRunSucceeded {
+				return fmt.Errorf("delegate_task: cannot retry %q while upstream dependency %q is not succeeded", key, depKey)
+			}
+		}
+		if err := validateNodeWorktreeExists(n, st.byKey); err != nil {
+			return err
+		}
+		if n.run.ChildSessionID != "" {
+			if childSess, err := c.mgr.store.GetSession(ctx, n.run.ChildSessionID); err == nil && modeRank(parentSess.ApprovalMode) < modeRank(childSess.ApprovalMode) {
+				mode := parentSess.ApprovalMode
+				_, _ = c.mgr.store.UpdateSession(ctx, childSess.ID, store.SessionPatch{ApprovalMode: &mode})
+			}
+		}
+	}
+	return checkReadOnlySpawnSpecs(parentSess.ApprovalMode, specs)
+}
+
+func validateNodeWorktreeExists(n *dagNode, byKey map[string]*dagNode) error {
+	if n.spec.WorkspaceMode == "worktree" && n.run.ChildSessionID != "" {
+		if n.run.WorktreePath == "" {
+			return fmt.Errorf("delegate_task: WORKTREE_MISSING: coder %q worktree was already merged or removed", n.spec.NodeKey)
+		}
+		if _, err := os.Stat(n.run.WorktreePath); err != nil {
+			return fmt.Errorf("delegate_task: WORKTREE_MISSING: coder %q worktree unavailable: %w", n.spec.NodeKey, err)
+		}
+	}
+	if n.spec.WorkspaceFrom != "" {
+		up := byKey[n.spec.WorkspaceFrom]
+		if up == nil || up.run.WorktreePath == "" {
+			return fmt.Errorf("delegate_task: WORKTREE_MISSING: workspace_from %q has no active worktree", n.spec.WorkspaceFrom)
+		}
+		if _, err := os.Stat(up.run.WorktreePath); err != nil {
+			return fmt.Errorf("delegate_task: WORKTREE_MISSING: workspace_from %q unavailable: %w", n.spec.WorkspaceFrom, err)
+		}
+	}
+	return nil
+}
+
+func modeRank(m config.ApprovalMode) int {
+	switch m {
+	case config.ModeReadOnly:
+		return 0
+	case config.ModeAsk:
+		return 1
+	case config.ModeSandboxAuto, config.ModeAuto:
+		return 2
+	case config.ModeFullAccess:
+		return 3
+	default:
+		return 1
+	}
 }
 
 func (c *subagentCoordinator) resolveRetryTarget(ctx context.Context, parentSessionID string, req tools.DelegateTaskRequest) (groupID, nodeKey string, err error) {
@@ -248,15 +328,14 @@ func (c *subagentCoordinator) rebuildNodesForRetry(
 	runIDs := make(map[string]struct{}, len(runs))
 	nodes := make([]*dagNode, 0, len(runs))
 	for _, r := range runs {
-		var gs store.GraphNodeSpec
+		var spec tools.DelegateTaskSpec
 		if r.SpecJSON != "" && r.SpecJSON != "{}" {
-			if err := json.Unmarshal([]byte(r.SpecJSON), &gs); err != nil {
+			if err := json.Unmarshal([]byte(r.SpecJSON), &spec); err != nil {
 				return nil, nil, fmt.Errorf("delegate_task: invalid persisted spec_json for %q: %w", r.NodeKey, err)
 			}
 		} else {
-			gs = store.GraphNodeSpec{NodeKey: r.NodeKey, Role: r.Role, Goal: r.Goal, WorkspaceMode: r.WorkspaceMode}
+			spec = store.GraphNodeSpec{NodeKey: r.NodeKey, Role: r.Role, Goal: r.Goal, WorkspaceMode: r.WorkspaceMode}
 		}
-		spec := graphSpecToDelegateSpec(gs)
 		_, allowed := resolveChildCapabilities(spec.Role, parentSess.ApprovalMode)
 		runIDs[r.ID] = struct{}{}
 		nodes = append(nodes, &dagNode{
@@ -294,7 +373,7 @@ func (c *subagentCoordinator) runBatchDAGWithState(
 	ctx context.Context,
 	parentSess store.Session,
 	nodes []*dagNode,
-	edges []store.AgentEdge,
+	_ []store.AgentEdge,
 	st *dagExecState,
 	resetOnly map[string]bool,
 ) []tools.DelegateRunSummary {
@@ -314,7 +393,7 @@ func (c *subagentCoordinator) runBatchDAGWithState(
 		ready = append(ready, nextReady...)
 	}
 
-	c.cleanupUnreferencedEmptyWorktrees(nodes, edges)
+	c.cleanupBatchWorktrees(nodes)
 	return summarizeNodes(nodes)
 }
 
@@ -388,7 +467,7 @@ func (c *subagentCoordinator) launchReadyNodes(
 	doneCh chan<- dagStepResult,
 ) []string {
 	for _, key := range ready {
-		if st.started[key] {
+		if st.started[key] || st.remDeps[key] > 0 {
 			continue
 		}
 		if st.totalExecs >= maxTotalNodeExecutions {
@@ -474,12 +553,12 @@ func (c *subagentCoordinator) handleDAGNodeCompletion(
 		var next []string
 		for _, depKey := range st.revAdj[res.nodeKey] {
 			st.remDeps[depKey]--
-			if st.remDeps[depKey] == 0 && !st.started[depKey] {
+			if st.remDeps[depKey] == 0 && !st.started[depKey] && !isDescendantOfPendingRetry(depKey, st) {
 				next = append(next, depKey)
 			}
 		}
-		// If a sibling check finished green while another check queued a defect on the same coder, flush when idle.
-		return append(next, c.flushReadyCoalescedRetries(ctx, parentSessionID, st)...)
+		relaunch, resetSet := c.flushReadyCoalescedRetries(ctx, parentSessionID, st)
+		return append(filterNotInSet(next, resetSet), relaunch...)
 	}
 
 	targetKey := st.onFailTarget[res.nodeKey]
@@ -489,26 +568,29 @@ func (c *subagentCoordinator) handleDAGNodeCompletion(
 		if target.run.Attempt < maxAtt && st.totalExecs < maxTotalNodeExecutions {
 			st.pendingDefects[targetKey] = append(st.pendingDefects[targetKey], buildDefectEntry(res.run))
 			st.settled[res.nodeKey] = true
-			return c.flushReadyCoalescedRetries(ctx, parentSessionID, st)
+			relaunch, _ := c.flushReadyCoalescedRetries(ctx, parentSessionID, st)
+			return relaunch
 		}
-		res.run.FailureClass = store.FailureClassBudgetExhausted
-		target.run.FailureClass = store.FailureClassNone
-		_ = c.mgr.store.UpdateAgentRun(context.Background(), res.run)
-		c.emitSubagentCompleted(parentSessionID, res.run)
-		st.byKey[res.nodeKey].run = res.run
+		if maxAtt > 1 || st.totalExecs >= maxTotalNodeExecutions {
+			res.run.FailureClass = store.FailureClassBudgetExhausted
+			_ = c.mgr.store.UpdateAgentRun(context.Background(), res.run)
+			c.emitSubagentCompleted(parentSessionID, res.run)
+			st.byKey[res.nodeKey].run = res.run
+		}
 	}
 
 	st.settled[res.nodeKey] = true
 	c.blockDownstreamNodes(parentSessionID, res.nodeKey, st)
-	return c.flushReadyCoalescedRetries(ctx, parentSessionID, st)
+	relaunch, _ := c.flushReadyCoalescedRetries(ctx, parentSessionID, st)
+	return relaunch
 }
 
 func (c *subagentCoordinator) flushReadyCoalescedRetries(
 	ctx context.Context,
 	parentSessionID string,
 	st *dagExecState,
-) []string {
-	var relaunch []string
+) (relaunch []string, allReset map[string]bool) {
+	allReset = make(map[string]bool)
 	for targetKey, defects := range st.pendingDefects {
 		if len(defects) == 0 {
 			continue
@@ -520,30 +602,79 @@ func (c *subagentCoordinator) flushReadyCoalescedRetries(
 		target := st.byKey[targetKey]
 		if st.totalExecs >= maxTotalNodeExecutions {
 			for _, d := range defects {
+				if dn := st.byKey[d.NodeKey]; dn != nil && dn.run.Status == store.AgentRunFailed {
+					dn.run.FailureClass = store.FailureClassBudgetExhausted
+					_ = c.mgr.store.UpdateAgentRun(context.Background(), dn.run)
+					c.emitSubagentCompleted(parentSessionID, dn.run)
+				}
 				c.blockDownstreamNodes(parentSessionID, d.NodeKey, st)
 			}
 			delete(st.pendingDefects, targetKey)
 			continue
 		}
-		maxAtt := effectiveMaxAttempts(target, st.onFailCeil[defects[0].NodeKey])
+		maxAtt := resolveCoalescedMaxAttempts(target, defects, st.onFailCeil)
 		nextAttempt := target.run.Attempt + 1
 		packetJSON := formatDefectPacket(targetKey, nextAttempt, maxAtt, defects)
 		delete(st.pendingDefects, targetKey)
 
-		// Archive and reset target + all transitive depends_on descendants (diamond-safe).
+		resetScope := make(map[string]bool, len(desc)+1)
+		resetScope[targetKey] = true
+		for dKey := range desc {
+			resetScope[dKey] = true
+			allReset[dKey] = true
+		}
+		allReset[targetKey] = true
+
 		archiveAndResetNode(ctx, c.mgr.store, target, nextAttempt)
 		st.retryPrompt[targetKey] = packetJSON
 		resetNodeFlags(targetKey, st)
-		for dKey := range desc {
-			dn := st.byKey[dKey]
-			archiveAndResetNode(ctx, c.mgr.store, dn, dn.run.Attempt)
-			resetNodeFlags(dKey, st)
-			st.remDeps[dKey] = len(st.depsByKey[dKey])
-		}
 		st.remDeps[targetKey] = 0
+		c.resetRetryDescendants(ctx, parentSessionID, desc, resetScope, st)
 		relaunch = append(relaunch, targetKey)
 	}
-	return relaunch
+	return relaunch, allReset
+}
+
+func (c *subagentCoordinator) resetRetryDescendants(
+	ctx context.Context,
+	parentSessionID string,
+	desc, resetScope map[string]bool,
+	st *dagExecState,
+) {
+	for dKey := range desc {
+		dn := st.byKey[dKey]
+		extFailed := ""
+		depsLeft := 0
+		for _, depKey := range st.depsByKey[dKey] {
+			if resetScope[depKey] {
+				depsLeft++
+				continue
+			}
+			if !st.settled[depKey] {
+				depsLeft++
+				continue
+			}
+			if up := st.byKey[depKey]; up == nil || up.run.Status != store.AgentRunSucceeded {
+				extFailed = depKey
+			}
+		}
+		if extFailed != "" {
+			st.started[dKey] = true
+			st.settled[dKey] = true
+			now := c.mgr.nowFn().UTC()
+			msg := fmt.Sprintf("blocked by failed upstream task %q", extFailed)
+			dn.run.Status = store.AgentRunBlocked
+			dn.run.FailureClass = store.FailureClassNone
+			dn.run.ErrorText = &msg
+			dn.run.FinishedAt = &now
+			_ = c.mgr.store.UpdateAgentRun(ctx, dn.run)
+			c.emitSubagentCompleted(parentSessionID, dn.run)
+			continue
+		}
+		archiveAndResetNode(ctx, c.mgr.store, dn, dn.run.Attempt+1)
+		resetNodeFlags(dKey, st)
+		st.remDeps[dKey] = depsLeft
+	}
 }
 
 func (c *subagentCoordinator) markBudgetExhausted(parentSessionID string, node *dagNode, st *dagExecState) {
@@ -583,9 +714,15 @@ func (c *subagentCoordinator) blockDownstreamNodes(parentSessionID, failedKey st
 	}
 }
 
-func (c *subagentCoordinator) cleanupUnreferencedEmptyWorktrees(nodes []*dagNode, _ []store.AgentEdge) {
+func (c *subagentCoordinator) cleanupBatchWorktrees(nodes []*dagNode) {
 	for _, n := range nodes {
 		if n.run.WorktreePath == "" {
+			continue
+		}
+		if n.run.Status == store.AgentRunCancelled {
+			_ = sandbox.RemoveIsolatedWorkspace(n.run.WorktreePath)
+			n.run.WorktreePath = ""
+			_ = c.mgr.store.UpdateAgentRun(context.Background(), n.run)
 			continue
 		}
 		if diff, err := sandbox.DiffIsolatedWorkspace(n.run.WorktreePath); err == nil && !diff.HasChanges() {
@@ -594,192 +731,4 @@ func (c *subagentCoordinator) cleanupUnreferencedEmptyWorktrees(nodes []*dagNode
 			_ = c.mgr.store.UpdateAgentRun(context.Background(), n.run)
 		}
 	}
-}
-
-func buildAttemptEntry(run store.AgentRun) store.AgentRunAttempt {
-	entry := store.AgentRunAttempt{
-		Attempt:      run.Attempt,
-		Status:       run.Status,
-		FailureClass: run.FailureClass,
-		StepsUsed:    run.StepsUsed,
-		TokensInput:  run.TokensInput,
-		TokensOutput: run.TokensOutput,
-	}
-	if run.ErrorText != nil {
-		entry.ErrorText = truncateUTF8Bytes(*run.ErrorText, 512)
-	}
-	if run.OutputSummary != nil {
-		entry.OutputSummary = truncateUTF8Bytes(*run.OutputSummary, maxAttemptSummaryBytes)
-	}
-	if run.OutputBlobID != nil {
-		entry.OutputBlobID = *run.OutputBlobID
-	}
-	if run.FinishedAt != nil {
-		entry.FinishedAtMS = run.FinishedAt.UTC().UnixMilli()
-	}
-	return entry
-}
-
-func appendAttemptHistory(run *store.AgentRun) {
-	if run.Status == store.AgentRunQueued {
-		return
-	}
-	var history []store.AgentRunAttempt
-	if run.AttemptsJSON != "" && run.AttemptsJSON != "[]" {
-		_ = json.Unmarshal([]byte(run.AttemptsJSON), &history)
-	}
-	history = append(history, buildAttemptEntry(*run))
-	if enc, err := json.Marshal(history); err == nil {
-		run.AttemptsJSON = string(enc)
-	}
-}
-
-func archiveAndResetNode(ctx context.Context, st SessionStore, node *dagNode, nextAttempt int) {
-	appendAttemptHistory(&node.run)
-	node.run.Attempt = max(nextAttempt, 1)
-	node.run.Status = store.AgentRunQueued
-	node.run.FailureClass = store.FailureClassNone
-	node.run.ErrorText = nil
-	node.run.OutputSummary = nil
-	node.run.OutputBlobID = nil
-	node.run.FinishedAt = nil
-	_ = st.UpdateAgentRun(ctx, node.run)
-}
-
-func collectTransitiveDescendants(rootKey string, revAdj map[string][]string) map[string]bool {
-	out := make(map[string]bool)
-	queue := append([]string(nil), revAdj[rootKey]...)
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if out[cur] {
-			continue
-		}
-		out[cur] = true
-		queue = append(queue, revAdj[cur]...)
-	}
-	return out
-}
-
-func anyNodeInFlight(set, inFlight map[string]bool) bool {
-	for k := range set {
-		if inFlight[k] {
-			return true
-		}
-	}
-	return false
-}
-
-func resetNodeFlags(key string, st *dagExecState) {
-	delete(st.started, key)
-	delete(st.settled, key)
-	delete(st.inFlight, key)
-}
-
-func effectiveMaxAttempts(target *dagNode, ceilOverride int) int {
-	m := max(target.run.MaxAttempts, 1)
-	if ceilOverride > 0 && ceilOverride < m {
-		return ceilOverride
-	}
-	return m
-}
-
-func resolveWorkspaceFromDir(node *dagNode, byKey map[string]*dagNode) string {
-	if node.spec.WorkspaceFrom == "" {
-		return ""
-	}
-	up := byKey[node.spec.WorkspaceFrom]
-	if up == nil {
-		return ""
-	}
-	return up.run.WorktreePath
-}
-
-func nodeHasDownstreamRef(key string, st *dagExecState) bool {
-	if len(st.revAdj[key]) > 0 {
-		return true
-	}
-	for _, target := range st.onFailTarget {
-		if target == key {
-			return true
-		}
-	}
-	return false
-}
-
-func hasActiveGroupRun(runs []store.AgentRun) bool {
-	for _, r := range runs {
-		if r.Status == store.AgentRunQueued || r.Status == store.AgentRunRunning {
-			return true
-		}
-	}
-	return false
-}
-
-func summarizeNodes(nodes []*dagNode) []tools.DelegateRunSummary {
-	out := make([]tools.DelegateRunSummary, 0, len(nodes))
-	for _, n := range nodes {
-		out = append(out, toDelegateRunSummary(n.run))
-	}
-	return out
-}
-
-func delegateSpecToGraphSpec(spec tools.DelegateTaskSpec) store.GraphNodeSpec {
-	return store.GraphNodeSpec{
-		NodeKey:       spec.NodeKey,
-		Role:          spec.Role,
-		Goal:          spec.Goal,
-		Context:       spec.Context,
-		Command:       spec.Command,
-		ReadOnly:      spec.ReadOnly,
-		TimeoutSec:    spec.TimeoutSec,
-		WorkspaceMode: spec.WorkspaceMode,
-		WorkspaceFrom: spec.WorkspaceFrom,
-		DependsOn:     spec.DependsOn,
-		Fork:          spec.Fork,
-		MaxSteps:      spec.MaxSteps,
-		MaxAttempts:   spec.MaxAttempts,
-		OnFail:        spec.OnFail,
-		OutputSchema:  spec.OutputSchema,
-	}
-}
-
-func graphSpecToDelegateSpec(gs store.GraphNodeSpec) tools.DelegateTaskSpec {
-	return tools.DelegateTaskSpec{
-		NodeKey:       gs.NodeKey,
-		Goal:          gs.Goal,
-		Context:       gs.Context,
-		Role:          gs.Role,
-		Command:       gs.Command,
-		ReadOnly:      gs.ReadOnly,
-		TimeoutSec:    gs.TimeoutSec,
-		DependsOn:     gs.DependsOn,
-		MaxSteps:      gs.MaxSteps,
-		MaxAttempts:   gs.MaxAttempts,
-		WorkspaceMode: gs.WorkspaceMode,
-		WorkspaceFrom: gs.WorkspaceFrom,
-		Fork:          gs.Fork,
-		OnFail:        gs.OnFail,
-		OutputSchema:  gs.OutputSchema,
-	}
-}
-
-func parseVerifierPassed(raw string) (passed bool, err error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return false, errors.New("empty verifier output")
-	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
-		return false, err
-	}
-	val, ok := obj["passed"]
-	if !ok {
-		return false, errors.New("verifier JSON missing 'passed' field")
-	}
-	b, ok := val.(bool)
-	if !ok {
-		return false, fmt.Errorf("verifier 'passed' must be boolean, got %T", val)
-	}
-	return b, nil
 }

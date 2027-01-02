@@ -96,6 +96,25 @@ func TestSeatbeltSmoke(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("readonly_workspace", func(t *testing.T) {
+		t.Parallel()
+		binPath, err := exec.LookPath("go")
+		if err != nil {
+			t.Skip("go not installed")
+		}
+		req := baseReq
+		req.ReadOnlyWorkspace = true
+		req.Command = "if touch ro-probe-should-fail 2>/dev/null; then exit 42; fi; touch \"$TMPDIR/scratch-ok\" && go test ./..."
+		configureExternalToolchain(t, &req, "go", binPath)
+		res, runErr := runner.RunShell(t.Context(), req)
+		if runErr != nil || res.ExitCode != 0 {
+			t.Fatalf("readonly_workspace failed (rc=%d err=%v stdout=%q stderr=%q)", res.ExitCode, runErr, strings.TrimSpace(string(res.Stdout)), strings.TrimSpace(string(res.Stderr)))
+		}
+		if _, statErr := os.Stat(filepath.Join(wsDir, "ro-probe-should-fail")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected ro-probe-should-fail to be denied in ReadOnlyWorkspace mode")
+		}
+	})
 }
 
 func configureExternalToolchain(t *testing.T, req *ShellRequest, binName, binPath string) {
@@ -109,7 +128,7 @@ func configureExternalToolchain(t *testing.T, req *ShellRequest, binName, binPat
 		return
 	}
 
-	req.Command = fmt.Sprintf("PATH=%s:\"$PATH\" %s", shellSingleQuote(binDir), req.Command)
+	req.Command = fmt.Sprintf("export PATH=%s:\"$PATH\"; %s", shellSingleQuote(binDir), req.Command)
 
 	readRoot := binDir
 	if binName == "go" {

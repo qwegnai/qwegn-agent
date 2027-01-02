@@ -131,13 +131,36 @@ func TestDelegateTaskValidationDAGAndRoles(t *testing.T) {
 		`{"tasks":[{"id":"c1","goal":"Edit","role":"coder"},{"id":"t1","goal":"Test","role":"code","command":"go test","on_fail":{"retry_target":"c1"}}]}`,                                                                                // retry_target must be ancestor
 		`{"tasks":[{"id":"c1","goal":"Edit","role":"coder"},{"id":"v1","goal":"Verify","role":"verifier","depends_on":["c1"],"output_schema":{"type":"object","properties":{"ok":{"type":"boolean"}}},"on_fail":{"retry_target":"c1"}}]}`, // verifier custom schema missing boolean passed
 		`{"tasks":[{"id":"c1","goal":"Edit","role":"coder","max_attempts":4}]}`,                                                                                                                                                           // max_attempts cap
-		`{"action":"retry_branch"}`,              // missing target
-		`{"action":"retry_branch","group":"g1"}`, // missing node_key
+		`{"action":"retry_branch"}`,                                                // missing target
+		`{"action":"retry_branch","group":"g1"}`,                                   // missing node_key
+		`{"tasks":[{"id":"r1","goal":"Scan","role":"research","max_attempts":2}]}`, // max_attempts on non-coder
+		`{"tasks":[{"id":"c1","goal":"Edit","role":"coder","workspace":"worktree"},{"id":"r1","goal":"Scan","role":"research","depends_on":["c1"],"workspace_from":"c1"}]}`,                                                                                                                                                                                              // disallowed role workspace_from
+		`{"tasks":[{"id":"c1","goal":"Edit","role":"coder"},{"id":"t1","goal":"Test","role":"code","command":"go test","depends_on":["c1"],"workspace_from":"c1"}]}`,                                                                                                                                                                                                     // non-worktree workspace_from
+		`{"tasks":[{"id":"c1","goal":"Edit","role":"coder","workspace":"worktree"},{"id":"t1","goal":"Test","role":"code","command":"go test","workspace_from":"c1"}]}`,                                                                                                                                                                                                  // non-ancestor workspace_from
+		`{"tasks":[{"id":"w1","goal":"E1","role":"coder","workspace":"worktree"},{"id":"w2","goal":"E2","role":"coder","workspace":"worktree"},{"id":"t1","goal":"T1","role":"code","command":"true","depends_on":["w1"]},{"id":"t2","goal":"T2","role":"code","command":"true","depends_on":["w2"]},{"id":"v","goal":"V","role":"verifier","depends_on":["t1","t2"]}]}`, // transitive multi-worktree
+		`{"tasks":[{"id":"c1","goal":"Edit","role":"coder","max_attempts":2},{"id":"t1","goal":"Test","role":"code","command":"true","depends_on":["c1"],"on_fail":{"retry_target":"c1","max_attempts":3}}]}`,                                                                                                                                                            // on_fail cap > coder cap
 	}
 	for _, raw := range graphBad {
 		if _, err := reg.Execute(t.Context(), env, "delegate_task", json.RawMessage(raw)); !errors.Is(err, ErrInvalidArgs) {
 			t.Errorf("expected ErrInvalidArgs for graph case %s, got %v", raw, err)
 		}
+	}
+
+	// Valid 3-stage transitive auto-bind: coder(worktree) -> code -> verifier, plus on_fail promoting coder max_attempts.
+	if _, err := reg.Execute(t.Context(), env, "delegate_task", json.RawMessage(`{
+		"tasks": [
+			{"id":"pkg_a","goal":"Implement pkg A","role":"coder","workspace":"worktree"},
+			{"id":"test_a","goal":"Run tests","role":"code","command":"go test ./pkg/a","depends_on":["pkg_a"],"on_fail":{"retry_target":"pkg_a","max_attempts":3}},
+			{"id":"verify_a","goal":"Audit diff","role":"verifier","depends_on":["test_a"]}
+		]
+	}`)); err != nil {
+		t.Fatalf("valid 3-stage transitive auto-bind graph failed: %v", err)
+	}
+	if captured.Tasks[0].MaxAttempts != 3 {
+		t.Fatalf("expected on_fail.max_attempts=3 promoted to coder; got %d", captured.Tasks[0].MaxAttempts)
+	}
+	if captured.Tasks[2].WorkspaceFrom != "pkg_a" {
+		t.Fatalf("expected verifier transitive auto workspace_from='pkg_a'; got %q", captured.Tasks[2].WorkspaceFrom)
 	}
 
 	// Valid diamond: coder -> [code test gate (on_fail), verifier (auto-injected passed schema + on_fail)].

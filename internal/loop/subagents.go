@@ -23,6 +23,11 @@ const (
 // ErrSubagentNotFound reports a subagent run ID that does not exist.
 var ErrSubagentNotFound = errors.New("loop: subagent run not found")
 
+type groupKey struct {
+	parentSessionID string
+	groupID         string
+}
+
 type subagentExec struct {
 	runID           string
 	parentSessionID string
@@ -54,8 +59,8 @@ type subagentCoordinator struct {
 	mu           sync.Mutex
 	byRunID      map[string]*subagentExec
 	byParent     map[string]map[string]*subagentExec
-	batchStops   map[string]context.CancelFunc // keyed by groupID
-	activeGroups map[string]struct{}
+	batchStops   map[groupKey]context.CancelFunc
+	activeGroups map[groupKey]struct{}
 }
 
 func newSubagentCoordinator(mgr *Manager) *subagentCoordinator {
@@ -64,25 +69,36 @@ func newSubagentCoordinator(mgr *Manager) *subagentCoordinator {
 		sem:          make(chan struct{}, defaultSubagentMaxConcurrent),
 		byRunID:      make(map[string]*subagentExec),
 		byParent:     make(map[string]map[string]*subagentExec),
-		batchStops:   make(map[string]context.CancelFunc),
-		activeGroups: make(map[string]struct{}),
+		batchStops:   make(map[groupKey]context.CancelFunc),
+		activeGroups: make(map[groupKey]struct{}),
 	}
 }
 
-func (c *subagentCoordinator) tryLockGroup(groupID string) bool {
+func (c *subagentCoordinator) tryLockGroup(parentSessionID, groupID string) bool {
+	gk := groupKey{parentSessionID: parentSessionID, groupID: groupID}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, busy := c.activeGroups[groupID]; busy {
+	if _, busy := c.activeGroups[gk]; busy {
 		return false
 	}
-	c.activeGroups[groupID] = struct{}{}
+	c.activeGroups[gk] = struct{}{}
 	return true
 }
 
-func (c *subagentCoordinator) unlockGroup(groupID string) {
+func (c *subagentCoordinator) unlockGroup(parentSessionID, groupID string) {
 	c.mu.Lock()
-	delete(c.activeGroups, groupID)
+	delete(c.activeGroups, groupKey{parentSessionID: parentSessionID, groupID: groupID})
 	c.mu.Unlock()
+}
+
+func (c *subagentCoordinator) isGroupActive(parentSessionID, groupID string) bool {
+	if groupID == "" {
+		return false
+	}
+	c.mu.Lock()
+	_, busy := c.activeGroups[groupKey{parentSessionID: parentSessionID, groupID: groupID}]
+	c.mu.Unlock()
+	return busy
 }
 
 func (c *subagentCoordinator) handleDelegateTask(
@@ -155,7 +171,10 @@ func (c *subagentCoordinator) handleList(ctx context.Context, parentSessionID, g
 }
 
 func (c *subagentCoordinator) handleStop(ctx context.Context, parentSessionID, subagentID, groupID string) (tools.DelegateTaskResult, error) {
-	targets := c.matchingActiveExecs(parentSessionID, subagentID, groupID)
+	targets, batchCancel := c.matchingStopTargets(parentSessionID, subagentID, groupID)
+	if batchCancel != nil {
+		batchCancel()
+	}
 	for _, ex := range targets {
 		ex.cancel()
 	}
@@ -172,7 +191,7 @@ func (c *subagentCoordinator) handleStop(ctx context.Context, parentSessionID, s
 	return c.handleList(ctx, parentSessionID, groupID)
 }
 
-func (c *subagentCoordinator) matchingActiveExecs(parentSessionID, subagentID, groupID string) []*subagentExec {
+func (c *subagentCoordinator) matchingStopTargets(parentSessionID, subagentID, groupID string) ([]*subagentExec, context.CancelFunc) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var targets []*subagentExec
@@ -181,7 +200,11 @@ func (c *subagentCoordinator) matchingActiveExecs(parentSessionID, subagentID, g
 			targets = append(targets, exec)
 		}
 	}
-	return targets
+	var batchCancel context.CancelFunc
+	if subagentID == "" && groupID != "" {
+		batchCancel = c.batchStops[groupKey{parentSessionID: parentSessionID, groupID: groupID}]
+	}
+	return targets, batchCancel
 }
 
 func (c *subagentCoordinator) loadSingleRunResult(ctx context.Context, parentSessionID, subagentID string) (tools.DelegateTaskResult, error) {
@@ -208,32 +231,27 @@ func (c *subagentCoordinator) handleSpawn(
 	if depth > defaultSubagentMaxDepth {
 		return tools.DelegateTaskResult{}, fmt.Errorf("delegate_task: max subagent depth (%d) reached", defaultSubagentMaxDepth)
 	}
-	for _, spec := range req.Tasks {
-		if spec.Role == store.AgentRoleCoder && parentSess.ApprovalMode == config.ModeReadOnly {
-			return tools.DelegateTaskResult{}, errors.New("delegate_task: coder subagents cannot run inside a read-only parent session")
-		}
-		if spec.Role == store.AgentRoleCode && !spec.IsReadOnlyCode() && parentSess.ApprovalMode == config.ModeReadOnly {
-			return tools.DelegateTaskResult{}, errors.New("delegate_task: mutating code nodes (read_only=false) cannot run inside a read-only parent session")
-		}
+	if err := checkReadOnlySpawnSpecs(parentSess.ApprovalMode, req.Tasks); err != nil {
+		return tools.DelegateTaskResult{}, err
 	}
 
 	groupID := req.GroupID
 	if groupID == "" {
 		groupID = "grp_" + store.NewID()
 	}
-	if !c.tryLockGroup(groupID) {
+	if !c.tryLockGroup(parentSess.ID, groupID) {
 		return tools.DelegateTaskResult{}, ErrSessionBusy
 	}
 
 	nodes, edges, err := c.createBatchRecords(ctx, parentRun, parentSess, groupID, depth, req.Tasks)
 	if err != nil {
-		c.unlockGroup(groupID)
+		c.unlockGroup(parentSess.ID, groupID)
 		return tools.DelegateTaskResult{}, err
 	}
 	c.emitSubagentStarted(parentSess.ID, groupID, nodes, edges)
 
 	if req.Wait {
-		defer c.unlockGroup(groupID)
+		defer c.unlockGroup(parentSess.ID, groupID)
 		results := c.runBatchDAG(ctx, parentRun, parentSess, nodes, edges)
 		return tools.DelegateTaskResult{
 			Action:  "spawn",
@@ -243,11 +261,13 @@ func (c *subagentCoordinator) handleSpawn(
 		}, nil
 	}
 
+	initialRuns := summarizeNodes(nodes)
+	initialEdges := toDelegateEdgeSummaries(nodes, edges)
 	bgCtx, bgCancel := context.WithCancel(context.Background())
-	c.registerBatchCancel(groupID, bgCancel)
+	c.registerBatchCancel(parentSess.ID, groupID, bgCancel)
 	c.mgr.wg.Go(func() {
-		defer c.unlockGroup(groupID)
-		defer c.unregisterBatchCancel(groupID)
+		defer c.unlockGroup(parentSess.ID, groupID)
+		defer c.unregisterBatchCancel(parentSess.ID, groupID)
 		defer bgCancel()
 		c.runBatchDAG(bgCtx, parentRun, parentSess, nodes, edges)
 	})
@@ -255,9 +275,24 @@ func (c *subagentCoordinator) handleSpawn(
 	return tools.DelegateTaskResult{
 		Action:  "spawn",
 		GroupID: groupID,
-		Runs:    summarizeNodes(nodes),
-		Edges:   toDelegateEdgeSummaries(nodes, edges),
+		Runs:    initialRuns,
+		Edges:   initialEdges,
 	}, nil
+}
+
+func checkReadOnlySpawnSpecs(mode config.ApprovalMode, specs []tools.DelegateTaskSpec) error {
+	if mode != config.ModeReadOnly {
+		return nil
+	}
+	for _, spec := range specs {
+		if spec.Role == store.AgentRoleCoder {
+			return errors.New("delegate_task: coder subagents cannot run inside a read-only parent session")
+		}
+		if spec.Role == store.AgentRoleCode && !spec.IsReadOnlyCode() {
+			return errors.New("delegate_task: mutating code nodes (read_only=false) cannot run inside a read-only parent session")
+		}
+	}
+	return nil
 }
 
 func (c *subagentCoordinator) executeNodeWithSemaphore(
@@ -292,7 +327,7 @@ func (c *subagentCoordinator) executeNodeWithSemaphore(
 
 func (c *subagentCoordinator) markCancelledRun(parentSessionID string, run store.AgentRun) store.AgentRun {
 	now := c.mgr.nowFn().UTC()
-	msg := "cancelled before start"
+	msg := "cancelled"
 	run.Status = store.AgentRunCancelled
 	run.FailureClass = store.FailureClassNone
 	run.ErrorText = &msg
@@ -383,15 +418,14 @@ func (c *subagentCoordinator) executeChildTurn(
 	defer c.unregisterActiveExec(execRec)
 
 	now := c.mgr.nowFn().UTC()
-	if agentRun.StartedAt == nil {
-		agentRun.StartedAt = &now
-	}
+	agentRun.StartedAt = &now
 	agentRun.Status = store.AgentRunRunning
 	agentRun.FailureClass = store.FailureClassNone
 	agentRun.ErrorText = nil
 	_ = c.mgr.store.UpdateAgentRun(context.Background(), agentRun)
 	c.mgr.emitSubagentProgress(parentSessionID, agentRun.ID, 1, opts.maxSteps)
 
+	beforeSeq := c.lastChildMessageSeq(childCtx, agentRun.ChildSessionID)
 	if _, _, err := c.mgr.persistUserTurn(childCtx, agentRun.ChildSessionID, TurnRequest{Content: opts.prompt}); err != nil {
 		return c.finalizeFailedChild(parentSessionID, agentRun, err.Error())
 	}
@@ -406,15 +440,16 @@ func (c *subagentCoordinator) executeChildTurn(
 	c.mgr.executeTurn(turnCtx, run, opts.prompt, opts.maxSteps)
 
 	if childCtx.Err() == nil {
-		c.maybeSynthesizeChildSummary(childCtx, run, agentRun)
+		c.maybeSynthesizeChildSummary(childCtx, run, agentRun, beforeSeq)
 	}
 
-	updated, lastText := c.collectChildOutcomeWithText(childCtx, agentRun)
+	updated, lastText := c.collectChildOutcomeWithText(childCtx, agentRun, beforeSeq, run.finishCode, run.finishText)
+	normJSON := lastText
 	if updated.Status == store.AgentRunSucceeded && len(opts.outputSchema) > 0 {
-		updated = c.enforceOutputSchema(childCtx, parentSessionID, updated, lastText, opts)
+		updated, normJSON = c.enforceOutputSchema(childCtx, parentSessionID, updated, lastText, opts)
 	}
 	if updated.Status == store.AgentRunSucceeded && opts.checkVerifierPass {
-		updated = applyVerifierPassedCheck(updated)
+		updated = applyVerifierPassedCheck(updated, normJSON)
 	}
 	if updated.WorktreePath != "" {
 		updated = c.finalizeWorktreeRun(updated, childCtx.Err() == nil && len(opts.outputSchema) == 0, opts.deferEmptyCleanup)
@@ -422,28 +457,6 @@ func (c *subagentCoordinator) executeChildTurn(
 	_ = c.mgr.store.UpdateAgentRun(context.Background(), updated)
 	c.emitSubagentCompleted(parentSessionID, updated)
 	return updated
-}
-
-func applyVerifierPassedCheck(run store.AgentRun) store.AgentRun {
-	raw := ""
-	if run.OutputSummary != nil {
-		raw = *run.OutputSummary
-	}
-	passed, err := parseVerifierPassed(raw)
-	if err != nil {
-		msg := "verifier verdict invalid (fail-closed): " + err.Error()
-		run.Status = store.AgentRunFailed
-		run.FailureClass = store.FailureClassVerification
-		run.ErrorText = &msg
-		return run
-	}
-	if !passed {
-		msg := "verifier reported passed=false"
-		run.Status = store.AgentRunFailed
-		run.FailureClass = store.FailureClassVerification
-		run.ErrorText = &msg
-	}
-	return run
 }
 
 func (c *subagentCoordinator) finalizeFailedChild(parentSessionID string, run store.AgentRun, errMsg string) store.AgentRun {
@@ -456,7 +469,7 @@ func (c *subagentCoordinator) finalizeFailedChild(parentSessionID string, run st
 	return run
 }
 
-func (c *subagentCoordinator) collectChildOutcomeWithText(childCtx context.Context, run store.AgentRun) (store.AgentRun, string) {
+func (c *subagentCoordinator) collectChildOutcomeWithText(childCtx context.Context, run store.AgentRun, beforeSeq int, finishCode, finishText string) (store.AgentRun, string) {
 	bgCtx := context.Background()
 	now := c.mgr.nowFn().UTC()
 	run.FinishedAt = &now
@@ -467,7 +480,7 @@ func (c *subagentCoordinator) collectChildOutcomeWithText(childCtx context.Conte
 		run.TokensOutput = sess.TokensOutput
 	}
 	msgs, partsByMsg, mErr := c.mgr.store.ListMessages(bgCtx, run.ChildSessionID)
-	lastText, assistantCount := summarizeChildAssistantMessages(msgs, partsByMsg, mErr)
+	lastText, assistantCount := summarizeChildAssistantMessages(msgs, partsByMsg, mErr, beforeSeq)
 	run.StepsUsed = assistantCount
 
 	if lastText != "" {
@@ -480,16 +493,16 @@ func (c *subagentCoordinator) collectChildOutcomeWithText(childCtx context.Conte
 		run.OutputSummary = &summary
 	}
 
-	applyChildFinalStatus(&run, childCtx.Err() != nil, sErr == nil, sess.Status, lastText)
+	applyChildFinalStatus(&run, childCtx.Err() != nil, sErr == nil, sess.Status, lastText, finishCode, finishText)
 	return run, lastText
 }
 
-func summarizeChildAssistantMessages(msgs []store.Message, partsByMsg map[string][]store.MessagePart, err error) (lastText string, assistantCount int) {
+func summarizeChildAssistantMessages(msgs []store.Message, partsByMsg map[string][]store.MessagePart, err error, beforeSeq int) (lastText string, assistantCount int) {
 	if err != nil {
 		return "", 0
 	}
 	for _, m := range msgs {
-		if m.Role != store.RoleAssistant {
+		if m.Role != store.RoleAssistant || m.Seq <= beforeSeq {
 			continue
 		}
 		assistantCount++
@@ -500,12 +513,20 @@ func summarizeChildAssistantMessages(msgs []store.Message, partsByMsg map[string
 	return lastText, assistantCount
 }
 
-func applyChildFinalStatus(run *store.AgentRun, cancelled, hasSess bool, sessStatus store.SessionStatus, lastText string) {
+func applyChildFinalStatus(run *store.AgentRun, cancelled, hasSess bool, sessStatus store.SessionStatus, lastText, finishCode, finishText string) {
 	switch {
 	case cancelled:
 		msg := "cancelled"
 		run.Status = store.AgentRunCancelled
 		run.FailureClass = store.FailureClassNone
+		run.ErrorText = &msg
+	case finishCode == "TOKEN_BUDGET_EXCEEDED":
+		msg := finishText
+		if msg == "" {
+			msg = "token budget exceeded"
+		}
+		run.Status = store.AgentRunFailed
+		run.FailureClass = store.FailureClassBudgetExhausted
 		run.ErrorText = &msg
 	case hasSess && sessStatus == store.SessionError:
 		msg := "child turn ended with engine or store error"
@@ -521,8 +542,8 @@ func applyChildFinalStatus(run *store.AgentRun, cancelled, hasSess bool, sessSta
 	}
 }
 
-func (c *subagentCoordinator) maybeSynthesizeChildSummary(ctx context.Context, run *activeRun, agentRun store.AgentRun) {
-	sess, pausedMaxSteps, ok := c.childNeedsSynthesis(ctx, agentRun.ChildSessionID)
+func (c *subagentCoordinator) maybeSynthesizeChildSummary(ctx context.Context, run *activeRun, agentRun store.AgentRun, beforeSeq int) {
+	sess, pausedMaxSteps, ok := c.childNeedsSynthesis(ctx, agentRun.ChildSessionID, beforeSeq)
 	if !ok {
 		return
 	}
@@ -544,7 +565,7 @@ func (c *subagentCoordinator) maybeSynthesizeChildSummary(ctx context.Context, r
 	}
 }
 
-func (c *subagentCoordinator) childNeedsSynthesis(ctx context.Context, childSessionID string) (sess store.Session, pausedMaxSteps, needed bool) {
+func (c *subagentCoordinator) childNeedsSynthesis(ctx context.Context, childSessionID string, beforeSeq int) (sess store.Session, pausedMaxSteps, needed bool) {
 	sess, err := c.mgr.store.GetSession(ctx, childSessionID)
 	if err != nil {
 		return store.Session{}, false, false
@@ -553,7 +574,7 @@ func (c *subagentCoordinator) childNeedsSynthesis(ctx context.Context, childSess
 	if mErr != nil {
 		return store.Session{}, false, false
 	}
-	lastText, assistantCount := summarizeChildAssistantMessages(msgs, partsByMsg, nil)
+	lastText, assistantCount := summarizeChildAssistantMessages(msgs, partsByMsg, nil, beforeSeq)
 	pausedMaxSteps = sess.Status == store.SessionPaused && sess.PauseReason == store.PauseReasonMaxSteps
 	if !pausedMaxSteps && (assistantCount < 1 || lastText != "") {
 		return store.Session{}, false, false
@@ -662,16 +683,12 @@ func (m *Manager) StopSubagent(ctx context.Context, runID string) (store.AgentRu
 func (c *subagentCoordinator) CancelParent(parentSessionID string) {
 	c.mu.Lock()
 	execs := make([]*subagentExec, 0, len(c.byParent[parentSessionID]))
-	groupIDs := make(map[string]struct{})
 	for _, ex := range c.byParent[parentSessionID] {
 		execs = append(execs, ex)
-		if ex.groupID != "" {
-			groupIDs[ex.groupID] = struct{}{}
-		}
 	}
 	var cancels []context.CancelFunc
-	for gID := range groupIDs {
-		if fn, ok := c.batchStops[gID]; ok {
+	for k, fn := range c.batchStops {
+		if k.parentSessionID == parentSessionID {
 			cancels = append(cancels, fn)
 		}
 	}
@@ -739,47 +756,14 @@ func (c *subagentCoordinator) unregisterActiveExec(ex *subagentExec) {
 	close(ex.done)
 }
 
-func (c *subagentCoordinator) registerBatchCancel(groupID string, cancel context.CancelFunc) {
+func (c *subagentCoordinator) registerBatchCancel(parentSessionID, groupID string, cancel context.CancelFunc) {
 	c.mu.Lock()
-	c.batchStops[groupID] = cancel
+	c.batchStops[groupKey{parentSessionID: parentSessionID, groupID: groupID}] = cancel
 	c.mu.Unlock()
 }
 
-func (c *subagentCoordinator) unregisterBatchCancel(groupID string) {
+func (c *subagentCoordinator) unregisterBatchCancel(parentSessionID, groupID string) {
 	c.mu.Lock()
-	delete(c.batchStops, groupID)
+	delete(c.batchStops, groupKey{parentSessionID: parentSessionID, groupID: groupID})
 	c.mu.Unlock()
-}
-
-func resolveChildCapabilities(role store.AgentRole, parentMode config.ApprovalMode) (config.ApprovalMode, []string) {
-	switch role {
-	case store.AgentRoleCode:
-		return config.ModeSandboxAuto, nil
-	case store.AgentRoleCoder:
-		if parentMode == "" {
-			parentMode = config.ModeSandboxAuto
-		}
-		return parentMode, []string{
-			"read_file",
-			"search_files",
-			"edit_file",
-			"run_shell",
-			"qwg_vault_query",
-			"qwg_vault_status",
-			"qwg_episodic_recover",
-			"web_search",
-			"web_fetch",
-			"download_file",
-		}
-	default:
-		return config.ModeReadOnly, []string{
-			"read_file",
-			"search_files",
-			"qwg_vault_query",
-			"qwg_vault_status",
-			"qwg_episodic_recover",
-			"web_search",
-			"web_fetch",
-		}
-	}
 }

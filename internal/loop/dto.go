@@ -373,6 +373,7 @@ type AgentRunDTO struct {
 	FailureClass   string  `json:"failure_class,omitempty"`
 	Attempt        int     `json:"attempt"`
 	MaxAttempts    int     `json:"max_attempts"`
+	AttemptsCount  int     `json:"attempts_count,omitempty"`
 	WorkspaceMode  string  `json:"workspace_mode"`
 	HasWorktree    bool    `json:"has_worktree"`
 	OutputSummary  *string `json:"output_summary"`
@@ -425,6 +426,7 @@ func ToAgentRunDTO(r store.AgentRun) AgentRunDTO {
 		FailureClass:   string(r.FailureClass),
 		Attempt:        max(r.Attempt, 1),
 		MaxAttempts:    max(r.MaxAttempts, 1),
+		AttemptsCount:  countArchivedAttempts(r.AttemptsJSON),
 		WorkspaceMode:  r.WorkspaceMode,
 		HasWorktree:    r.WorktreePath != "",
 		OutputSummary:  r.OutputSummary,
@@ -437,6 +439,18 @@ func ToAgentRunDTO(r store.AgentRun) AgentRunDTO {
 		StartedAt:      FormatTimePtr(r.StartedAt),
 		FinishedAt:     FormatTimePtr(r.FinishedAt),
 	}
+}
+
+func countArchivedAttempts(attemptsJSON string) int {
+	trimmed := strings.TrimSpace(attemptsJSON)
+	if trimmed == "" || trimmed == "[]" {
+		return 0
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+		return 0
+	}
+	return len(items)
 }
 
 // ToAgentEdgeDTO converts a store.AgentEdge into an AgentEdgeDTO.

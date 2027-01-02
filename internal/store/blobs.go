@@ -135,7 +135,7 @@ func (s *Store) GetBlobRange(ctx context.Context, sha256Hex string, offset, limi
 }
 
 // BlobOwnedBySession reports whether sha256Hex is referenced by any message_part, tool_run,
-// session_artifact, or agent_run in sessionID.
+// session_artifact, or agent_run (including archived attempts_json and sibling subagents).
 func (s *Store) BlobOwnedBySession(ctx context.Context, sessionID, sha256Hex string) (bool, error) {
 	if !ValidateSHA256(sha256Hex) || sessionID == "" {
 		return false, nil
@@ -153,12 +153,19 @@ SELECT 1 FROM session_artifacts
 WHERE session_id = ? AND (blob_id = ? OR prev_blob_id = ?)
 UNION
 SELECT 1 FROM agent_runs
-WHERE (parent_session_id = ? OR child_session_id = ?) AND output_blob_id = ?
+WHERE (parent_session_id = ? OR child_session_id = ? OR parent_session_id = (SELECT parent_session_id FROM sessions WHERE id = ?))
+  AND (
+    output_blob_id = ?
+    OR EXISTS (
+      SELECT 1 FROM json_each(agent_runs.attempts_json)
+      WHERE json_extract(value, '$.output_blob_id') = ?
+    )
+  )
 LIMIT 1`,
 		sessionID, sha256Hex, sha256Hex, sha256Hex,
 		sessionID, sha256Hex,
 		sessionID, sha256Hex, sha256Hex,
-		sessionID, sessionID, sha256Hex,
+		sessionID, sessionID, sessionID, sha256Hex, sha256Hex,
 	).Scan(&found)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -190,6 +197,10 @@ WHERE created_at < ?
   AND NOT EXISTS (SELECT 1 FROM automation_steps WHERE output_blob_sha256 = blobs.sha256)
   AND NOT EXISTS (SELECT 1 FROM session_artifacts WHERE blob_id = blobs.sha256 OR prev_blob_id = blobs.sha256)
   AND NOT EXISTS (SELECT 1 FROM agent_runs WHERE output_blob_id = blobs.sha256)
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runs, json_each(agent_runs.attempts_json)
+    WHERE json_extract(value, '$.output_blob_id') = blobs.sha256
+  )
 RETURNING sha256`, cutoffMS)
 		if err != nil {
 			return fmt.Errorf("store: sweep blobs sql: %w", err)

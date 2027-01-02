@@ -102,6 +102,7 @@ type SessionSnapshot struct {
 type SessionStore interface {
 	CreateSession(ctx context.Context, sess store.Session) (store.Session, error)
 	GetSession(ctx context.Context, id string) (store.Session, error)
+	UpdateSession(ctx context.Context, id string, patch store.SessionPatch) (store.Session, error)
 	UpdateSessionStatus(ctx context.Context, id string, status store.SessionStatus, pauseReason store.PauseReason, interruptedOnRestart *bool) error
 	UpdateSessionQwgSessionID(ctx context.Context, id, qwgSessionID string) error
 	UpdateSessionTokens(ctx context.Context, id string, inputDelta, outputDelta, cacheReadDelta, lastPromptTokens int) error

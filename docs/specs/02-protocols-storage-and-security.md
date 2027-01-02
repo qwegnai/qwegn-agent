@@ -119,7 +119,7 @@ Matches Qwegn's OpenAI-compatible `{"error": {...}}` envelope (`QWHttpServer+Rou
       "qwg_episodic_recover"
     ]
   },
-  "schema_version": 1
+  "schema_version": 15
 }
 ```
 
@@ -725,6 +725,10 @@ WHERE status IN ('running', 'awaiting_approval');
     AND NOT EXISTS (SELECT 1 FROM tool_runs WHERE output_blob_id = blobs.sha256)
     AND NOT EXISTS (SELECT 1 FROM tool_runs WHERE before_blob_id = blobs.sha256)
     AND NOT EXISTS (SELECT 1 FROM tool_runs WHERE after_blob_id = blobs.sha256)
+    AND NOT EXISTS (SELECT 1 FROM automation_steps WHERE output_blob_sha256 = blobs.sha256)
+    AND NOT EXISTS (SELECT 1 FROM session_artifacts WHERE blob_id = blobs.sha256 OR prev_blob_id = blobs.sha256)
+    AND NOT EXISTS (SELECT 1 FROM agent_runs WHERE output_blob_id = blobs.sha256)
+    AND NOT EXISTS (SELECT 1 FROM agent_runs, json_each(agent_runs.attempts_json) WHERE json_extract(value, '$.output_blob_id') = blobs.sha256)
   RETURNING sha256;
   ```
   Delete returned `sha256` files via `os.OpenRoot(blobsDir)` (`root.Remove(sha[:2] + "/" + sha)`), ignoring `os.ErrNotExist`. Also sweep orphan files in `blobs/` older than `1 h` that have no row in `blobs`.
@@ -1106,5 +1110,5 @@ Verified against `QWHttpServer+Cognitive.swift:21-34,160-171` and `QWCognitiveRa
 ## Schema v15 Addendum — Execution Graphs (Spec 10)
 
 - `CurrentSchemaVersion = 15` (`internal/store/migrations_v15.go`): rebuilds `agent_runs` (with `sqlite_master`/`columnExists` idempotency guard and `PRAGMA foreign_key_check`) to make `child_session_id` nullable (for non-LLM `role='code'` nodes), expand `role CHECK (role IN ('research','coder','verifier','challenger','code'))`, and add `spec_json`, `failure_class` (`'' | 'blocked_env' | 'blocked_policy' | 'failed_verification' | 'budget_exhausted'`, non-empty only when `status = 'failed'`), `attempt`, `max_attempts` (`1..3`), `attempts_json`, and indexes `idx_agent_runs_group` / `idx_agent_runs_output_blob`.
-- **Blob GC fix (`internal/store/blobs.go`):** `BlobOwnedBySession` and `SweepUnreferencedBlobs` now protect `agent_runs.output_blob_id` (scoped to `parent_session_id` or `child_session_id`).
-- **`AgentRunDTO` & `delegate_task`:** `AgentRunDTO.ChildSessionID` uses `omitempty`; adds `failure_class`, `attempt`, and `max_attempts`. `delegate_task` adds `role: "code"` (`command`, `read_only` default `true`, `timeout_sec` `1..600` default `120`), `workspace_from`, coder-owned `max_attempts` (`1..3`), `on_fail: {retry_target, max_attempts?}`, and `action: "retry_branch"` (`subagent_id` or `group` + `node_key`). See [10-execution-graphs.md](10-execution-graphs.md) for full semantics and hard limits.
+- **Blob GC fix (`internal/store/blobs.go`):** `BlobOwnedBySession` and `SweepUnreferencedBlobs` protect both live `agent_runs.output_blob_id` and archived `attempts_json` `output_blob_id` references (with sibling subagent read access under the same `parent_session_id`).
+- **`AgentRunDTO` & `delegate_task`:** `AgentRunDTO.ChildSessionID` uses `omitempty`; adds `failure_class`, `attempt`, `max_attempts`, and `attempts_count`. `delegate_task` aliases `store.GraphNodeSpec` and adds `role: "code"` (`command`, `read_only` default `true`, `timeout_sec` `1..600` default `120`), `workspace_from`, coder-owned `max_attempts` (`1..3`), `on_fail: {retry_target, max_attempts?}`, and `action: "retry_branch"` (`subagent_id` or `group` + `node_key`). Compaction freezes a deduplicated `<= 2048`-byte `[Active Plan Snapshot]` into `compactions.summary_text` strictly at compaction commit time. See [10-execution-graphs.md](10-execution-graphs.md) for full semantics and hard limits.

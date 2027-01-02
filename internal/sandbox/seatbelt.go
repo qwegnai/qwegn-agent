@@ -244,6 +244,10 @@ func renderSBPLProfile(wsCanon, artifactsCanon, workCanon string, extraReads, ex
 		sb.WriteString("  (subpath (param \"SCRATCH_WORK\"))\n")
 	}
 	sb.WriteString("  (subpath (param \"SCRATCH_ENV\")))\n")
+	if wsCanon != "" && readOnlyWorkspace {
+		sb.WriteString("\n;; Explicit write deny on WORKSPACE so overlapping EXTRA_WRITE paths cannot bypass read_only=true\n")
+		sb.WriteString("(deny file-write*\n  (subpath (param \"WORKSPACE\")))\n")
+	}
 	sb.WriteString(baselineSBPLTerminalDenies)
 	if allowLoopback {
 		sb.WriteString("\n;; Opt-in local dev server bind/inbound ONLY (outbound network remains denied, protecting localhost:8080/8081)\n")

@@ -183,6 +183,9 @@ func indexAndCheckNodeSpecs(specs []GraphNodeSpec) (map[string]int, error) {
 		if s.MaxAttempts < 0 || s.MaxAttempts > MaxGraphAttempts {
 			return nil, fmt.Errorf("%w: task %q max_attempts must be 1..%d", ErrInvalidGraph, s.NodeKey, MaxGraphAttempts)
 		}
+		if s.MaxAttempts > 1 && s.Role != AgentRoleCoder {
+			return nil, fmt.Errorf("%w: task %q max_attempts > 1 is only valid for role='coder'", ErrInvalidGraph, s.NodeKey)
+		}
 		if err := validateCodeFields(s); err != nil {
 			return nil, err
 		}
@@ -289,8 +292,13 @@ func resolveNodeWorkspaceFrom(s *GraphNodeSpec, specs []GraphNodeSpec, byKey map
 		if !allowsFrom {
 			return fmt.Errorf("%w: task %q role=%q cannot set workspace_from", ErrInvalidGraph, s.NodeKey, s.Role)
 		}
-		if _, ok := byKey[s.WorkspaceFrom]; !ok {
+		targetIdx, ok := byKey[s.WorkspaceFrom]
+		if !ok {
 			return fmt.Errorf("%w: task %q workspace_from unknown task %q", ErrInvalidGraph, s.NodeKey, s.WorkspaceFrom)
+		}
+		target := specs[targetIdx]
+		if target.Role != AgentRoleCoder || target.WorkspaceMode != "worktree" {
+			return fmt.Errorf("%w: task %q workspace_from %q must target a role='coder' node with workspace='worktree'", ErrInvalidGraph, s.NodeKey, s.WorkspaceFrom)
 		}
 		if !DependsTransitively(depsByKey, s.NodeKey, s.WorkspaceFrom) {
 			return fmt.Errorf("%w: task %q workspace_from %q must be a depends_on ancestor", ErrInvalidGraph, s.NodeKey, s.WorkspaceFrom)
@@ -300,7 +308,7 @@ func resolveNodeWorkspaceFrom(s *GraphNodeSpec, specs []GraphNodeSpec, byKey map
 	if !allowsFrom {
 		return nil
 	}
-	worktreeAncestors := collectDirectWorktreeCoders(s.DependsOn, specs, byKey)
+	worktreeAncestors := collectTransitiveWorktreeCoders(s.NodeKey, specs, byKey, depsByKey)
 	if len(worktreeAncestors) > 1 {
 		return fmt.Errorf("%w: task %q depends on multiple worktree coders (%s); specify workspace_from explicitly or split", ErrInvalidGraph, s.NodeKey, strings.Join(worktreeAncestors, ", "))
 	}
@@ -310,17 +318,42 @@ func resolveNodeWorkspaceFrom(s *GraphNodeSpec, specs []GraphNodeSpec, byKey map
 	return nil
 }
 
-func collectDirectWorktreeCoders(deps []string, specs []GraphNodeSpec, byKey map[string]int) []string {
+func collectTransitiveWorktreeCoders(nodeKey string, specs []GraphNodeSpec, byKey map[string]int, depsByKey map[string][]string) []string {
 	var out []string
-	for _, dep := range deps {
-		if idx, ok := byKey[dep]; ok {
+	visited := make(map[string]struct{})
+	stack := append([]string(nil), depsByKey[nodeKey]...)
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, seen := visited[cur]; seen {
+			continue
+		}
+		visited[cur] = struct{}{}
+		if idx, ok := byKey[cur]; ok {
 			up := specs[idx]
 			if up.Role == AgentRoleCoder && up.WorkspaceMode == "worktree" && !slices.Contains(out, up.NodeKey) {
 				out = append(out, up.NodeKey)
 			}
 		}
+		stack = append(stack, depsByKey[cur]...)
 	}
 	return out
+}
+
+func promoteOnFailAttempts(s, target *GraphNodeSpec) error {
+	if s.OnFail.MaxAttempts < 0 || s.OnFail.MaxAttempts > MaxGraphAttempts {
+		return fmt.Errorf("%w: task %q on_fail.max_attempts must be 1..%d", ErrInvalidGraph, s.NodeKey, MaxGraphAttempts)
+	}
+	switch {
+	case s.OnFail.MaxAttempts > 0 && target.MaxAttempts == 0:
+		target.MaxAttempts = s.OnFail.MaxAttempts
+	case s.OnFail.MaxAttempts > 0 && target.MaxAttempts > 0 && s.OnFail.MaxAttempts > target.MaxAttempts:
+		return fmt.Errorf("%w: task %q on_fail.max_attempts (%d) exceeds target coder %q max_attempts (%d)", ErrInvalidGraph, s.NodeKey, s.OnFail.MaxAttempts, target.NodeKey, target.MaxAttempts)
+	case s.OnFail.MaxAttempts == 0 && target.MaxAttempts == 0:
+		// Declaring on_fail without repeating max_attempts enables 1 retry by default.
+		target.MaxAttempts = 2
+	}
+	return nil
 }
 
 func validateNodeOnFail(s *GraphNodeSpec, specs []GraphNodeSpec, byKey map[string]int, depsByKey map[string][]string) error {
@@ -345,8 +378,8 @@ func validateNodeOnFail(s *GraphNodeSpec, specs []GraphNodeSpec, byKey map[strin
 	if !DependsTransitively(depsByKey, s.NodeKey, targetKey) {
 		return fmt.Errorf("%w: task %q on_fail.retry_target %q must be a depends_on ancestor", ErrInvalidGraph, s.NodeKey, targetKey)
 	}
-	if s.OnFail.MaxAttempts < 0 || s.OnFail.MaxAttempts > MaxGraphAttempts {
-		return fmt.Errorf("%w: task %q on_fail.max_attempts must be 1..%d", ErrInvalidGraph, s.NodeKey, MaxGraphAttempts)
+	if err := promoteOnFailAttempts(s, &specs[targetIdx]); err != nil {
+		return err
 	}
 	if s.Role == AgentRoleVerifier {
 		if len(bytes.TrimSpace(s.OutputSchema)) == 0 {

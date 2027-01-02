@@ -100,8 +100,9 @@ qwegn-agent/
 │   │   ├── instructions_prompt.go      # Per-(session, workspace, compaction) latched AGENTS.md prompt block
 │   │   ├── compactor.go                # 75% contextBudget atomic (assistant+tool) compaction + 2-step fallback
 │   │   ├── subagents.go                # subagentCoordinator lifecycle, handleSpawn/Continue/Stop, group locks
-│   │   ├── subagents_graph.go          # DAG execution, diamond-safe on_fail coalesced retries, retry_branch, groupTokenBudget
-│   │   ├── subagents_code.go           # Zero-token Seatbelt role='code' execution via tools.Execute("run_shell")
+│   │   ├── subagents_graph.go          # DAG execution, diamond-safe on_fail coalesced retries, retry_branch
+│   │   ├── subagents_code.go           # Zero-token Seatbelt role='code' execution, groupTokenBudget, DefectPacket
+│   │   ├── subagents_stage2.go         # Worktree finalize/merge/discard, output_schema retry, prompts, DTO/SSE helpers
 │   │   ├── events.go                   # EventHub (1,024-event RAM ring buffer, snapshot_seq, Last-Event-ID)
 │   │   └── undo.go                     # Active-run guard + tools.UndoEdit + store state persistence
 │   └── server/                         # L4: HTTP + SSE server (/v1/agent/*, /ui/agent/*), auth, watchdog
@@ -213,7 +214,11 @@ flowchart TD
     TOOLS --> STR
     TOOLS --> MCP
     TOOLS --> ENG
+    TOOLS --> VAULT
     TOOLS --> CFG
+
+    VAULT --> STR
+    VAULT --> CFG
 
     SBX --> CFG
     STR --> CFG
@@ -231,10 +236,12 @@ flowchart TD
 | **L1** | `internal/store` | `config` | `modernc.org/sqlite` | `sandbox`, `engine`, `mcp`, `policy`, `tools`, `loop`, `server` |
 | **L1** | `internal/engine` | `config` | Stdlib only | `store`, `sandbox`, `mcp`, `policy`, `tools`, `loop`, `server` |
 | **L1** | `internal/mcp` | `config` | Stdlib only | `store`, `sandbox`, `engine`, `policy`, `tools`, `loop`, `server` |
+| **L1** | `internal/vault` | `config`, `store` | Stdlib only | `sandbox`, `engine`, `mcp`, `policy`, `tools`, `loop`, `server` |
 | **L2** | `internal/policy` | `config`, `engine` | `mvdan.cc/sh/v3/syntax` | `store`, `sandbox`, `mcp`, `tools`, `loop`, `server` |
-| **L2** | `internal/tools` | `config`, `sandbox`, `store`, `mcp`, `engine` | Stdlib only | `policy`, `loop`, `server`, `ui` |
-| **L3** | `internal/loop` | `config`, `store`, `sandbox`, `policy`, `tools`, `engine` | Stdlib only | `server`, `ui`, `mcp` (goes via `tools`) |
-| **L4** | `internal/server` | `config`, `store`, `engine`, `loop`, `ui` | `golang.org/x/sys/unix` (`Flock`, `Kill`) | `sandbox`, `policy`, `tools`, `mcp` |
+| **L2** | `internal/tools` | `config`, `sandbox`, `store`, `mcp`, `engine`, `vault` | Stdlib only | `policy`, `loop`, `server`, `ui` |
+| **L3** | `internal/loop` | `config`, `store`, `sandbox`, `policy`, `tools`, `engine`, `vault` | Stdlib only | `server`, `ui`, `mcp` (goes via `tools`) |
+| **L4** | `internal/server` | `config`, `store`, `engine`, `loop`, `ui`, `vault` | `golang.org/x/sys/unix` (`Flock`, `Kill`) | `sandbox`, `policy`, `tools`, `mcp` |
+| **L4.5** | `internal/automation` | `config`, `store`, `vault`, `sandbox`, `policy`, `loop`, `engine` | `expr`, `fsnotify`, `robfig/cron/v3` | `tools`, `mcp`, `server`, `ui` |
 | **L5** | `cmd/qwg-agent` | All `internal/*` | Stdlib, `golang.org/x/sys/unix` (`Umask`) | Business logic (wiring and CLI dispatch only) |
 
 Enforce this table automatically via `scripts/check_dag.sh` (using `go list -json ./...`) and `depguard` in `.golangci.yml`.

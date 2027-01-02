@@ -86,29 +86,8 @@ type AskUserResponse struct {
 	SelectedOption string
 }
 
-// DelegateTaskSpec defines one node in a delegated subagent task batch/DAG.
-type DelegateTaskSpec struct {
-	NodeKey       string
-	Goal          string
-	Context       string
-	Role          store.AgentRole
-	Command       string
-	ReadOnly      *bool
-	TimeoutSec    int
-	DependsOn     []string
-	MaxSteps      int
-	MaxAttempts   int
-	WorkspaceMode string
-	WorkspaceFrom string
-	Fork          bool
-	OnFail        *store.OnFailSpec
-	OutputSchema  json.RawMessage
-}
-
-// IsReadOnlyCode reports whether a role='code' node runs with ReadOnlyWorkspace SBPL (default true).
-func (s DelegateTaskSpec) IsReadOnlyCode() bool {
-	return s.ReadOnly == nil || *s.ReadOnly
-}
+// DelegateTaskSpec aliases the canonical L1 GraphNodeSpec to eliminate mirror structs.
+type DelegateTaskSpec = store.GraphNodeSpec
 
 // DelegateTaskRequest carries one multiplexed delegate_task operation.
 type DelegateTaskRequest struct {

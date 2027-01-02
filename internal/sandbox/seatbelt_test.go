@@ -172,10 +172,14 @@ func TestRenderProfile_OrderingAndValidation(t *testing.T) {
 	if roIdx < 0 || rwIdx < 0 || roIdx >= rwIdx {
 		t.Fatalf("ReadOnlyWorkspace must allow file-read* only on WORKSPACE before scratch rw block:\n%s", roProfile)
 	}
-	if strings.Contains(roProfile[rwIdx:], `(param "WORKSPACE")`) {
+	denyWSIdx := strings.Index(roProfile, "(deny file-write*\n  (subpath (param \"WORKSPACE\")))")
+	if denyWSIdx < 0 || denyWSIdx <= rwIdx {
+		t.Fatalf("ReadOnlyWorkspace must emit explicit (deny file-write* (subpath WORKSPACE)) after allow blocks:\n%s", roProfile)
+	}
+	if strings.Contains(roProfile[rwIdx:denyWSIdx], `(param "WORKSPACE")`) {
 		t.Fatalf("ReadOnlyWorkspace must not grant file-write* on WORKSPACE:\n%s", roProfile)
 	}
-	if !strings.Contains(roProfile[rwIdx:], `(param "SCRATCH_ENV")`) {
+	if !strings.Contains(roProfile[rwIdx:denyWSIdx], `(param "SCRATCH_ENV")`) {
 		t.Fatalf("ReadOnlyWorkspace must keep SCRATCH_ENV writable:\n%s", roProfile)
 	}
 }

@@ -89,6 +89,19 @@ func (c *subagentCoordinator) newChildActiveRun(
 	return run
 }
 
+func resolveChildBaseWorkspace(parentWS string, spec tools.DelegateTaskSpec, workspaceFromDir string) (string, error) {
+	if spec.WorkspaceFrom != "" {
+		if strings.TrimSpace(workspaceFromDir) == "" {
+			return "", fmt.Errorf("delegate_task: workspace_from %q has no active worktree directory", spec.WorkspaceFrom)
+		}
+		return workspaceFromDir, nil
+	}
+	if workspaceFromDir != "" {
+		return workspaceFromDir, nil
+	}
+	return parentWS, nil
+}
+
 func (c *subagentCoordinator) prepareChildWorkspaceAndSession(
 	ctx context.Context,
 	parentSess store.Session,
@@ -97,9 +110,9 @@ func (c *subagentCoordinator) prepareChildWorkspaceAndSession(
 	childMode config.ApprovalMode,
 	workspaceFromDir string,
 ) (childSession store.Session, worktreeDir string, err error) {
-	wsPath := parentSess.WorkspacePath
-	if workspaceFromDir != "" {
-		wsPath = workspaceFromDir
+	wsPath, err := resolveChildBaseWorkspace(parentSess.WorkspacePath, spec, workspaceFromDir)
+	if err != nil {
+		return store.Session{}, "", err
 	}
 	if spec.WorkspaceMode == "worktree" {
 		if strings.TrimSpace(parentSess.WorkspacePath) == "" {
@@ -157,17 +170,18 @@ func (c *subagentCoordinator) enforceOutputSchema(
 	agentRun store.AgentRun,
 	lastText string,
 	opts childTurnOpts,
-) store.AgentRun {
+) (store.AgentRun, string) {
 	norm, err := tools.ValidateOutputAgainstSchema(opts.outputSchema, lastText)
 	if err == nil {
-		return c.storeNormalizedSchemaSummary(agentRun, norm)
+		return c.storeNormalizedSchemaSummary(agentRun, norm), norm
 	}
 	retryPrompt := fmt.Sprintf(
 		"Your previous response did not match output_schema (%s). Return ONLY valid JSON matching the required schema with no surrounding commentary.",
 		err.Error(),
 	)
+	beforeSeq := c.lastChildMessageSeq(childCtx, agentRun.ChildSessionID)
 	if _, _, pErr := c.mgr.persistUserTurn(childCtx, agentRun.ChildSessionID, TurnRequest{Content: retryPrompt}); pErr != nil {
-		return c.markSchemaValidationFailed(agentRun, err)
+		return c.markSchemaValidationFailed(agentRun, err, opts.checkVerifierPass), ""
 	}
 
 	c.mgr.emitSubagentProgress(parentSessionID, agentRun.ID, agentRun.StepsUsed+1, agentRun.StepsUsed+outputSchemaRetryMaxSteps)
@@ -180,15 +194,15 @@ func (c *subagentCoordinator) enforceOutputSchema(
 
 	c.mgr.executeTurn(turnCtx, retryRun, retryPrompt, outputSchemaRetryMaxSteps)
 
-	updated, retryText := c.collectChildOutcomeWithText(childCtx, agentRun)
+	updated, retryText := c.collectChildOutcomeWithText(childCtx, agentRun, beforeSeq, retryRun.finishCode, retryRun.finishText)
 	if updated.Status != store.AgentRunSucceeded {
-		return updated
+		return updated, ""
 	}
 	retryNorm, retryErr := tools.ValidateOutputAgainstSchema(opts.outputSchema, retryText)
 	if retryErr != nil {
-		return c.markSchemaValidationFailed(updated, retryErr)
+		return c.markSchemaValidationFailed(updated, retryErr, opts.checkVerifierPass), ""
 	}
-	return c.storeNormalizedSchemaSummary(updated, retryNorm)
+	return c.storeNormalizedSchemaSummary(updated, retryNorm), retryNorm
 }
 
 func (c *subagentCoordinator) storeNormalizedSchemaSummary(run store.AgentRun, norm string) store.AgentRun {
@@ -202,9 +216,12 @@ func (c *subagentCoordinator) storeNormalizedSchemaSummary(run store.AgentRun, n
 	return run
 }
 
-func (c *subagentCoordinator) markSchemaValidationFailed(run store.AgentRun, valErr error) store.AgentRun {
+func (c *subagentCoordinator) markSchemaValidationFailed(run store.AgentRun, valErr error, verifierCheck bool) store.AgentRun {
 	msg := "output_schema validation failed: " + valErr.Error()
 	run.Status = store.AgentRunFailed
+	if verifierCheck {
+		run.FailureClass = store.FailureClassVerification
+	}
 	run.ErrorText = &msg
 	return run
 }
@@ -332,7 +349,7 @@ func (m *Manager) MergeSubagent(ctx context.Context, runID string, force bool) (
 		}
 		return store.AgentRun{}, SubagentMergeDTO{}, err
 	}
-	if run.Status == store.AgentRunQueued || run.Status == store.AgentRunRunning {
+	if run.Status == store.AgentRunQueued || run.Status == store.AgentRunRunning || m.subagents.isGroupActive(run.ParentSessionID, run.GroupID) {
 		return store.AgentRun{}, SubagentMergeDTO{}, ErrSessionBusy
 	}
 	if strings.TrimSpace(run.WorktreePath) == "" {
@@ -378,7 +395,7 @@ func (m *Manager) DiscardSubagent(ctx context.Context, runID string) (store.Agen
 		}
 		return store.AgentRun{}, err
 	}
-	if run.Status == store.AgentRunQueued || run.Status == store.AgentRunRunning {
+	if run.Status == store.AgentRunQueued || run.Status == store.AgentRunRunning || m.subagents.isGroupActive(run.ParentSessionID, run.GroupID) {
 		return store.AgentRun{}, ErrSessionBusy
 	}
 	if run.WorktreePath != "" {
@@ -545,8 +562,8 @@ func formatUpstreamSummary(run store.AgentRun) string {
 	if run.OutputSummary == nil || *run.OutputSummary == "" {
 		return "(no output)"
 	}
-	if run.OutputBlobID != nil {
-		return *run.OutputSummary + "\n...[truncated at 8 KiB; inspect source files directly before claiming omissions]"
+	if run.OutputBlobID != nil && *run.OutputBlobID != "" {
+		return fmt.Sprintf("%s\n...[truncated at 8 KiB; full output stored in blob:%s — call read_file(blob_id=%q) to inspect untruncated output]", *run.OutputSummary, *run.OutputBlobID, *run.OutputBlobID)
 	}
 	return *run.OutputSummary
 }
@@ -649,4 +666,52 @@ func (c *subagentCoordinator) emitSubagentCompleted(parentSessionID string, run 
 		Payload:   payload,
 		Timestamp: c.mgr.nowFn().UTC(),
 	})
+}
+
+func (c *subagentCoordinator) lastChildMessageSeq(ctx context.Context, childSessionID string) int {
+	msgs, _, err := c.mgr.store.ListMessages(ctx, childSessionID)
+	if err != nil || len(msgs) == 0 {
+		return 0
+	}
+	return msgs[len(msgs)-1].Seq
+}
+
+func applyVerifierPassedCheck(run store.AgentRun, raw string) store.AgentRun {
+	passed, err := parseVerifierPassed(raw)
+	if err != nil {
+		msg := "verifier verdict invalid (fail-closed): " + err.Error()
+		run.Status = store.AgentRunFailed
+		run.FailureClass = store.FailureClassVerification
+		run.ErrorText = &msg
+		return run
+	}
+	if !passed {
+		msg := "verifier reported passed=false"
+		run.Status = store.AgentRunFailed
+		run.FailureClass = store.FailureClassVerification
+		run.ErrorText = &msg
+	}
+	return run
+}
+
+func resolveChildCapabilities(role store.AgentRole, parentMode config.ApprovalMode) (config.ApprovalMode, []string) {
+	switch role {
+	case store.AgentRoleCode:
+		return config.ModeSandboxAuto, nil
+	case store.AgentRoleCoder:
+		if parentMode == "" {
+			parentMode = config.ModeSandboxAuto
+		}
+		return parentMode, []string{
+			"read_file", "search_files", "edit_file", "run_shell",
+			"qwg_vault_query", "qwg_vault_status", "qwg_episodic_recover",
+			"web_search", "web_fetch", "download_file",
+		}
+	default:
+		return config.ModeReadOnly, []string{
+			"read_file", "search_files",
+			"qwg_vault_query", "qwg_vault_status", "qwg_episodic_recover",
+			"web_search", "web_fetch",
+		}
+	}
 }
