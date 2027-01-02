@@ -77,42 +77,46 @@ for req in mod.get("Require") or []:
     if path not in ALLOWED_DIRECT_MODS:
         errors.append(f"go.mod: unauthorized direct dependency '{path}' (allowed: {sorted(ALLOWED_DIRECT_MODS)})")
 
-# 2. Inspect all workspace packages via go list -json targeting darwin/arm64.
-darwin_env = {**os.environ, "GOOS": "darwin", "GOARCH": "arm64"}
-raw = subprocess.check_output(["go", "list", "-json", "./..."], text=True, env=darwin_env)
-dec = json.JSONDecoder()
-idx = 0
-pkgs = []
-while idx < len(raw):
-    while idx < len(raw) and raw[idx].isspace():
-        idx += 1
-    if idx >= len(raw):
-        break
-    obj, idx = dec.raw_decode(raw, idx)
-    pkgs.append(obj)
+# 2. Inspect all workspace packages via go list -json targeting darwin/arm64 and linux/amd64.
+targets = [("darwin", "arm64"), ("linux", "amd64")]
+checked_counts = []
+for goos, goarch in targets:
+    target_env = {**os.environ, "GOOS": goos, "GOARCH": goarch}
+    raw = subprocess.check_output(["go", "list", "-json", "./..."], text=True, env=target_env)
+    dec = json.JSONDecoder()
+    idx = 0
+    pkgs = []
+    while idx < len(raw):
+        while idx < len(raw) and raw[idx].isspace():
+            idx += 1
+        if idx >= len(raw):
+            break
+        obj, idx = dec.raw_decode(raw, idx)
+        pkgs.append(obj)
+    checked_counts.append(f"{goos}/{goarch}:{len(pkgs)}")
 
-for pkg in pkgs:
-    imp_path = pkg["ImportPath"]
-    if not imp_path.startswith(MODULE + "/"):
-        errors.append(f"unexpected root package '{imp_path}'")
-        continue
-    rel = imp_path[len(MODULE) + 1:]
-    if rel not in ALLOWED_INTERNAL:
-        errors.append(f"unknown or disallowed package '{rel}' (no common/util/types catch-all packages allowed)")
-        continue
-    for dep in pkg.get("Imports") or []:
-        if dep.startswith(MODULE + "/"):
-            dep_rel = dep[len(MODULE) + 1:]
-            if dep_rel not in ALLOWED_INTERNAL[rel]:
-                errors.append(f"DAG violation: '{rel}' must not import '{dep_rel}'")
-        elif "." in dep.split("/")[0]:
-            if dep not in ALLOWED_EXTERNAL[rel]:
-                errors.append(f"External import violation: '{rel}' must not import '{dep}'")
+    for pkg in pkgs:
+        imp_path = pkg["ImportPath"]
+        if not imp_path.startswith(MODULE + "/"):
+            errors.append(f"[{goos}/{goarch}] unexpected root package '{imp_path}'")
+            continue
+        rel = imp_path[len(MODULE) + 1:]
+        if rel not in ALLOWED_INTERNAL:
+            errors.append(f"[{goos}/{goarch}] unknown or disallowed package '{rel}' (no common/util/types catch-all packages allowed)")
+            continue
+        for dep in pkg.get("Imports") or []:
+            if dep.startswith(MODULE + "/"):
+                dep_rel = dep[len(MODULE) + 1:]
+                if dep_rel not in ALLOWED_INTERNAL[rel]:
+                    errors.append(f"[{goos}/{goarch}] DAG violation: '{rel}' must not import '{dep_rel}'")
+            elif "." in dep.split("/")[0]:
+                if dep not in ALLOWED_EXTERNAL[rel]:
+                    errors.append(f"[{goos}/{goarch}] External import violation: '{rel}' must not import '{dep}'")
 
 if errors:
     for e in errors:
         print(f"FAIL: {e}", file=sys.stderr)
     sys.exit(1)
 
-print(f"check_dag.sh: PASS ({len(pkgs)} packages verified against L0-L5 DAG & go.mod allowlist)")
+print(f"check_dag.sh: PASS ({', '.join(checked_counts)} packages verified against L0-L5 DAG & go.mod allowlist)")
 PY

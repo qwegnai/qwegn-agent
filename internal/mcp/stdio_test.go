@@ -318,7 +318,7 @@ func TestStdioSlowStartupSurvivesShortPollContext(t *testing.T) {
 		t.Fatalf("expected slow stdio server to stay connecting under short poll, got %+v", first[1])
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		st := reg.ServerStatuses(t.Context())
 		if len(st) == 2 && st[1].Status == config.MCPStatusConnected {

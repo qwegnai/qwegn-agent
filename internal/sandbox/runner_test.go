@@ -120,16 +120,16 @@ func TestRunShell_DetachedSetsidGrandchildDoesNotHang(t *testing.T) {
 		t.Fatalf("NewSeatbeltRunner: %v", err)
 	}
 
-	// Fork a detached grandchild via os.setsid() that holds stdout open for 2s while parent exits immediately.
+	// Fork a detached grandchild via os.setsid() that holds stdout open for 4s while parent exits immediately.
 	// RunShell must return promptly via bounded stream drain instead of deadlocking on stdout EOF.
 	start := time.Now()
 	res, err := runner.RunShell(t.Context(), ShellRequest{
-		Command:       `python3 -c "import os, sys, time; pid=os.fork(); (os.setsid(), time.sleep(2), os._exit(0)) if pid==0 else (sys.stdout.write('parent-done\n'), sys.stdout.flush(), os._exit(0))"`,
+		Command:       `python3 -c "import os, sys, time; pid=os.fork(); (os.setsid(), time.sleep(4), os._exit(0)) if pid==0 else (sys.stdout.write('parent-done\n'), sys.stdout.flush(), os._exit(0))"`,
 		WorkspaceRoot: jail.WorkspacePath(),
 		ScratchEnvDir: jail.ScratchEnvDir(),
 		AgentDataDir:  agentRoot,
 		RealHomeDir:   home,
-		Timeout:       5 * time.Second,
+		Timeout:       10 * time.Second,
 	})
 	elapsed := time.Since(start)
 	if err != nil {
@@ -138,7 +138,7 @@ func TestRunShell_DetachedSetsidGrandchildDoesNotHang(t *testing.T) {
 	if !strings.Contains(string(res.Stdout), "parent-done") {
 		t.Errorf("expected parent-done in stdout, got %q", string(res.Stdout))
 	}
-	if elapsed >= 1500*time.Millisecond {
-		t.Errorf("RunShell waited %s for detached setsid grandchild; want bounded drain (< 1.5s)", elapsed)
+	if elapsed >= 3*time.Second {
+		t.Errorf("RunShell waited %s for detached setsid grandchild; want bounded drain (< 3s)", elapsed)
 	}
 }

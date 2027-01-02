@@ -6,9 +6,13 @@ VERSION             ?= $(shell git describe --tags --always --dirty 2>/dev/null 
 COMMIT              ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
 BUILD_DATE          ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 GOLANGCI_VERSION    ?= v2.16.0
-GOLANGCI            ?= go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION)
 GOVULNCHECK_VERSION ?= v1.11.0
-GOVULNCHECK         ?= go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
+GO_CACHE_DIR        := $(shell go env GOCACHE)
+TOOL_BIN_DIR        ?= $(if $(filter-out off,$(GO_CACHE_DIR)),$(GO_CACHE_DIR),/tmp)/qwg-agent-tools
+GOLANGCI_BIN        := $(TOOL_BIN_DIR)/golangci-lint-$(GOLANGCI_VERSION)/golangci-lint
+GOVULNCHECK_BIN     := $(TOOL_BIN_DIR)/govulncheck-$(GOVULNCHECK_VERSION)/govulncheck
+GOLANGCI            ?= $(GOLANGCI_BIN)
+GOVULNCHECK         ?= $(GOVULNCHECK_BIN)
 LDFLAGS             := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)
 
 .PHONY: help build test test-integration lint lint-go fmt vuln dag lint-webui check-cross seatbelt-smoke notarize-check install-hooks ci clean
@@ -30,32 +34,46 @@ build: ## Build static CGO_ENABLED=0 darwin/arm64 qwg-agent and verify Mach-O dy
 	fi
 	@echo "built: bin/qwg-agent (CGO_ENABLED=0 darwin/arm64)"
 
-test: ## Run unit test suite with race detector
-	go test -race -count=1 ./...
+test: ## Run unit test suite with race detector and shuffled order
+	go test -mod=readonly -race -count=1 -shuffle=on ./...
 
 test-integration: ## Run integration tests (real sandbox-exec, SQLite WAL, UDS)
-	go test -race -tags=integration -count=1 ./...
+	go test -mod=readonly -race -tags=integration -count=1 -shuffle=on ./...
 
-dag: ## Verify acyclic L0-L5 package DAG and go.mod allowlist
+dag: ## Verify acyclic L0-L5 package DAG and go.mod allowlist (darwin/arm64 + linux/amd64)
 	./scripts/check_dag.sh
 
 lint-webui: ## Audit embedded Modern Web Platform assets under internal/ui/assets/
 	python3 ./scripts/lint_webui.py
 
-lint-go: ## Run golangci-lint v2 across default and integration build tags
-	$(GOLANGCI) run ./...
-	$(GOLANGCI) run --build-tags=integration ./...
+lint-go: ## Run golangci-lint v2 (darwin/arm64 default+integration and linux/amd64)
+	@if [[ "$(GOLANGCI)" == "$(GOLANGCI_BIN)" && ! -x "$(GOLANGCI_BIN)" ]]; then \
+	  mkdir -p "$(dir $(GOLANGCI_BIN))"; \
+	  env -u GOOS -u GOARCH GOBIN="$(dir $(GOLANGCI_BIN))" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION); \
+	fi
+	GOOS=darwin GOARCH=arm64 $(GOLANGCI) run ./...
+	GOOS=darwin GOARCH=arm64 $(GOLANGCI) run --build-tags=integration ./...
+	GOOS=linux GOARCH=amd64 $(GOLANGCI) run ./...
 
-lint: dag lint-webui lint-go ## Run package DAG, WebUI lint, and golangci-lint v2 (default + integration)
+lint: dag lint-webui lint-go ## Run package DAG, WebUI lint, and golangci-lint v2 (darwin/arm64 + linux/amd64)
 
 fmt: ## Format Go sources with gofumpt and goimports
+	@if [[ "$(GOLANGCI)" == "$(GOLANGCI_BIN)" && ! -x "$(GOLANGCI_BIN)" ]]; then \
+	  mkdir -p "$(dir $(GOLANGCI_BIN))"; \
+	  env -u GOOS -u GOARCH GOBIN="$(dir $(GOLANGCI_BIN))" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION); \
+	fi
 	$(GOLANGCI) fmt ./...
 
-vuln: ## Scan Go module graph for known vulnerabilities (pinned govulncheck)
-	$(GOVULNCHECK) ./...
+vuln: ## Scan Go module graph for known vulnerabilities (darwin/arm64 + linux/amd64)
+	@if [[ "$(GOVULNCHECK)" == "$(GOVULNCHECK_BIN)" && ! -x "$(GOVULNCHECK_BIN)" ]]; then \
+	  mkdir -p "$(dir $(GOVULNCHECK_BIN))"; \
+	  env -u GOOS -u GOARCH GOBIN="$(dir $(GOVULNCHECK_BIN))" go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION); \
+	fi
+	GOOS=darwin GOARCH=arm64 $(GOVULNCHECK) ./...
+	GOOS=linux GOARCH=amd64 $(GOVULNCHECK) ./...
 
 check-cross: ## Verify all packages and tests compile cleanly for linux/amd64 (CI parity)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -exec=true -run='^$$' ./...
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -mod=readonly -exec=true -run='^$$' ./...
 
 seatbelt-smoke: ## Run real macOS sandbox-exec Seatbelt smoke verification (incl. FD 3)
 	./scripts/seatbelt_smoke.sh

@@ -22,6 +22,11 @@ fi
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
+if ! git diff --quiet || ! git diff --cached --quiet; then
+  echo "pre-push: FAIL — uncommitted changes detected; commit or stash so make ci verifies the exact commit being pushed (set QWG_SKIP_PRE_PUSH=1 to bypass)" >&2
+  exit 1
+fi
+
 # Git prepends `git --exec-path` (e.g. /Applications/Xcode.app/.../git-core) to PATH
 # when running hooks. Strip it so Seatbelt integration tests resolve /usr/bin/git just
 # like normal shells and GitHub CI.

@@ -26,58 +26,45 @@ func TestSeatbeltSmoke(t *testing.T) {
 		t.Fatalf("SmokeTest failed: %v", err)
 	}
 
-	// 2. Run extended Apple Silicon toolchain probes (git status, python3, go test, clang link).
-	base := t.TempDir()
-	wsDir := filepath.Join(base, "repo")
-	agentRoot := filepath.Join(base, "qwg-root")
-	scratchDir := filepath.Join(agentRoot, "agent", "scratch", smokeUUIDv7)
-	blobsDir := filepath.Join(agentRoot, "agent", "blobs")
-	if err := os.MkdirAll(wsDir, 0o700); err != nil {
-		t.Fatalf("mkdir ws: %v", err)
-	}
-
-	// Initialize tiny git repo + pure stdlib Go package + tiny C program inside wsDir.
-	if err := os.WriteFile(filepath.Join(wsDir, "go.mod"), []byte("module example.com/smoke\n\ngo 1.27\n"), 0o600); err != nil {
-		t.Fatalf("write go.mod: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(wsDir, "add_test.go"), []byte("package smoke\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if 1+1 != 2 { t.Fatal() } }\n"), 0o600); err != nil {
-		t.Fatalf("write add_test.go: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Join(wsDir, "csrc"), 0o700); err != nil {
-		t.Fatalf("mkdir csrc: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(wsDir, "csrc", "hello.c"), []byte("#include <stdio.h>\nint main(void){ puts(\"ok\"); return 0; }\n"), 0o600); err != nil {
-		t.Fatalf("write hello.c: %v", err)
-	}
-
-	jail, err := OpenWorkspaceJail(wsDir, scratchDir, blobsDir)
-	if err != nil {
-		t.Fatalf("OpenWorkspaceJail: %v", err)
-	}
-	t.Cleanup(func() { _ = jail.Close() })
-
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatalf("UserHomeDir: %v", err)
-	}
-
-	baseReq := ShellRequest{
-		WorkspaceRoot: jail.WorkspacePath(),
-		ScratchEnvDir: jail.ScratchEnvDir(),
-		AgentDataDir:  agentRoot,
-		RealHomeDir:   home,
-		Timeout:       60 * time.Second,
-	}
-
+	// 2. Run extended Apple Silicon toolchain probes with isolated workspaces and scratch caches.
 	probes := []struct {
-		name string
-		bin  string
-		cmd  string
+		name    string
+		bin     string
+		cmd     string
+		timeout time.Duration
+		files   map[string]string
 	}{
-		{name: "git_init_and_status", bin: "git", cmd: "git init -q && git status --short"},
-		{name: "python3", bin: "python3", cmd: `python3 -c "print('py-ok')"`},
-		{name: "go_test", bin: "go", cmd: "go test ./..."},
-		{name: "clang_link", bin: "clang", cmd: "clang csrc/hello.c -o csrc/hello && ./csrc/hello"},
+		{
+			name:    "git_init_and_status",
+			bin:     "git",
+			cmd:     "git init -q && git status --short",
+			timeout: 30 * time.Second,
+		},
+		{
+			name:    "python3",
+			bin:     "python3",
+			cmd:     `python3 -c "print('py-ok')"`,
+			timeout: 30 * time.Second,
+		},
+		{
+			name:    "go_test",
+			bin:     "go",
+			cmd:     "go test ./...",
+			timeout: 90 * time.Second,
+			files: map[string]string{
+				"go.mod":      "module example.com/smoke\n\ngo 1.27\n",
+				"add_test.go": "package smoke\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if 1+1 != 2 { t.Fatal() } }\n",
+			},
+		},
+		{
+			name:    "clang_link",
+			bin:     "clang",
+			cmd:     "clang csrc/hello.c -o csrc/hello && ./csrc/hello",
+			timeout: 60 * time.Second,
+			files: map[string]string{
+				"csrc/hello.c": "#include <stdio.h>\nint main(void){ puts(\"ok\"); return 0; }\n",
+			},
+		},
 	}
 
 	for _, p := range probes {
@@ -87,7 +74,8 @@ func TestSeatbeltSmoke(t *testing.T) {
 			if err != nil {
 				t.Skipf("%s not installed", p.bin)
 			}
-			req := baseReq
+			wsDir, req := newSmokeSandboxEnv(t, p.timeout)
+			writeSmokeFiles(t, wsDir, p.files)
 			req.Command = p.cmd
 			configureExternalToolchain(t, &req, p.bin, binPath)
 			res, runErr := runner.RunShell(t.Context(), req)
@@ -99,7 +87,10 @@ func TestSeatbeltSmoke(t *testing.T) {
 
 	t.Run("readonly_workspace", func(t *testing.T) {
 		t.Parallel()
-		req := baseReq
+		wsDir, req := newSmokeSandboxEnv(t, 30*time.Second)
+		writeSmokeFiles(t, wsDir, map[string]string{
+			"go.mod": "module example.com/smoke\n\ngo 1.27\n",
+		})
 		req.ReadOnlyWorkspace = true
 		req.Command = "if touch ro-probe-should-fail 2>/dev/null; then exit 42; fi; test -f go.mod && touch \"$TMPDIR/scratch-ok\" && touch \"$GOCACHE/cache-ok\""
 		res, runErr := runner.RunShell(t.Context(), req)
@@ -110,6 +101,51 @@ func TestSeatbeltSmoke(t *testing.T) {
 			t.Fatalf("expected ro-probe-should-fail to be denied in ReadOnlyWorkspace mode")
 		}
 	})
+}
+
+func newSmokeSandboxEnv(t *testing.T, timeout time.Duration) (wsDir string, req ShellRequest) {
+	t.Helper()
+
+	base := t.TempDir()
+	wsDir = filepath.Join(base, "repo")
+	agentRoot := filepath.Join(base, "qwg-root")
+	scratchDir := filepath.Join(agentRoot, "agent", "scratch", smokeUUIDv7)
+	blobsDir := filepath.Join(agentRoot, "agent", "blobs")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	jail, err := OpenWorkspaceJail(wsDir, scratchDir, blobsDir)
+	if err != nil {
+		t.Fatalf("OpenWorkspaceJail: %v", err)
+	}
+	t.Cleanup(func() { _ = jail.Close() })
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+
+	return wsDir, ShellRequest{
+		WorkspaceRoot: jail.WorkspacePath(),
+		ScratchEnvDir: jail.ScratchEnvDir(),
+		AgentDataDir:  agentRoot,
+		RealHomeDir:   home,
+		Timeout:       timeout,
+	}
+}
+
+func writeSmokeFiles(t *testing.T, wsDir string, files map[string]string) {
+	t.Helper()
+
+	for rel, content := range files {
+		full := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(rel), err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
 }
 
 func configureExternalToolchain(t *testing.T, req *ShellRequest, binName, binPath string) {

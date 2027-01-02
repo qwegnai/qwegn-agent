@@ -1281,16 +1281,16 @@ func NewRedactedLogger(w io.Writer, level slog.Level, secrets []string) *slog.Lo
 | Target | Exact Command / Action | Gate Purpose |
 | :--- | :--- | :--- |
 | `build` | `CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -mod=readonly -ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)" -o bin/qwg-agent ./cmd/qwg-agent` + `go run ./scripts/check_macho.go bin/qwg-agent` (+ `otool -L` when available) | Reproducible static Apple Silicon binary; verifies CPU=arm64 and zero third-party dylibs on both Linux and macOS. |
-| `test` | `go test -race -count=1 ./...` | Unit suite with race detector, Go 1.27 `stdversion` vet, `synctest`, `goleak`. |
-| `test-integration` | `go test -race -tags=integration -count=1 ./...` | Real `sandbox-exec` + SQLite WAL + UDS lifecycle integration tests. |
-| `lint-go` | `golangci-lint run ./... && golangci-lint run --build-tags=integration ./...` | Pinned `golangci-lint` v2 (`v2.16.0`) gate across default and integration build tags. |
-| `lint` | `dag`, `lint-webui`, `lint-go` | Acyclic `darwin/arm64` DAG + dependency allowlist + WebUI asset lint + `golangci-lint` v2 (default + integration). |
+| `test` | `go test -mod=readonly -race -count=1 -shuffle=on ./...` | Unit suite with race detector, shuffled test order, Go 1.27 `stdversion` vet, `synctest`, `goleak`. |
+| `test-integration` | `go test -mod=readonly -race -tags=integration -count=1 -shuffle=on ./...` | Real `sandbox-exec` + SQLite WAL + UDS lifecycle integration tests. |
+| `lint-go` | `golangci-lint run ./...` (`darwin/arm64` default + `--build-tags=integration`, and `linux/amd64`) | Pinned `golangci-lint` v2 (`v2.16.0`) gate cached host-natively under `GOCACHE/qwg-agent-tools` across both targets and build tags. |
+| `lint` | `dag`, `lint-webui`, `lint-go` | Acyclic `darwin/arm64` + `linux/amd64` DAG + dependency allowlist + WebUI asset lint + `golangci-lint` v2. |
 | `fmt` | `golangci-lint fmt ./...` | Applies `gofumpt` (extra rules) + `goimports`. |
-| `vuln` | `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...` | Pinned vulnerability scan across direct and transitive modules (never silently skipped). |
-| `check-cross` | `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -exec=true -run='^$' ./...` | Verifies every package and test compiles cleanly for `linux/amd64` (`ubuntu-latest` CI parity). |
-| `seatbelt-smoke` | `./scripts/seatbelt_smoke.sh` | Runs `-run '^TestSeatbelt'` (`TestSeatbeltSmoke` + `TestSeatbeltExtraFilesFD3`) under real `/usr/bin/sandbox-exec`. |
+| `vuln` | `govulncheck ./...` (`darwin/arm64` + `linux/amd64`) | Pinned `govulncheck@v1.11.0` vulnerability scan cached host-natively under `GOCACHE/qwg-agent-tools` across both targets. |
+| `check-cross` | `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -mod=readonly -exec=true -run='^$' ./...` | Verifies every package and test compiles cleanly for `linux/amd64` (`ubuntu-latest` CI parity). |
+| `seatbelt-smoke` | `./scripts/seatbelt_smoke.sh` | Runs `-mod=readonly -race -tags=integration -count=1 -shuffle=on -run '^TestSeatbelt'` (`TestSeatbeltSmoke` + `TestSeatbeltExtraFilesFD3`) under real `/usr/bin/sandbox-exec` with isolated per-subtest workspaces. |
 | `notarize-check` | `./scripts/notarize_check.sh bin/qwg-agent` | `codesign --force --options runtime --timestamp`, `--verify --deep --strict`, `xcrun notarytool submit --wait` (when creds set). |
-| `install-hooks` | `git config core.hooksPath .githooks && chmod +x .githooks/pre-push` | Installs tracked `.githooks/pre-push` hook running `make ci` before pushing. |
+| `install-hooks` | `git config core.hooksPath .githooks && chmod +x .githooks/pre-push` | Installs tracked `.githooks/pre-push` hook that rejects dirty tracked trees and runs `make ci` before pushing. |
 | `ci` | `lint`, `vuln`, `check-cross`, `test`, `build`, `seatbelt-smoke` | Full local and CI verification gate. |
 | `clean` | `rm -rf bin/ out/ coverage.out` | Removes generated build artifacts. |
 
@@ -1305,7 +1305,7 @@ func NewRedactedLogger(w io.Writer, level slog.Level, secrets []string) *slog.Lo
 ### 7.3 CI & Release Workflows (`.github/workflows/`)
 
 * **`ci.yml` (`ubuntu-latest` + `macos-15-intel`):** Uses `actions/checkout@v7` and `actions/setup-go@v7` (`go-version-file: go.mod`), `permissions: contents: read`, `concurrency` cancellation for PRs, and `workflow_dispatch`.
-  * `verify` (`ubuntu-latest`, `timeout-minutes: 15`): runs `make dag lint-webui`, installs pinned `golangci-lint@v2.16.0` and `govulncheck@v1.11.0`, runs `make lint-go` and `make vuln` with `GOOS=darwin GOARCH=arm64`, runs `make test` (`-race`), and cross-compiles `make build` (`check_macho.go`).
+  * `verify` (`ubuntu-latest`, `timeout-minutes: 15`): runs `make dag lint-webui`, installs pinned `golangci-lint@v2.16.0` and `govulncheck@v1.11.0`, runs `make lint-go` (`darwin/arm64` default + integration, and `linux/amd64`) and `make vuln` (`darwin/arm64` + `linux/amd64`), runs `make test` (`-mod=readonly -race -count=1 -shuffle=on`), and cross-compiles `make build` (`check_macho.go`).
   * `macos-verify` (`macos-15-intel`, `timeout-minutes: 20`): avoids GitHub's capacity-starved macOS arm64 pool while running native macOS `make test` (`-race`), `make build` (`check_macho.go` + `otool -L`), and `make seatbelt-smoke` (`TestSeatbeltSmoke` + `TestSeatbeltExtraFilesFD3`).
 * **`release.yml` (on `push.tags: ["v*"]`, `runs-on: macos-15-intel`, `timeout-minutes: 30`):** Uses `actions/checkout@v7` and `actions/setup-go@v7`, runs `make ci`, signs `bin/qwg-agent` with `APPLE_DEVELOPER_ID_APP` (`--options runtime --timestamp`), runs `notarytool` check when Apple credentials exist, uploads `qwg-agent-v<X.Y.Z>-darwin-arm64` and `SHA256SUMS.txt` to GitHub Releases. `qwegine/agent.lock` pins this exact release tag and SHA-256.
 

@@ -32,16 +32,10 @@ jobs:
       - name: Package DAG and WebUI asset checks
         run: make dag lint-webui
 
-      - name: Lint Go (darwin/arm64, default and integration build tags)
-        env:
-          GOOS: darwin
-          GOARCH: arm64
+      - name: Lint Go (darwin/arm64 default+integration and linux/amd64)
         run: make lint-go GOLANGCI="$(go env GOPATH)/bin/golangci-lint"
 
-      - name: Vulnerability scan (darwin/arm64)
-        env:
-          GOOS: darwin
-          GOARCH: arm64
+      - name: Vulnerability scan (darwin/arm64 and linux/amd64)
         run: make vuln GOVULNCHECK="$(go env GOPATH)/bin/govulncheck"
 
       - name: Unit tests (linux/amd64, race)
