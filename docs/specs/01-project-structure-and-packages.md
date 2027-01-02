@@ -2,7 +2,7 @@
 
 * **Status:** Specification (v1.0 MVP) | **Module:** `github.com/qwegnai/qwegn-agent` | **Binary:** `qwg-agent`
 * **Toolchain:** Go `1.27` (`go1.27.5 darwin/arm64`), `CGO_ENABLED=0`, macOS 26+ (Apple Silicon)
-* **Companion Specs:** [02-protocols-storage-and-security.md](./02-protocols-storage-and-security.md), [03-web-ui-and-reusable-components.md](./03-web-ui-and-reusable-components.md), [07-automations-and-triggers.md](./07-automations-and-triggers.md)
+* **Companion Specs:** [02-protocols-storage-and-security.md](./02-protocols-storage-and-security.md), [03-web-ui-and-reusable-components.md](./03-web-ui-and-reusable-components.md), [07-automations-and-triggers.md](./07-automations-and-triggers.md), [10-execution-graphs.md](./10-execution-graphs.md)
 * **Governing ADRs:** `ADR-001`–`ADR-006` (`qwegn-agent`), `ADR-023` / `qwegine` `ADR-026` (bounded Swift proxy)
 
 This specification defines the Go module layout, dependency rules, acyclic package graph, exported Go interfaces, CLI contract, build/CI gates, and `qwegine` packaging touchpoints for `qwg-agent`.
@@ -58,6 +58,8 @@ qwegn-agent/
 │   ├── store/                          # L1: zero-CGO SQLite WAL (umask 0077, single writer, 8 tables)
 │   │   ├── store.go                    # Open (DSN _pragma=, SetMaxOpenConns(1)), Close, transaction helper
 │   │   ├── migrations.go               # PRAGMA user_version upgrades, state.db.v<N>.bak, downgrade guard
+│   │   ├── migrations_v15.go           # Schema v15 agent_runs rebuild (code role, nullable child_session_id, failure_class, attempts_json)
+│   │   ├── agent_graph_models.go       # Pure-Go graph node specs, failure classes, shared DAG validator & mutator serialization
 │   │   ├── models.go                   # Domain structs + validated status enums for all 8 tables
 │   │   ├── uuidv7.go                   # Pure-Go RFC 9562 monotonic UUIDv7 over crypto/rand
 │   │   ├── sessions.go                 # Session CRUD + localStorage import transaction
@@ -97,6 +99,9 @@ qwegn-agent/
 │   │   ├── turn.go                     # 25-step / 3-repeat-error paused rails, tool dispatch, approval wait
 │   │   ├── instructions_prompt.go      # Per-(session, workspace, compaction) latched AGENTS.md prompt block
 │   │   ├── compactor.go                # 75% contextBudget atomic (assistant+tool) compaction + 2-step fallback
+│   │   ├── subagents.go                # subagentCoordinator lifecycle, handleSpawn/Continue/Stop, group locks
+│   │   ├── subagents_graph.go          # DAG execution, diamond-safe on_fail coalesced retries, retry_branch, groupTokenBudget
+│   │   ├── subagents_code.go           # Zero-token Seatbelt role='code' execution via tools.Execute("run_shell")
 │   │   ├── events.go                   # EventHub (1,024-event RAM ring buffer, snapshot_seq, Last-Event-ID)
 │   │   └── undo.go                     # Active-run guard + tools.UndoEdit + store state persistence
 │   └── server/                         # L4: HTTP + SSE server (/v1/agent/*, /ui/agent/*), auth, watchdog
@@ -190,11 +195,15 @@ flowchart TD
     SRV --> CFG
     SRV --> UI
 
+    AUTO["L4.5: internal/automation"] --> LOOP
+    AUTO --> VAULT["L1: internal/vault"]
+
     LOOP --> POL
     LOOP --> TOOLS
     LOOP --> SBX
     LOOP --> STR
     LOOP --> ENG
+    LOOP --> VAULT
     LOOP --> CFG
 
     POL --> ENG
@@ -432,7 +441,7 @@ func NewSeatbeltRunner(opts ...Option) (*SeatbeltRunner, error)
 ```go
 package store
 
-const CurrentSchemaVersion = 1
+const CurrentSchemaVersion = 15
 
 var (
     ErrNotFound                = errors.New("store: not found")

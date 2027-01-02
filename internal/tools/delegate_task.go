@@ -25,6 +25,7 @@ const (
 type delegateTaskArgs struct {
 	Action     string               `json:"action"`
 	Group      string               `json:"group"`
+	NodeKey    string               `json:"node_key"`
 	Wait       *bool                `json:"wait"`
 	Tasks      []delegateTaskInSpec `json:"tasks"`
 	SubagentID string               `json:"subagent_id"`
@@ -32,16 +33,27 @@ type delegateTaskArgs struct {
 	Force      bool                 `json:"force"`
 }
 
+type delegateTaskOnFailInSpec struct {
+	RetryTarget string `json:"retry_target"`
+	MaxAttempts int    `json:"max_attempts"`
+}
+
 type delegateTaskInSpec struct {
-	ID           string          `json:"id"`
-	Goal         string          `json:"goal"`
-	Context      string          `json:"context"`
-	Role         string          `json:"role"`
-	DependsOn    []string        `json:"depends_on"`
-	MaxSteps     int             `json:"max_steps"`
-	Workspace    string          `json:"workspace"`
-	Fork         bool            `json:"fork"`
-	OutputSchema json.RawMessage `json:"output_schema"`
+	ID            string                    `json:"id"`
+	Goal          string                    `json:"goal"`
+	Context       string                    `json:"context"`
+	Role          string                    `json:"role"`
+	Command       string                    `json:"command"`
+	ReadOnly      *bool                     `json:"read_only"`
+	TimeoutSec    int                       `json:"timeout_sec"`
+	DependsOn     []string                  `json:"depends_on"`
+	MaxSteps      int                       `json:"max_steps"`
+	MaxAttempts   int                       `json:"max_attempts"`
+	Workspace     string                    `json:"workspace"`
+	WorkspaceFrom string                    `json:"workspace_from"`
+	Fork          bool                      `json:"fork"`
+	OnFail        *delegateTaskOnFailInSpec `json:"on_fail"`
+	OutputSchema  json.RawMessage           `json:"output_schema"`
 }
 
 func delegateTaskToolDef() engine.ToolDef {
@@ -49,8 +61,8 @@ func delegateTaskToolDef() engine.ToolDef {
 		Type: "function",
 		Function: engine.ToolFunction{
 			Name:        "delegate_task",
-			Description: "Delegate isolated subagent tasks or a sequential/parallel DAG (research/coder/verifier/challenger) with optional isolated worktree clones, Radix KV fork, and JSON output_schema; or list, stop, continue, steer, merge, and discard subagents.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["spawn","list","stop","continue","steer","merge","discard"],"description":"Lifecycle action (default 'spawn')"},"group":{"type":"string","description":"Optional batch/group identifier for barrier join or filtering"},"wait":{"type":"boolean","description":"Wait synchronously until spawned tasks finish (default true)"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","required":["goal"],"properties":{"id":{"type":"string","description":"Unique node key within batch for depends_on edges"},"goal":{"type":"string","description":"Concrete objective and deliverable"},"context":{"type":"string","description":"Focused background facts passed to child"},"role":{"type":"string","enum":["research","coder","verifier","challenger"],"description":"research (default, read-only), verifier (read-only defect audit), challenger (read-only assumption falsification & simpler/distinct design alternatives), or coder"},"depends_on":{"type":"array","items":{"type":"string"},"description":"Upstream task ids in this batch that must succeed first"},"max_steps":{"type":"integer","minimum":0,"description":"Optional step cap for the child agent; 0 or omitted means unbounded (run until the goal is complete)"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"inherit (shared read-only or sequential coder) or worktree (isolated CoW clone allowing parallel coders)"},"fork":{"type":"boolean","description":"Clone parent active conversation and CacheSalt to maximize Radix KV prefix reuse"},"output_schema":{"type":"object","description":"Optional JSON Schema enforced on child completion (with 1 bounded retry)"}},"additionalProperties":false}},"subagent_id":{"type":"string","description":"Target subagent run ID for stop, continue, steer, merge, or discard"},"message":{"type":"string","description":"Follow-up instruction for continue or live steer"},"force":{"type":"boolean","description":"Overwrite parent workspace conflicts during merge"}},"additionalProperties":false}`),
+			Description: "Delegate isolated subagent tasks or a DAG (research/coder/verifier/challenger/code) with optional CoW worktrees, workspace_from binding, read-only Seatbelt code gates, bounded on_fail coder retries, Radix KV fork, and JSON output_schema; or list, stop, continue, steer, retry_branch, merge, and discard runs.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["spawn","list","stop","continue","steer","retry_branch","merge","discard"],"description":"Lifecycle action (default 'spawn')"},"group":{"type":"string","description":"Optional batch/group identifier for barrier join, filtering, or retry_branch"},"node_key":{"type":"string","description":"Target node key for retry_branch when subagent_id is omitted"},"wait":{"type":"boolean","description":"Wait synchronously until spawned tasks finish (default true)"},"tasks":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","required":["goal"],"properties":{"id":{"type":"string","description":"Unique node key within batch for depends_on/workspace_from/on_fail edges"},"goal":{"type":"string","description":"Concrete objective and deliverable"},"context":{"type":"string","description":"Focused background facts passed to child"},"role":{"type":"string","enum":["research","coder","verifier","challenger","code"],"description":"research (default, read-only), verifier (read-only defect audit), challenger (read-only assumption falsification), coder, or code (zero-token Seatbelt shell check)"},"command":{"type":"string","description":"Shell command for role='code' nodes (1..4096 chars)"},"read_only":{"type":"boolean","description":"For role='code': deny workspace writes (default true; caches stay in SCRATCH_ENV)"},"timeout_sec":{"type":"integer","minimum":1,"maximum":600,"description":"For role='code': command timeout in seconds (default 120)"},"depends_on":{"type":"array","items":{"type":"string"},"description":"Upstream task ids in this batch that must succeed first"},"max_steps":{"type":"integer","minimum":0,"description":"Optional step cap for LLM child agent; 0 or omitted means unbounded"},"max_attempts":{"type":"integer","minimum":1,"maximum":3,"description":"For role='coder': total attempts allowed under on_fail correction loops (default 1, max 3)"},"workspace":{"type":"string","enum":["inherit","worktree"],"description":"inherit (shared) or worktree (isolated CoW clone for parallel coders)"},"workspace_from":{"type":"string","description":"For code/verifier/challenger: upstream node key whose worktree to inspect (auto-binds single direct worktree coder)"},"fork":{"type":"boolean","description":"Clone parent active conversation and CacheSalt to maximize Radix KV prefix reuse"},"on_fail":{"type":"object","required":["retry_target"],"properties":{"retry_target":{"type":"string","description":"Upstream coder node key to retry on failed_verification"},"max_attempts":{"type":"integer","minimum":1,"maximum":3,"description":"Optional retry ceiling (capped by target coder max_attempts)"}},"additionalProperties":false},"output_schema":{"type":"object","description":"Optional JSON Schema enforced on child completion (auto-injected with boolean passed for verifier+on_fail)"}},"additionalProperties":false}},"subagent_id":{"type":"string","description":"Target subagent run ID for stop, continue, steer, retry_branch, merge, or discard"},"message":{"type":"string","description":"Follow-up instruction for continue or live steer"},"force":{"type":"boolean","description":"Overwrite parent workspace conflicts during merge"}},"additionalProperties":false}`),
 		},
 	}
 }
@@ -99,6 +111,7 @@ func normalizeDelegateRequest(args delegateTaskArgs) (DelegateTaskRequest, error
 	req := DelegateTaskRequest{
 		Action:     action,
 		GroupID:    strings.TrimSpace(args.Group),
+		NodeKey:    strings.TrimSpace(args.NodeKey),
 		Wait:       args.Wait == nil || *args.Wait,
 		SubagentID: strings.TrimSpace(args.SubagentID),
 		Message:    strings.TrimSpace(args.Message),
@@ -126,95 +139,120 @@ func validateDelegateActionTarget(req DelegateTaskRequest) error {
 	case "list":
 		return nil
 	case "stop":
-		if req.SubagentID == "" && req.GroupID == "" {
-			return fmt.Errorf("%w: stop requires subagent_id or group", ErrInvalidArgs)
-		}
-		return nil
+		return requireNonEmpty(req.SubagentID != "" || req.GroupID != "", "stop requires subagent_id or group")
 	case "continue", "steer":
-		if req.SubagentID == "" || req.Message == "" {
-			return fmt.Errorf("%w: %s requires subagent_id and non-empty message", ErrInvalidArgs, req.Action)
-		}
-		return nil
+		return requireNonEmpty(req.SubagentID != "" && req.Message != "", req.Action+" requires subagent_id and non-empty message")
+	case "retry_branch":
+		return requireNonEmpty(req.SubagentID != "" || (req.GroupID != "" && req.NodeKey != ""), "retry_branch requires subagent_id or (group and node_key)")
 	case "merge", "discard":
-		if req.SubagentID == "" {
-			return fmt.Errorf("%w: %s requires subagent_id", ErrInvalidArgs, req.Action)
-		}
-		return nil
+		return requireNonEmpty(req.SubagentID != "", req.Action+" requires subagent_id")
 	default:
 		return fmt.Errorf("%w: unsupported delegate_task action %q", ErrInvalidArgs, req.Action)
 	}
+}
+
+func requireNonEmpty(ok bool, msg string) error {
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrInvalidArgs, msg)
+	}
+	return nil
 }
 
 func normalizeTaskSpecs(raw []delegateTaskInSpec) ([]DelegateTaskSpec, error) {
 	if len(raw) == 0 || len(raw) > maxDelegateTasks {
 		return nil, fmt.Errorf("%w: spawn requires 1..%d tasks", ErrInvalidArgs, maxDelegateTasks)
 	}
-	specs := make([]DelegateTaskSpec, 0, len(raw))
+	graphSpecs := make([]store.GraphNodeSpec, 0, len(raw))
 	seen := make(map[string]struct{}, len(raw))
 	for i, in := range raw {
-		spec, err := normalizeOneTaskSpec(i, in, seen)
+		gs, err := normalizeOneGraphSpec(i, in, seen)
 		if err != nil {
 			return nil, err
 		}
-		specs = append(specs, spec)
+		graphSpecs = append(graphSpecs, gs)
 	}
-	order, err := validateTaskGraphDAG(specs)
-	if err != nil {
-		return nil, err
+	if _, err := store.ValidateGraphSpecs(graphSpecs); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidArgs, err)
 	}
-	if err := checkSequentialCoders(specs); err != nil {
-		return nil, err
+	specs := make([]DelegateTaskSpec, 0, len(graphSpecs))
+	for _, gs := range graphSpecs {
+		specs = append(specs, DelegateTaskSpec{
+			NodeKey:       gs.NodeKey,
+			Goal:          gs.Goal,
+			Context:       gs.Context,
+			Role:          gs.Role,
+			Command:       gs.Command,
+			ReadOnly:      gs.ReadOnly,
+			TimeoutSec:    gs.TimeoutSec,
+			DependsOn:     gs.DependsOn,
+			MaxSteps:      gs.MaxSteps,
+			MaxAttempts:   gs.MaxAttempts,
+			WorkspaceMode: gs.WorkspaceMode,
+			WorkspaceFrom: gs.WorkspaceFrom,
+			Fork:          gs.Fork,
+			OnFail:        gs.OnFail,
+			OutputSchema:  gs.OutputSchema,
+		})
 	}
-	// Preserve canonical topological order for downstream inspection while retaining dependencies.
-	_ = order
 	return specs, nil
 }
 
-func normalizeOneTaskSpec(idx int, in delegateTaskInSpec, seen map[string]struct{}) (DelegateTaskSpec, error) {
+func normalizeOneGraphSpec(idx int, in delegateTaskInSpec, seen map[string]struct{}) (store.GraphNodeSpec, error) {
 	key := strings.TrimSpace(in.ID)
 	if key == "" {
 		key = fmt.Sprintf("task_%d", idx+1)
 	}
 	if utf8.RuneCountInString(key) > maxDelegateNodeKeyLength {
-		return DelegateTaskSpec{}, fmt.Errorf("%w: task[%d].id exceeds %d chars", ErrInvalidArgs, idx, maxDelegateNodeKeyLength)
+		return store.GraphNodeSpec{}, fmt.Errorf("%w: task[%d].id exceeds %d chars", ErrInvalidArgs, idx, maxDelegateNodeKeyLength)
 	}
 	if _, dup := seen[key]; dup {
-		return DelegateTaskSpec{}, fmt.Errorf("%w: duplicate task id %q", ErrInvalidArgs, key)
+		return store.GraphNodeSpec{}, fmt.Errorf("%w: duplicate task id %q", ErrInvalidArgs, key)
 	}
 	seen[key] = struct{}{}
 
 	goal := strings.TrimSpace(in.Goal)
 	if goal == "" || utf8.RuneCountInString(goal) > maxDelegateGoalChars {
-		return DelegateTaskSpec{}, fmt.Errorf("%w: task %q goal must be 1..%d chars", ErrInvalidArgs, key, maxDelegateGoalChars)
+		return store.GraphNodeSpec{}, fmt.Errorf("%w: task %q goal must be 1..%d chars", ErrInvalidArgs, key, maxDelegateGoalChars)
 	}
 	ctxText := strings.TrimSpace(in.Context)
 	if utf8.RuneCountInString(ctxText) > maxDelegateContextChars {
-		return DelegateTaskSpec{}, fmt.Errorf("%w: task %q context exceeds %d chars", ErrInvalidArgs, key, maxDelegateContextChars)
+		return store.GraphNodeSpec{}, fmt.Errorf("%w: task %q context exceeds %d chars", ErrInvalidArgs, key, maxDelegateContextChars)
 	}
 
 	role, wsMode, err := normalizeTaskRoleAndWorkspace(key, in.Role, in.Workspace)
 	if err != nil {
-		return DelegateTaskSpec{}, err
+		return store.GraphNodeSpec{}, err
 	}
 	if err := ValidateSchemaDefinition(in.OutputSchema); err != nil {
-		return DelegateTaskSpec{}, err
+		return store.GraphNodeSpec{}, err
 	}
 
 	steps := in.MaxSteps
 	if steps <= 0 {
 		steps = defaultDelegateMaxSteps
 	}
-
-	deps := dedupeNonEmptyStrings(in.DependsOn)
-	return DelegateTaskSpec{
+	var onFail *store.OnFailSpec
+	if in.OnFail != nil {
+		onFail = &store.OnFailSpec{
+			RetryTarget: in.OnFail.RetryTarget,
+			MaxAttempts: in.OnFail.MaxAttempts,
+		}
+	}
+	return store.GraphNodeSpec{
 		NodeKey:       key,
 		Goal:          goal,
 		Context:       ctxText,
 		Role:          role,
-		DependsOn:     deps,
+		Command:       in.Command,
+		ReadOnly:      in.ReadOnly,
+		TimeoutSec:    in.TimeoutSec,
+		DependsOn:     dedupeNonEmptyStrings(in.DependsOn),
 		MaxSteps:      steps,
+		MaxAttempts:   in.MaxAttempts,
 		WorkspaceMode: wsMode,
+		WorkspaceFrom: in.WorkspaceFrom,
 		Fork:          in.Fork,
+		OnFail:        onFail,
 		OutputSchema:  in.OutputSchema,
 	}, nil
 }
@@ -236,95 +274,6 @@ func normalizeTaskRoleAndWorkspace(key, roleRaw, wsRaw string) (store.AgentRole,
 		return "", "", fmt.Errorf("%w: workspace=%q must be 'inherit' or 'worktree'", ErrInvalidArgs, wsRaw)
 	}
 	return role, wsMode, nil
-}
-
-func validateTaskGraphDAG(specs []DelegateTaskSpec) ([]string, error) {
-	byKey := make(map[string]DelegateTaskSpec, len(specs))
-	inDegree := make(map[string]int, len(specs))
-	adj := make(map[string][]string, len(specs))
-	for _, s := range specs {
-		byKey[s.NodeKey] = s
-		inDegree[s.NodeKey] = 0
-	}
-	for _, s := range specs {
-		for _, dep := range s.DependsOn {
-			if dep == s.NodeKey {
-				return nil, fmt.Errorf("%w: task %q cannot depend on itself", ErrInvalidArgs, s.NodeKey)
-			}
-			if _, ok := byKey[dep]; !ok {
-				return nil, fmt.Errorf("%w: task %q depends_on unknown task %q", ErrInvalidArgs, s.NodeKey, dep)
-			}
-			adj[dep] = append(adj[dep], s.NodeKey)
-			inDegree[s.NodeKey]++
-		}
-	}
-
-	queue := make([]string, 0, len(specs))
-	for _, s := range specs {
-		if inDegree[s.NodeKey] == 0 {
-			queue = append(queue, s.NodeKey)
-		}
-	}
-	order := make([]string, 0, len(specs))
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		order = append(order, cur)
-		for _, nxt := range adj[cur] {
-			inDegree[nxt]--
-			if inDegree[nxt] == 0 {
-				queue = append(queue, nxt)
-			}
-		}
-	}
-	if len(order) != len(specs) {
-		return nil, fmt.Errorf("%w: cycle detected in task depends_on graph", ErrInvalidArgs)
-	}
-	return order, nil
-}
-
-func checkSequentialCoders(specs []DelegateTaskSpec) error {
-	var coders []DelegateTaskSpec
-	depsByKey := make(map[string][]string, len(specs))
-	for _, s := range specs {
-		depsByKey[s.NodeKey] = s.DependsOn
-		if s.Role == store.AgentRoleCoder {
-			coders = append(coders, s)
-		}
-	}
-	if len(coders) <= 1 {
-		return nil
-	}
-	for i := range coders {
-		for j := i + 1; j < len(coders); j++ {
-			a, b := coders[i], coders[j]
-			if a.WorkspaceMode == "worktree" && b.WorkspaceMode == "worktree" {
-				continue
-			}
-			if !dependsTransitively(depsByKey, a.NodeKey, b.NodeKey) && !dependsTransitively(depsByKey, b.NodeKey, a.NodeKey) {
-				return fmt.Errorf("%w: parallel coder tasks (%q, %q) require depends_on ordering unless both use workspace='worktree'", ErrInvalidArgs, a.NodeKey, b.NodeKey)
-			}
-		}
-	}
-	return nil
-}
-
-func dependsTransitively(depsByKey map[string][]string, target, ancestor string) bool {
-	visited := make(map[string]struct{})
-	stack := append([]string(nil), depsByKey[target]...)
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if cur == ancestor {
-			return true
-		}
-		if _, seen := visited[cur]; seen {
-			continue
-		}
-		visited[cur] = struct{}{}
-		stack = append(stack, depsByKey[cur]...)
-	}
-	return false
 }
 
 func dedupeNonEmptyStrings(in []string) []string {

@@ -142,20 +142,25 @@ func (m *Manager) abortIfTokenBudgetExceeded(run *activeRun, assembled assembled
 }
 
 // tokenBudgetExceeded accumulates per-step usage deltas for an unattended
-// turn and reports a typed budget error once a cap is exceeded. Caps are
-// judged on delta vs the turn-start session baseline, never on cumulative
-// session counters (a reused session may already carry large totals).
+// turn (and any shared parallel DAG group budget) and reports a typed budget
+// error once a cap is exceeded. Caps are judged on delta vs the turn-start
+// session baseline, never on cumulative session counters.
 func tokenBudgetExceeded(run *activeRun, assembled assembledAssistant) (string, string) {
 	if assembled.usage == nil {
 		return "", ""
 	}
-	run.tokenUsedIn += assembled.usage.PromptTokens
-	run.tokenUsedOut += assembled.usage.CompletionTokens
-	if run.tokenCapIn > 0 && run.tokenUsedIn > run.tokenCapIn {
-		return "TOKEN_BUDGET_EXCEEDED", fmt.Sprintf("automation turn used %d input tokens, exceeding cap %d", run.tokenUsedIn, run.tokenCapIn)
+	inUsed := int(run.tokenUsedIn.Add(int64(assembled.usage.PromptTokens)))
+	outUsed := int(run.tokenUsedOut.Add(int64(assembled.usage.CompletionTokens)))
+	if run.groupBudget != nil {
+		if code, msg := run.groupBudget.charge(int64(assembled.usage.PromptTokens), int64(assembled.usage.CompletionTokens)); code != "" {
+			return code, msg
+		}
 	}
-	if run.tokenCapOut > 0 && run.tokenUsedOut > run.tokenCapOut {
-		return "TOKEN_BUDGET_EXCEEDED", fmt.Sprintf("automation turn used %d output tokens, exceeding cap %d", run.tokenUsedOut, run.tokenCapOut)
+	if run.tokenCapIn > 0 && inUsed > run.tokenCapIn {
+		return "TOKEN_BUDGET_EXCEEDED", fmt.Sprintf("automation turn used %d input tokens, exceeding cap %d", inUsed, run.tokenCapIn)
+	}
+	if run.tokenCapOut > 0 && outUsed > run.tokenCapOut {
+		return "TOKEN_BUDGET_EXCEEDED", fmt.Sprintf("automation turn used %d output tokens, exceeding cap %d", outUsed, run.tokenCapOut)
 	}
 	return "", ""
 }

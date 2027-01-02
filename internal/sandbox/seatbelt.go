@@ -107,6 +107,7 @@ type ProfileOptions struct {
 	SandboxExtraReadPaths  []string
 	SandboxExtraWritePaths []string
 	AllowLoopback          bool
+	ReadOnlyWorkspace      bool
 }
 
 type validatedProfileParams struct {
@@ -181,7 +182,7 @@ func validateProfileOptions(opts ProfileOptions) (validatedProfileParams, error)
 		return validatedProfileParams{}, err
 	}
 
-	profileText := renderSBPLProfile(wsCanon, artifactsCanon, workCanon, extraReads, extraWrites, opts.AllowLoopback)
+	profileText := renderSBPLProfile(wsCanon, artifactsCanon, workCanon, extraReads, extraWrites, opts.AllowLoopback, opts.ReadOnlyWorkspace)
 	return validatedProfileParams{
 		workspace:   wsCanon,
 		scratchEnv:  scCanon,
@@ -217,7 +218,7 @@ func validateOptionalSessionDirs(opts ProfileOptions, agentCanon string) (workCa
 	return workCanon, artifactsCanon, nil
 }
 
-func renderSBPLProfile(wsCanon, artifactsCanon, workCanon string, extraReads, extraWrites []string, allowLoopback bool) string {
+func renderSBPLProfile(wsCanon, artifactsCanon, workCanon string, extraReads, extraWrites []string, allowLoopback, readOnlyWorkspace bool) string {
 	var sb strings.Builder
 	sb.WriteString(baselineSBPLHeader)
 	for i := range extraReads {
@@ -227,9 +228,13 @@ func renderSBPLProfile(wsCanon, artifactsCanon, workCanon string, extraReads, ex
 		fmt.Fprintf(&sb, "(allow file-read* file-write* (subpath (param \"EXTRA_WRITE_%d\")))\n", i)
 	}
 	sb.WriteString(baselineSBPLDenyDataDir)
-	sb.WriteString("\n;; Read-write jail: active workspace (if attached) + validated session dirs only\n")
+	if wsCanon != "" && readOnlyWorkspace {
+		sb.WriteString("\n;; Read-only workspace jail (code-node check gate): writes stay confined to scratch/artifacts dirs\n")
+		sb.WriteString("(allow file-read*\n  (subpath (param \"WORKSPACE\")))\n")
+	}
+	sb.WriteString("\n;; Read-write jail: active workspace (if writable) + validated session dirs only\n")
 	sb.WriteString("(allow file-read* file-write*\n")
-	if wsCanon != "" {
+	if wsCanon != "" && !readOnlyWorkspace {
 		sb.WriteString("  (subpath (param \"WORKSPACE\"))\n")
 	}
 	if artifactsCanon != "" {

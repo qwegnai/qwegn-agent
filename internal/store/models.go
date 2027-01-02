@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the SQLite PRAGMA user_version supported by this binary.
-const CurrentSchemaVersion = 14
+const CurrentSchemaVersion = 15
 
 var (
 	// ErrNotFound reports that a requested entity does not exist.
@@ -567,12 +567,13 @@ const (
 	AgentRoleCoder      AgentRole = "coder"
 	AgentRoleVerifier   AgentRole = "verifier"
 	AgentRoleChallenger AgentRole = "challenger"
+	AgentRoleCode       AgentRole = "code"
 )
 
 // Valid reports whether r is a supported AgentRole.
 func (r AgentRole) Valid() bool {
 	switch r {
-	case AgentRoleResearch, AgentRoleCoder, AgentRoleVerifier, AgentRoleChallenger:
+	case AgentRoleResearch, AgentRoleCoder, AgentRoleVerifier, AgentRoleChallenger, AgentRoleCode:
 		return true
 	default:
 		return false
@@ -583,7 +584,7 @@ func (r AgentRole) Valid() bool {
 type AgentRun struct {
 	ID              string
 	ParentSessionID string
-	ChildSessionID  string
+	ChildSessionID  string // Empty string maps to SQL NULL (for non-LLM roles like 'code').
 	ParentRunID     *string
 	GroupID         string
 	NodeKey         string
@@ -593,6 +594,11 @@ type AgentRun struct {
 	Status          AgentRunStatus
 	WorkspaceMode   string
 	WorktreePath    string
+	SpecJSON        string
+	FailureClass    AgentFailureClass
+	Attempt         int
+	MaxAttempts     int
+	AttemptsJSON    string
 	OutputSummary   *string
 	OutputBlobID    *string
 	ErrorText       *string

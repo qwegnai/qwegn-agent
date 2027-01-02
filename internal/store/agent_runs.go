@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 )
 
 const agentRunSelectSQL = `
 SELECT id, parent_session_id, child_session_id, parent_run_id, group_id, node_key,
        role, goal, depth, status, workspace_mode, worktree_path,
+       spec_json, failure_class, attempt, max_attempts, attempts_json,
        output_summary, output_blob_id, error_text,
        steps_used, tokens_input, tokens_output,
        created_at, started_at, finished_at
@@ -17,6 +19,31 @@ FROM agent_runs`
 
 // CreateAgentRun inserts a new delegated subagent run record.
 func (s *Store) CreateAgentRun(ctx context.Context, run AgentRun) (AgentRun, error) {
+	normalizeAgentRunDefaults(&run, s.nowFn().UTC())
+
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO agent_runs (
+  id, parent_session_id, child_session_id, parent_run_id, group_id, node_key,
+  role, goal, depth, status, workspace_mode, worktree_path,
+  spec_json, failure_class, attempt, max_attempts, attempts_json,
+  output_summary, output_blob_id, error_text,
+  steps_used, tokens_input, tokens_output,
+  created_at, started_at, finished_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		run.ID, run.ParentSessionID, nullableString(run.ChildSessionID), run.ParentRunID, run.GroupID, run.NodeKey,
+		string(run.Role), run.Goal, run.Depth, string(run.Status), run.WorkspaceMode, run.WorktreePath,
+		run.SpecJSON, string(run.FailureClass), run.Attempt, run.MaxAttempts, run.AttemptsJSON,
+		run.OutputSummary, run.OutputBlobID, run.ErrorText,
+		max(run.StepsUsed, 0), max(run.TokensInput, 0), max(run.TokensOutput, 0),
+		run.CreatedAt.UTC().UnixMilli(), nullableTimeMS(run.StartedAt), nullableTimeMS(run.FinishedAt),
+	)
+	if err != nil {
+		return AgentRun{}, fmt.Errorf("store: insert agent_run %s: %w", run.ID, err)
+	}
+	return run, nil
+}
+
+func normalizeAgentRunDefaults(run *AgentRun, now time.Time) {
 	if run.ID == "" {
 		run.ID = NewID()
 	}
@@ -32,36 +59,59 @@ func (s *Store) CreateAgentRun(ctx context.Context, run AgentRun) (AgentRun, err
 	if run.WorkspaceMode == "" {
 		run.WorkspaceMode = "inherit"
 	}
+	if run.SpecJSON == "" {
+		run.SpecJSON = "{}"
+	}
+	if run.AttemptsJSON == "" {
+		run.AttemptsJSON = "[]"
+	}
+	if run.Attempt <= 0 {
+		run.Attempt = 1
+	}
+	if run.MaxAttempts <= 0 {
+		run.MaxAttempts = 1
+	}
+	if run.MaxAttempts > MaxGraphAttempts {
+		run.MaxAttempts = MaxGraphAttempts
+	}
+	if run.Status != AgentRunFailed {
+		run.FailureClass = FailureClassNone
+	}
 	if run.CreatedAt.IsZero() {
-		run.CreatedAt = s.nowFn().UTC()
+		run.CreatedAt = now
 	}
-
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO agent_runs (
-  id, parent_session_id, child_session_id, parent_run_id, group_id, node_key,
-  role, goal, depth, status, workspace_mode, worktree_path,
-  output_summary, output_blob_id, error_text,
-  steps_used, tokens_input, tokens_output,
-  created_at, started_at, finished_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		run.ID, run.ParentSessionID, run.ChildSessionID, run.ParentRunID, run.GroupID, run.NodeKey,
-		string(run.Role), run.Goal, run.Depth, string(run.Status), run.WorkspaceMode, run.WorktreePath,
-		run.OutputSummary, run.OutputBlobID, run.ErrorText,
-		max(run.StepsUsed, 0), max(run.TokensInput, 0), max(run.TokensOutput, 0),
-		run.CreatedAt.UTC().UnixMilli(), nullableTimeMS(run.StartedAt), nullableTimeMS(run.FinishedAt),
-	)
-	if err != nil {
-		return AgentRun{}, fmt.Errorf("store: insert agent_run %s: %w", run.ID, err)
-	}
-	return run, nil
 }
 
 // UpdateAgentRun updates mutable lifecycle fields, summaries, and token metrics for an agent run.
 func (s *Store) UpdateAgentRun(ctx context.Context, run AgentRun) error {
+	if run.SpecJSON == "" {
+		run.SpecJSON = "{}"
+	}
+	if run.AttemptsJSON == "" {
+		run.AttemptsJSON = "[]"
+	}
+	if run.Attempt <= 0 {
+		run.Attempt = 1
+	}
+	if run.MaxAttempts <= 0 {
+		run.MaxAttempts = 1
+	}
+	if run.MaxAttempts > MaxGraphAttempts {
+		run.MaxAttempts = MaxGraphAttempts
+	}
+	if run.Status != AgentRunFailed {
+		run.FailureClass = FailureClassNone
+	}
 	res, err := s.db.ExecContext(ctx, `
 UPDATE agent_runs
-SET status = ?,
+SET child_session_id = ?,
+    status = ?,
     worktree_path = ?,
+    spec_json = ?,
+    failure_class = ?,
+    attempt = ?,
+    max_attempts = ?,
+    attempts_json = ?,
     output_summary = ?,
     output_blob_id = ?,
     error_text = ?,
@@ -71,7 +121,10 @@ SET status = ?,
     started_at = ?,
     finished_at = ?
 WHERE id = ?`,
-		string(run.Status), run.WorktreePath, run.OutputSummary, run.OutputBlobID, run.ErrorText,
+		nullableString(run.ChildSessionID),
+		string(run.Status), run.WorktreePath,
+		run.SpecJSON, string(run.FailureClass), run.Attempt, run.MaxAttempts, run.AttemptsJSON,
+		run.OutputSummary, run.OutputBlobID, run.ErrorText,
 		max(run.StepsUsed, 0), max(run.TokensInput, 0), max(run.TokensOutput, 0),
 		nullableTimeMS(run.StartedAt), nullableTimeMS(run.FinishedAt), run.ID,
 	)
@@ -117,6 +170,31 @@ func (s *Store) ListAgentRuns(ctx context.Context, parentSessionID string) ([]Ag
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: iterate agent_runs: %w", err)
+	}
+	return out, nil
+}
+
+// ListAgentRunsByGroup returns all subagent runs belonging to (parentSessionID, groupID) ordered chronologically.
+func (s *Store) ListAgentRunsByGroup(ctx context.Context, parentSessionID, groupID string) ([]AgentRun, error) {
+	rows, err := s.db.QueryContext(ctx,
+		agentRunSelectSQL+" WHERE parent_session_id = ? AND group_id = ? ORDER BY created_at ASC, id ASC",
+		parentSessionID, groupID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: list agent_runs by group: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]AgentRun, 0)
+	for rows.Next() {
+		run, scanErr := scanAgentRun(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("store: scan agent_run: %w", scanErr)
+		}
+		out = append(out, run)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate agent_runs by group: %w", err)
 	}
 	return out, nil
 }
@@ -201,20 +279,23 @@ ORDER BY a.created_at ASC`,
 
 func scanAgentRun(r rowScanner) (AgentRun, error) {
 	var (
-		run        AgentRun
-		parentRun  sql.NullString
-		role       string
-		status     string
-		outSummary sql.NullString
-		outBlobID  sql.NullString
-		errText    sql.NullString
-		createdMS  int64
-		startedMS  sql.NullInt64
-		finishedMS sql.NullInt64
+		run          AgentRun
+		childSession sql.NullString
+		parentRun    sql.NullString
+		role         string
+		status       string
+		failureClass string
+		outSummary   sql.NullString
+		outBlobID    sql.NullString
+		errText      sql.NullString
+		createdMS    int64
+		startedMS    sql.NullInt64
+		finishedMS   sql.NullInt64
 	)
 	err := r.Scan(
-		&run.ID, &run.ParentSessionID, &run.ChildSessionID, &parentRun, &run.GroupID, &run.NodeKey,
+		&run.ID, &run.ParentSessionID, &childSession, &parentRun, &run.GroupID, &run.NodeKey,
 		&role, &run.Goal, &run.Depth, &status, &run.WorkspaceMode, &run.WorktreePath,
+		&run.SpecJSON, &failureClass, &run.Attempt, &run.MaxAttempts, &run.AttemptsJSON,
 		&outSummary, &outBlobID, &errText,
 		&run.StepsUsed, &run.TokensInput, &run.TokensOutput,
 		&createdMS, &startedMS, &finishedMS,
@@ -222,9 +303,13 @@ func scanAgentRun(r rowScanner) (AgentRun, error) {
 	if err != nil {
 		return AgentRun{}, err
 	}
+	if childSession.Valid {
+		run.ChildSessionID = childSession.String
+	}
 	run.ParentRunID = nullStringPtr(parentRun)
 	run.Role = AgentRole(role)
 	run.Status = AgentRunStatus(status)
+	run.FailureClass = AgentFailureClass(failureClass)
 	run.OutputSummary = nullStringPtr(outSummary)
 	run.OutputBlobID = nullStringPtr(outBlobID)
 	run.ErrorText = nullStringPtr(errText)
@@ -232,4 +317,11 @@ func scanAgentRun(r rowScanner) (AgentRun, error) {
 	run.StartedAt = nullTimeFromMS(startedMS)
 	run.FinishedAt = nullTimeFromMS(finishedMS)
 	return run, nil
+}
+
+func nullableString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }

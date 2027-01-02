@@ -365,6 +365,7 @@ func (s *Store) applyPendingMigrationsTx(ctx context.Context, tx *sql.Tx, versio
 		{11, applySchemaV12Tx},
 		{12, applySchemaV13Tx},
 		{13, applySchemaV14Tx},
+		{14, applySchemaV15Tx},
 	}
 	for _, st := range steps {
 		if version == st.from {

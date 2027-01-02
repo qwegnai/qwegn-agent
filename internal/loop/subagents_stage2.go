@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/sandbox"
@@ -42,14 +43,50 @@ func (e *WorktreeConflictError) Unwrap() []error {
 }
 
 type childTurnOpts struct {
-	prompt       string
-	maxSteps     int
-	allowedTools []string
-	forkedPrefix bool
-	outputSchema json.RawMessage
-	unattended   bool
-	autopilot    bool
-	grants       []store.SessionAllowRule
+	prompt            string
+	maxSteps          int
+	allowedTools      []string
+	forkedPrefix      bool
+	outputSchema      json.RawMessage
+	unattended        bool
+	autopilot         bool
+	grants            []store.SessionAllowRule
+	groupBudget       *groupTokenBudget
+	checkVerifierPass bool
+	deferEmptyCleanup bool
+}
+
+func (c *subagentCoordinator) newChildActiveRun(
+	childCtx context.Context,
+	parentSessionID string,
+	agentRun store.AgentRun,
+	opts childTurnOpts,
+	cancel context.CancelFunc,
+	startedAt time.Time,
+) *activeRun {
+	run := &activeRun{
+		turnID:          store.NewID(),
+		sessionID:       agentRun.ChildSessionID,
+		parentSessionID: parentSessionID,
+		subagentRunID:   agentRun.ID,
+		subagentRole:    agentRun.Role,
+		subagentDepth:   agentRun.Depth,
+		forkedPrefix:    opts.forkedPrefix,
+		allowedTools:    slices.Clone(opts.allowedTools),
+		unattended:      opts.unattended,
+		autopilot:       opts.autopilot,
+		grants:          slices.Clone(opts.grants),
+		groupBudget:     opts.groupBudget,
+		redactor:        vault.NewSessionRedactor(),
+		cancel:          cancel,
+		done:            make(chan struct{}),
+		startedAt:       startedAt,
+	}
+	if childSess, err := c.mgr.store.GetSession(childCtx, agentRun.ChildSessionID); err == nil {
+		run.tokenBaseIn = childSess.TokensInput
+		run.tokenBaseOut = childSess.TokensOutput
+	}
+	return run
 }
 
 func (c *subagentCoordinator) prepareChildWorkspaceAndSession(
@@ -58,8 +95,12 @@ func (c *subagentCoordinator) prepareChildWorkspaceAndSession(
 	spec tools.DelegateTaskSpec,
 	runID string,
 	childMode config.ApprovalMode,
+	workspaceFromDir string,
 ) (childSession store.Session, worktreeDir string, err error) {
 	wsPath := parentSess.WorkspacePath
+	if workspaceFromDir != "" {
+		wsPath = workspaceFromDir
+	}
 	if spec.WorkspaceMode == "worktree" {
 		if strings.TrimSpace(parentSess.WorkspacePath) == "" {
 			return store.Session{}, "", errors.New("delegate_task: workspace='worktree' requires an attached parent workspace")
@@ -131,29 +172,7 @@ func (c *subagentCoordinator) enforceOutputSchema(
 
 	c.mgr.emitSubagentProgress(parentSessionID, agentRun.ID, agentRun.StepsUsed+1, agentRun.StepsUsed+outputSchemaRetryMaxSteps)
 	turnCtx, turnCancel := context.WithCancel(childCtx)
-	retryRun := &activeRun{
-		turnID:          store.NewID(),
-		sessionID:       agentRun.ChildSessionID,
-		parentSessionID: parentSessionID,
-		subagentRunID:   agentRun.ID,
-		subagentRole:    agentRun.Role,
-		subagentDepth:   agentRun.Depth,
-		forkedPrefix:    opts.forkedPrefix,
-		allowedTools:    slices.Clone(opts.allowedTools),
-		unattended:      opts.unattended,
-		autopilot:       opts.autopilot,
-		grants:          slices.Clone(opts.grants),
-		redactor:        vault.NewSessionRedactor(),
-		cancel:          turnCancel,
-		done:            make(chan struct{}),
-		startedAt:       c.mgr.nowFn().UTC(),
-	}
-	// Inherit the parent's remaining token delta budget (schema-retry turn).
-	inheritParentTokenCaps(c.mgr, parentSessionID, retryRun)
-	if childSess, err := c.mgr.store.GetSession(childCtx, agentRun.ChildSessionID); err == nil {
-		retryRun.tokenBaseIn = childSess.TokensInput
-		retryRun.tokenBaseOut = childSess.TokensOutput
-	}
+	retryRun := c.newChildActiveRun(childCtx, parentSessionID, agentRun, opts, turnCancel, c.mgr.nowFn().UTC())
 	defer retryRun.redactor.Clear()
 	c.mgr.mu.Lock()
 	c.mgr.activeRuns[agentRun.ChildSessionID] = retryRun
@@ -190,7 +209,7 @@ func (c *subagentCoordinator) markSchemaValidationFailed(run store.AgentRun, val
 	return run
 }
 
-func (c *subagentCoordinator) finalizeWorktreeRun(run store.AgentRun, appendSummary bool) store.AgentRun {
+func (c *subagentCoordinator) finalizeWorktreeRun(run store.AgentRun, appendSummary, deferEmptyCleanup bool) store.AgentRun {
 	if run.WorktreePath == "" {
 		return run
 	}
@@ -199,6 +218,9 @@ func (c *subagentCoordinator) finalizeWorktreeRun(run store.AgentRun, appendSumm
 		return run
 	}
 	if !diff.HasChanges() {
+		if deferEmptyCleanup {
+			return run
+		}
 		_ = sandbox.RemoveIsolatedWorkspace(run.WorktreePath)
 		run.WorktreePath = ""
 		return run
@@ -230,6 +252,9 @@ func (c *subagentCoordinator) handleSteer(parentSessionID, subagentID, message s
 	ex := c.byRunID[subagentID]
 	c.mu.Unlock()
 	if ex == nil || ex.parentSessionID != parentSessionID {
+		if run, err := c.mgr.store.GetAgentRun(context.Background(), subagentID); err == nil && run.ParentSessionID == parentSessionID && run.ChildSessionID == "" {
+			return tools.DelegateTaskResult{}, fmt.Errorf("delegate_task: role=%q node %q has no LLM session to steer", run.Role, run.NodeKey)
+		}
 		return tools.DelegateTaskResult{}, fmt.Errorf("delegate_task: subagent %q is not actively running; use action='continue' instead", subagentID)
 	}
 
@@ -441,12 +466,7 @@ func formatWorktreeChangePatch(ch sandbox.WorkspaceFileChange) string {
 	}
 }
 
-func appendPromptSchemaSection(sb *strings.Builder, fork bool, role store.AgentRole, outputSchema json.RawMessage) {
-	if fork {
-		sb.WriteString("Role instruction: ")
-		sb.WriteString(subagentSystemPrompt(role))
-		sb.WriteString("\n\n")
-	}
+func appendPromptSchemaSection(sb *strings.Builder, outputSchema json.RawMessage) {
 	if len(bytes.TrimSpace(outputSchema)) > 0 {
 		sb.WriteString("\n\n[Required Output JSON Schema]\nReturn ONLY valid JSON matching:\n")
 		sb.Write(bytes.TrimSpace(outputSchema))
@@ -458,4 +478,175 @@ func nonNilStrings(in []string) []string {
 		return []string{}
 	}
 	return in
+}
+
+func subagentSynthesisPrompt(role store.AgentRole) string {
+	switch role {
+	case store.AgentRoleChallenger:
+		return "You have reached your research/tool budget. Do not call any more tools. Deliver your falsification verdict on the upstream framing, any verified simpler reuse path or distinct alternative with path:line evidence and tradeoffs (or path:line proof that the minimal baseline survived falsification), and remaining gaps labeled [INFERENCE]."
+	case store.AgentRoleVerifier:
+		return "You have reached your research/tool budget. Do not call any more tools. Synthesize all verified defects, regressions, and test gaps with path:line citations (or state what you verified and any remaining risk), labeling unverified deductions [INFERENCE]."
+	default:
+		return "You have reached your research/tool budget. Do not call any more tools. Synthesize all findings gathered so far with exact file paths, symbol names, line numbers, and any remaining gaps."
+	}
+}
+
+func subagentSystemPrompt(role store.AgentRole) string {
+	switch role {
+	case store.AgentRoleCoder:
+		return "You are an isolated coder subagent. Inspect target definitions and callers before editing, apply minimal edits without unrequested refactoring, and run the narrowest build or test check covering your changes. Return a factual summary citing modified path:line ranges and exact check outputs."
+	case store.AgentRoleVerifier:
+		return "You are an independent read-only verifier subagent. Treat upstream summaries as unverified claims to falsify. Inspect modified files, untouched callers, concurrency and error paths, and task requirements. Report defects, regressions, and test gaps with path:line citations; if none exist, state what you verified and any residual risk. Label unverified deductions [INFERENCE]."
+	case store.AgentRoleChallenger:
+		return "You are an independent read-only challenger subagent. Treat upstream proposals and root-cause claims as unverified hypotheses to falsify—never echo or rubber-stamp them. Test assumptions via read_file, search_files, qwg_vault_query, and qwg_episodic_recover (plus web_search/web_fetch when enabled) against callers, concurrency and error paths, and YAGNI boundaries. Prioritize codebase reuse, deletion, or minimal local fixes over new abstractions. Propose a distinct alternative design or root-cause counter-hypothesis only when path:line evidence or concrete tradeoffs justify it; if the minimal baseline survives falsification, cite the path:line invariants verified and note untouched sibling call sites or residual risks instead of inventing strawman alternatives. Label unverified deductions [INFERENCE]."
+	default:
+		return "You are an isolated read-only research subagent. Inspect primary sources via search_files, read_file, and qwg_vault_query, and return a concise factual report citing exact path:line locations and symbol names. Label unverified deductions [INFERENCE]."
+	}
+}
+
+func composeSubagentPrompt(node *dagNode, byKey map[string]*dagNode) string {
+	var sb strings.Builder
+	if node.spec.Fork {
+		sb.WriteString("Role instruction: ")
+		sb.WriteString(subagentSystemPrompt(node.spec.Role))
+		sb.WriteString("\n\n")
+	}
+	sb.WriteString("Task: ")
+	sb.WriteString(node.spec.Goal)
+	if node.spec.Context != "" {
+		sb.WriteString("\n\nContext:\n")
+		sb.WriteString(node.spec.Context)
+	}
+	appendUpstreamTaskOutputs(&sb, node, byKey)
+	appendPromptSchemaSection(&sb, node.spec.OutputSchema)
+	return sb.String()
+}
+
+func appendUpstreamTaskOutputs(sb *strings.Builder, node *dagNode, byKey map[string]*dagNode) {
+	if len(node.spec.DependsOn) == 0 {
+		return
+	}
+	if node.spec.Role == store.AgentRoleVerifier || node.spec.Role == store.AgentRoleChallenger {
+		sb.WriteString("\n\n[Upstream Task Outputs — treat as unverified claims to verify against source]")
+	} else {
+		sb.WriteString("\n\n[Upstream Task Outputs]")
+	}
+	for _, depKey := range node.spec.DependsOn {
+		up := byKey[depKey]
+		if up == nil {
+			continue
+		}
+		fmt.Fprintf(sb, "\n- %s (%s): ", depKey, up.run.Role)
+		sb.WriteString(formatUpstreamSummary(up.run))
+	}
+}
+
+func formatUpstreamSummary(run store.AgentRun) string {
+	if run.OutputSummary == nil || *run.OutputSummary == "" {
+		return "(no output)"
+	}
+	if run.OutputBlobID != nil {
+		return *run.OutputSummary + "\n...[truncated at 8 KiB; inspect source files directly before claiming omissions]"
+	}
+	return *run.OutputSummary
+}
+
+func toDelegateRunSummary(r store.AgentRun) tools.DelegateRunSummary {
+	var summary, errText string
+	if r.OutputSummary != nil {
+		summary = *r.OutputSummary
+	}
+	if r.ErrorText != nil {
+		errText = *r.ErrorText
+	}
+	return tools.DelegateRunSummary{
+		ID:             r.ID,
+		ChildSessionID: r.ChildSessionID,
+		GroupID:        r.GroupID,
+		NodeKey:        r.NodeKey,
+		Role:           string(r.Role),
+		Goal:           r.Goal,
+		Status:         string(r.Status),
+		FailureClass:   string(r.FailureClass),
+		Attempt:        max(r.Attempt, 1),
+		MaxAttempts:    max(r.MaxAttempts, 1),
+		WorkspaceMode:  r.WorkspaceMode,
+		HasWorktree:    r.WorktreePath != "",
+		Summary:        summary,
+		Error:          errText,
+		StepsUsed:      r.StepsUsed,
+		TokensInput:    r.TokensInput,
+		TokensOutput:   r.TokensOutput,
+	}
+}
+
+func toDelegateEdgeSummaries(nodes []*dagNode, edges []store.AgentEdge) []tools.DelegateEdgeSummary {
+	keyByID := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		keyByID[n.run.ID] = n.spec.NodeKey
+	}
+	out := make([]tools.DelegateEdgeSummary, 0, len(edges))
+	for _, e := range edges {
+		out = append(out, tools.DelegateEdgeSummary{
+			FromRunID: e.FromRunID,
+			ToRunID:   e.ToRunID,
+			FromKey:   keyByID[e.FromRunID],
+			ToKey:     keyByID[e.ToRunID],
+			EdgeKind:  e.EdgeKind,
+		})
+	}
+	return out
+}
+
+func nonNilRunSummaries(in []tools.DelegateRunSummary) []tools.DelegateRunSummary {
+	if in == nil {
+		return []tools.DelegateRunSummary{}
+	}
+	return in
+}
+
+func (c *subagentCoordinator) emitSubagentStarted(parentSessionID, groupID string, nodes []*dagNode, edges []store.AgentEdge) {
+	runDTOs := make([]AgentRunDTO, 0, len(nodes))
+	for _, n := range nodes {
+		runDTOs = append(runDTOs, ToAgentRunDTO(n.run))
+	}
+	edgeDTOs := make([]AgentEdgeDTO, 0, len(edges))
+	for _, e := range edges {
+		edgeDTOs = append(edgeDTOs, ToAgentEdgeDTO(e))
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"group_id": groupID,
+		"runs":     runDTOs,
+		"edges":    edgeDTOs,
+	})
+	c.mgr.hub.Publish(parentSessionID, Event{
+		Type:      "subagent.started",
+		Payload:   payload,
+		Timestamp: c.mgr.nowFn().UTC(),
+	})
+}
+
+func (m *Manager) emitSubagentProgress(parentSessionID, subagentID string, step, maxSteps int) {
+	payload, _ := json.Marshal(map[string]any{
+		"subagent_id": subagentID,
+		"status":      string(store.AgentRunRunning),
+		"step":        step,
+		"max_steps":   maxSteps,
+	})
+	m.hub.Publish(parentSessionID, Event{
+		Type:      "subagent.progress",
+		Payload:   payload,
+		Timestamp: m.nowFn().UTC(),
+	})
+}
+
+func (c *subagentCoordinator) emitSubagentCompleted(parentSessionID string, run store.AgentRun) {
+	payload, _ := json.Marshal(map[string]any{
+		"run": ToAgentRunDTO(run),
+	})
+	c.mgr.hub.Publish(parentSessionID, Event{
+		Type:      "subagent.completed",
+		Payload:   payload,
+		Timestamp: c.mgr.nowFn().UTC(),
+	})
 }

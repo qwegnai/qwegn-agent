@@ -2,7 +2,6 @@ package loop
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,10 +10,8 @@ import (
 
 	"github.com/qwegnai/qwegn-agent/internal/config"
 	"github.com/qwegnai/qwegn-agent/internal/engine"
-	"github.com/qwegnai/qwegn-agent/internal/sandbox"
 	"github.com/qwegnai/qwegn-agent/internal/store"
 	"github.com/qwegnai/qwegn-agent/internal/tools"
-	"github.com/qwegnai/qwegn-agent/internal/vault"
 )
 
 const (
@@ -36,24 +33,56 @@ type subagentExec struct {
 	done            chan struct{}
 }
 
+type dagNode struct {
+	run          store.AgentRun
+	spec         tools.DelegateTaskSpec
+	allowedTools []string
+	unattended   bool
+	autopilot    bool
+	grants       []store.SessionAllowRule
+}
+
+type dagStepResult struct {
+	nodeKey string
+	run     store.AgentRun
+}
+
 type subagentCoordinator struct {
 	mgr *Manager
 	sem chan struct{}
 
-	mu         sync.Mutex
-	byRunID    map[string]*subagentExec
-	byParent   map[string]map[string]*subagentExec
-	batchStops map[string][]context.CancelFunc
+	mu           sync.Mutex
+	byRunID      map[string]*subagentExec
+	byParent     map[string]map[string]*subagentExec
+	batchStops   map[string]context.CancelFunc // keyed by groupID
+	activeGroups map[string]struct{}
 }
 
 func newSubagentCoordinator(mgr *Manager) *subagentCoordinator {
 	return &subagentCoordinator{
-		mgr:        mgr,
-		sem:        make(chan struct{}, defaultSubagentMaxConcurrent),
-		byRunID:    make(map[string]*subagentExec),
-		byParent:   make(map[string]map[string]*subagentExec),
-		batchStops: make(map[string][]context.CancelFunc),
+		mgr:          mgr,
+		sem:          make(chan struct{}, defaultSubagentMaxConcurrent),
+		byRunID:      make(map[string]*subagentExec),
+		byParent:     make(map[string]map[string]*subagentExec),
+		batchStops:   make(map[string]context.CancelFunc),
+		activeGroups: make(map[string]struct{}),
 	}
+}
+
+func (c *subagentCoordinator) tryLockGroup(groupID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, busy := c.activeGroups[groupID]; busy {
+		return false
+	}
+	c.activeGroups[groupID] = struct{}{}
+	return true
+}
+
+func (c *subagentCoordinator) unlockGroup(groupID string) {
+	c.mu.Lock()
+	delete(c.activeGroups, groupID)
+	c.mu.Unlock()
 }
 
 func (c *subagentCoordinator) handleDelegateTask(
@@ -71,6 +100,8 @@ func (c *subagentCoordinator) handleDelegateTask(
 		return c.handleContinue(ctx, parentRun, parentSess, req)
 	case "steer":
 		return c.handleSteer(parentSess.ID, req.SubagentID, req.Message)
+	case "retry_branch":
+		return c.handleRetryBranch(ctx, parentRun, parentSess, req)
 	case "merge":
 		return c.handleMerge(ctx, parentSess.ID, req.SubagentID, req.Force)
 	case "discard":
@@ -181,21 +212,29 @@ func (c *subagentCoordinator) handleSpawn(
 		if spec.Role == store.AgentRoleCoder && parentSess.ApprovalMode == config.ModeReadOnly {
 			return tools.DelegateTaskResult{}, errors.New("delegate_task: coder subagents cannot run inside a read-only parent session")
 		}
+		if spec.Role == store.AgentRoleCode && !spec.IsReadOnlyCode() && parentSess.ApprovalMode == config.ModeReadOnly {
+			return tools.DelegateTaskResult{}, errors.New("delegate_task: mutating code nodes (read_only=false) cannot run inside a read-only parent session")
+		}
 	}
 
 	groupID := req.GroupID
 	if groupID == "" {
 		groupID = "grp_" + store.NewID()
 	}
+	if !c.tryLockGroup(groupID) {
+		return tools.DelegateTaskResult{}, ErrSessionBusy
+	}
 
 	nodes, edges, err := c.createBatchRecords(ctx, parentRun, parentSess, groupID, depth, req.Tasks)
 	if err != nil {
+		c.unlockGroup(groupID)
 		return tools.DelegateTaskResult{}, err
 	}
 	c.emitSubagentStarted(parentSess.ID, groupID, nodes, edges)
 
 	if req.Wait {
-		results := c.runBatchDAG(ctx, parentSess, nodes, edges)
+		defer c.unlockGroup(groupID)
+		results := c.runBatchDAG(ctx, parentRun, parentSess, nodes, edges)
 		return tools.DelegateTaskResult{
 			Action:  "spawn",
 			GroupID: groupID,
@@ -205,243 +244,20 @@ func (c *subagentCoordinator) handleSpawn(
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
-	c.registerBatchCancel(parentSess.ID, bgCancel)
+	c.registerBatchCancel(groupID, bgCancel)
 	c.mgr.wg.Go(func() {
-		defer c.unregisterBatchCancel(parentSess.ID, bgCancel)
+		defer c.unlockGroup(groupID)
+		defer c.unregisterBatchCancel(groupID)
 		defer bgCancel()
-		c.runBatchDAG(bgCtx, parentSess, nodes, edges)
+		c.runBatchDAG(bgCtx, parentRun, parentSess, nodes, edges)
 	})
 
-	summaries := make([]tools.DelegateRunSummary, 0, len(nodes))
-	for _, n := range nodes {
-		summaries = append(summaries, toDelegateRunSummary(n.run))
-	}
 	return tools.DelegateTaskResult{
 		Action:  "spawn",
 		GroupID: groupID,
-		Runs:    summaries,
+		Runs:    summarizeNodes(nodes),
 		Edges:   toDelegateEdgeSummaries(nodes, edges),
 	}, nil
-}
-
-type dagNode struct {
-	run          store.AgentRun
-	spec         tools.DelegateTaskSpec
-	allowedTools []string
-	unattended   bool
-	autopilot    bool
-	grants       []store.SessionAllowRule
-}
-
-func (c *subagentCoordinator) createBatchRecords(
-	ctx context.Context,
-	parentRun *activeRun,
-	parentSess store.Session,
-	groupID string,
-	depth int,
-	specs []tools.DelegateTaskSpec,
-) ([]*dagNode, []store.AgentEdge, error) {
-	var parentRunIDPtr *string
-	if parentRun != nil && parentRun.subagentRunID != "" {
-		id := parentRun.subagentRunID
-		parentRunIDPtr = &id
-	}
-
-	nodes := make([]*dagNode, 0, len(specs))
-	byKey := make(map[string]*dagNode, len(specs))
-	var createdWorktrees []string
-	cleanupWorktrees := func() {
-		for _, wt := range createdWorktrees {
-			_ = sandbox.RemoveIsolatedWorkspace(wt)
-		}
-	}
-	for _, spec := range specs {
-		childMode, allowed := resolveChildCapabilities(spec.Role, parentSess.ApprovalMode)
-		runID := store.NewID()
-		childSess, worktreeDir, err := c.prepareChildWorkspaceAndSession(ctx, parentSess, spec, runID, childMode)
-		if err != nil {
-			cleanupWorktrees()
-			return nil, nil, err
-		}
-		if worktreeDir != "" {
-			createdWorktrees = append(createdWorktrees, worktreeDir)
-		}
-		agentRun, err := c.mgr.store.CreateAgentRun(ctx, store.AgentRun{
-			ID:              runID,
-			ParentSessionID: parentSess.ID,
-			ChildSessionID:  childSess.ID,
-			ParentRunID:     parentRunIDPtr,
-			GroupID:         groupID,
-			NodeKey:         spec.NodeKey,
-			Role:            spec.Role,
-			Goal:            spec.Goal,
-			Depth:           depth,
-			Status:          store.AgentRunQueued,
-			WorkspaceMode:   spec.WorkspaceMode,
-			WorktreePath:    worktreeDir,
-		})
-		if err != nil {
-			cleanupWorktrees()
-			return nil, nil, err
-		}
-		n := &dagNode{
-			run:          agentRun,
-			spec:         spec,
-			allowedTools: allowed,
-			unattended:   parentRun != nil && parentRun.unattended,
-			autopilot:    parentRun != nil && parentRun.autopilot,
-			grants:       slices.Clone(grantsOf(parentRun)),
-		}
-		nodes = append(nodes, n)
-		byKey[spec.NodeKey] = n
-	}
-
-	edges := make([]store.AgentEdge, 0)
-	for _, n := range nodes {
-		for _, depKey := range n.spec.DependsOn {
-			upstream := byKey[depKey]
-			edge, err := c.mgr.store.CreateAgentEdge(ctx, store.AgentEdge{
-				ParentSessionID: parentSess.ID,
-				FromRunID:       upstream.run.ID,
-				ToRunID:         n.run.ID,
-				EdgeKind:        "depends_on",
-			})
-			if err != nil {
-				cleanupWorktrees()
-				return nil, nil, err
-			}
-			edges = append(edges, edge)
-		}
-	}
-	return nodes, edges, nil
-}
-
-type dagStepResult struct {
-	nodeKey string
-	run     store.AgentRun
-}
-
-func (c *subagentCoordinator) runBatchDAG(
-	ctx context.Context,
-	parentSess store.Session,
-	nodes []*dagNode,
-	edges []store.AgentEdge,
-) []tools.DelegateRunSummary {
-	byKey, remDeps, revAdj := buildDAGState(nodes, edges)
-	ready := collectZeroDegreeNodes(nodes, remDeps)
-	doneCh := make(chan dagStepResult, len(nodes))
-	started := make(map[string]bool, len(nodes))
-	settled := 0
-
-	for settled < len(nodes) {
-		ready = c.launchReadyNodes(ctx, parentSess, ready, byKey, started, doneCh)
-		res := <-doneCh
-		settled++
-		byKey[res.nodeKey].run = res.run
-
-		if res.run.Status == store.AgentRunSucceeded {
-			for _, depKey := range revAdj[res.nodeKey] {
-				remDeps[depKey]--
-				if remDeps[depKey] == 0 {
-					ready = append(ready, depKey)
-				}
-			}
-			continue
-		}
-		settled += c.blockDownstreamNodes(parentSess.ID, res.nodeKey, revAdj, byKey, started)
-	}
-
-	out := make([]tools.DelegateRunSummary, 0, len(nodes))
-	for _, n := range nodes {
-		out = append(out, toDelegateRunSummary(n.run))
-	}
-	return out
-}
-
-func buildDAGState(nodes []*dagNode, edges []store.AgentEdge) (
-	byKey map[string]*dagNode,
-	remDeps map[string]int,
-	revAdj map[string][]string,
-) {
-	byKey = make(map[string]*dagNode, len(nodes))
-	byID := make(map[string]*dagNode, len(nodes))
-	remDeps = make(map[string]int, len(nodes))
-	revAdj = make(map[string][]string, len(nodes))
-	for _, n := range nodes {
-		byKey[n.spec.NodeKey] = n
-		byID[n.run.ID] = n
-	}
-	for _, e := range edges {
-		fromNode := byID[e.FromRunID]
-		toNode := byID[e.ToRunID]
-		if fromNode != nil && toNode != nil {
-			remDeps[toNode.spec.NodeKey]++
-			revAdj[fromNode.spec.NodeKey] = append(revAdj[fromNode.spec.NodeKey], toNode.spec.NodeKey)
-		}
-	}
-	return byKey, remDeps, revAdj
-}
-
-func collectZeroDegreeNodes(nodes []*dagNode, remDeps map[string]int) []string {
-	var ready []string
-	for _, n := range nodes {
-		if remDeps[n.spec.NodeKey] == 0 {
-			ready = append(ready, n.spec.NodeKey)
-		}
-	}
-	return ready
-}
-
-func (c *subagentCoordinator) launchReadyNodes(
-	ctx context.Context,
-	parentSess store.Session,
-	ready []string,
-	byKey map[string]*dagNode,
-	started map[string]bool,
-	doneCh chan<- dagStepResult,
-) []string {
-	for _, key := range ready {
-		if started[key] {
-			continue
-		}
-		started[key] = true
-		node := byKey[key]
-		prompt := composeSubagentPrompt(node, byKey)
-		c.mgr.wg.Go(func() {
-			finalRun := c.executeNodeWithSemaphore(ctx, parentSess, node, prompt)
-			doneCh <- dagStepResult{nodeKey: key, run: finalRun}
-		})
-	}
-	return nil
-}
-
-func (c *subagentCoordinator) blockDownstreamNodes(
-	parentSessionID, failedKey string,
-	revAdj map[string][]string,
-	byKey map[string]*dagNode,
-	started map[string]bool,
-) int {
-	blockedCount := 0
-	queue := append([]string(nil), revAdj[failedKey]...)
-	for len(queue) > 0 {
-		curKey := queue[0]
-		queue = queue[1:]
-		if started[curKey] {
-			continue
-		}
-		started[curKey] = true
-		node := byKey[curKey]
-		now := c.mgr.nowFn().UTC()
-		msg := fmt.Sprintf("blocked by failed upstream task %q", failedKey)
-		node.run.Status = store.AgentRunBlocked
-		node.run.ErrorText = &msg
-		node.run.FinishedAt = &now
-		_ = c.mgr.store.UpdateAgentRun(context.Background(), node.run)
-		c.emitSubagentCompleted(parentSessionID, node.run)
-		blockedCount++
-		queue = append(queue, revAdj[curKey]...)
-	}
-	return blockedCount
 }
 
 func (c *subagentCoordinator) executeNodeWithSemaphore(
@@ -449,6 +265,9 @@ func (c *subagentCoordinator) executeNodeWithSemaphore(
 	parentSess store.Session,
 	node *dagNode,
 	prompt string,
+	budget *groupTokenBudget,
+	hasOnFail bool,
+	deferEmptyCleanup bool,
 ) store.AgentRun {
 	select {
 	case c.sem <- struct{}{}:
@@ -457,14 +276,17 @@ func (c *subagentCoordinator) executeNodeWithSemaphore(
 		return c.markCancelledRun(parentSess.ID, node.run)
 	}
 	return c.executeChildTurn(ctx, parentSess.ID, node.run, childTurnOpts{
-		prompt:       prompt,
-		maxSteps:     node.spec.MaxSteps,
-		allowedTools: node.allowedTools,
-		forkedPrefix: node.spec.Fork,
-		outputSchema: node.spec.OutputSchema,
-		unattended:   node.unattended,
-		autopilot:    node.autopilot,
-		grants:       slices.Clone(node.grants),
+		prompt:            prompt,
+		maxSteps:          node.spec.MaxSteps,
+		allowedTools:      node.allowedTools,
+		forkedPrefix:      node.spec.Fork,
+		outputSchema:      node.spec.OutputSchema,
+		unattended:        node.unattended,
+		autopilot:         node.autopilot,
+		grants:            slices.Clone(node.grants),
+		groupBudget:       budget,
+		checkVerifierPass: node.spec.Role == store.AgentRoleVerifier && hasOnFail,
+		deferEmptyCleanup: deferEmptyCleanup,
 	})
 }
 
@@ -472,11 +294,39 @@ func (c *subagentCoordinator) markCancelledRun(parentSessionID string, run store
 	now := c.mgr.nowFn().UTC()
 	msg := "cancelled before start"
 	run.Status = store.AgentRunCancelled
+	run.FailureClass = store.FailureClassNone
 	run.ErrorText = &msg
 	run.FinishedAt = &now
 	_ = c.mgr.store.UpdateAgentRun(context.Background(), run)
 	c.emitSubagentCompleted(parentSessionID, run)
 	return run
+}
+
+func (c *subagentCoordinator) loadAndValidateContinueTarget(
+	ctx context.Context,
+	parentSess store.Session,
+	subagentID string,
+) (store.AgentRun, error) {
+	run, err := c.mgr.store.GetAgentRun(ctx, subagentID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.AgentRun{}, ErrSubagentNotFound
+		}
+		return store.AgentRun{}, err
+	}
+	if run.ParentSessionID != parentSess.ID {
+		return store.AgentRun{}, ErrSubagentNotFound
+	}
+	if run.ChildSessionID == "" {
+		return store.AgentRun{}, fmt.Errorf("delegate_task: role=%q node %q has no LLM session; use action='retry_branch' instead", run.Role, run.NodeKey)
+	}
+	if run.Status == store.AgentRunQueued || run.Status == store.AgentRunRunning {
+		return store.AgentRun{}, ErrSessionBusy
+	}
+	if run.Role == store.AgentRoleCoder && parentSess.ApprovalMode == config.ModeReadOnly {
+		return store.AgentRun{}, errors.New("delegate_task: coder subagents cannot continue in read-only mode")
+	}
+	return run, nil
 }
 
 func (c *subagentCoordinator) handleContinue(
@@ -485,21 +335,9 @@ func (c *subagentCoordinator) handleContinue(
 	parentSess store.Session,
 	req tools.DelegateTaskRequest,
 ) (tools.DelegateTaskResult, error) {
-	run, err := c.mgr.store.GetAgentRun(ctx, req.SubagentID)
+	run, err := c.loadAndValidateContinueTarget(ctx, parentSess, req.SubagentID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return tools.DelegateTaskResult{}, ErrSubagentNotFound
-		}
 		return tools.DelegateTaskResult{}, err
-	}
-	if run.ParentSessionID != parentSess.ID {
-		return tools.DelegateTaskResult{}, ErrSubagentNotFound
-	}
-	if run.Status == store.AgentRunQueued || run.Status == store.AgentRunRunning {
-		return tools.DelegateTaskResult{}, ErrSessionBusy
-	}
-	if run.Role == store.AgentRoleCoder && parentSess.ApprovalMode == config.ModeReadOnly {
-		return tools.DelegateTaskResult{}, errors.New("delegate_task: coder subagents cannot continue in read-only mode")
 	}
 
 	_, allowed := resolveChildCapabilities(run.Role, parentSess.ApprovalMode)
@@ -515,6 +353,7 @@ func (c *subagentCoordinator) handleContinue(
 		unattended:   parentRun != nil && parentRun.unattended,
 		autopilot:    parentRun != nil && parentRun.autopilot,
 		grants:       slices.Clone(grantsOf(parentRun)),
+		groupBudget:  newGroupTokenBudget(parentRun),
 	})
 	return tools.DelegateTaskResult{
 		Action:  "continue",
@@ -523,30 +362,11 @@ func (c *subagentCoordinator) handleContinue(
 	}, nil
 }
 
-// toolsMaxStepsForContinue resolves an explicit step cap for a continued child
-// turn; 0 means unbounded (run until the goal is complete).
 func toolsMaxStepsForContinue(tasks []tools.DelegateTaskSpec) int {
 	if len(tasks) > 0 && tasks[0].MaxSteps > 0 {
 		return tasks[0].MaxSteps
 	}
 	return 0
-}
-
-// inheritParentTokenCaps sets a child run's token caps to the parent's
-// remaining delta budget (cap minus usage already spent by the parent).
-func inheritParentTokenCaps(m *Manager, parentSessionID string, child *activeRun) {
-	m.mu.Lock()
-	parent := m.activeRuns[parentSessionID]
-	m.mu.Unlock()
-	if parent == nil {
-		return
-	}
-	if parent.tokenCapIn > 0 {
-		child.tokenCapIn = max(0, parent.tokenCapIn-parent.tokenUsedIn)
-	}
-	if parent.tokenCapOut > 0 {
-		child.tokenCapOut = max(0, parent.tokenCapOut-parent.tokenUsedOut)
-	}
 }
 
 func (c *subagentCoordinator) executeChildTurn(
@@ -555,6 +375,9 @@ func (c *subagentCoordinator) executeChildTurn(
 	agentRun store.AgentRun,
 	opts childTurnOpts,
 ) store.AgentRun {
+	if agentRun.ChildSessionID == "" {
+		return c.finalizeFailedChild(parentSessionID, agentRun, "non-LLM node cannot execute an LLM child turn")
+	}
 	childCtx, childCancel := context.WithCancel(parentCtx)
 	execRec := c.registerActiveExec(agentRun, childCancel)
 	defer c.unregisterActiveExec(execRec)
@@ -564,6 +387,7 @@ func (c *subagentCoordinator) executeChildTurn(
 		agentRun.StartedAt = &now
 	}
 	agentRun.Status = store.AgentRunRunning
+	agentRun.FailureClass = store.FailureClassNone
 	agentRun.ErrorText = nil
 	_ = c.mgr.store.UpdateAgentRun(context.Background(), agentRun)
 	c.mgr.emitSubagentProgress(parentSessionID, agentRun.ID, 1, opts.maxSteps)
@@ -573,29 +397,7 @@ func (c *subagentCoordinator) executeChildTurn(
 	}
 
 	turnCtx, turnCancel := context.WithCancel(childCtx)
-	run := &activeRun{
-		turnID:          store.NewID(),
-		sessionID:       agentRun.ChildSessionID,
-		parentSessionID: parentSessionID,
-		subagentRunID:   agentRun.ID,
-		subagentRole:    agentRun.Role,
-		subagentDepth:   agentRun.Depth,
-		forkedPrefix:    opts.forkedPrefix,
-		allowedTools:    slices.Clone(opts.allowedTools),
-		unattended:      opts.unattended,
-		autopilot:       opts.autopilot,
-		grants:          slices.Clone(opts.grants),
-		redactor:        vault.NewSessionRedactor(),
-		cancel:          turnCancel,
-		done:            make(chan struct{}),
-		startedAt:       now,
-	}
-	// Inherit the parent's remaining token delta budget, if any.
-	inheritParentTokenCaps(c.mgr, parentSessionID, run)
-	if childSess, err := c.mgr.store.GetSession(childCtx, agentRun.ChildSessionID); err == nil {
-		run.tokenBaseIn = childSess.TokensInput
-		run.tokenBaseOut = childSess.TokensOutput
-	}
+	run := c.newChildActiveRun(childCtx, parentSessionID, agentRun, opts, turnCancel, now)
 	defer run.redactor.Clear()
 	c.mgr.mu.Lock()
 	c.mgr.activeRuns[agentRun.ChildSessionID] = run
@@ -611,12 +413,37 @@ func (c *subagentCoordinator) executeChildTurn(
 	if updated.Status == store.AgentRunSucceeded && len(opts.outputSchema) > 0 {
 		updated = c.enforceOutputSchema(childCtx, parentSessionID, updated, lastText, opts)
 	}
-	if childCtx.Err() == nil && updated.WorktreePath != "" {
-		updated = c.finalizeWorktreeRun(updated, len(opts.outputSchema) == 0)
+	if updated.Status == store.AgentRunSucceeded && opts.checkVerifierPass {
+		updated = applyVerifierPassedCheck(updated)
+	}
+	if updated.WorktreePath != "" {
+		updated = c.finalizeWorktreeRun(updated, childCtx.Err() == nil && len(opts.outputSchema) == 0, opts.deferEmptyCleanup)
 	}
 	_ = c.mgr.store.UpdateAgentRun(context.Background(), updated)
 	c.emitSubagentCompleted(parentSessionID, updated)
 	return updated
+}
+
+func applyVerifierPassedCheck(run store.AgentRun) store.AgentRun {
+	raw := ""
+	if run.OutputSummary != nil {
+		raw = *run.OutputSummary
+	}
+	passed, err := parseVerifierPassed(raw)
+	if err != nil {
+		msg := "verifier verdict invalid (fail-closed): " + err.Error()
+		run.Status = store.AgentRunFailed
+		run.FailureClass = store.FailureClassVerification
+		run.ErrorText = &msg
+		return run
+	}
+	if !passed {
+		msg := "verifier reported passed=false"
+		run.Status = store.AgentRunFailed
+		run.FailureClass = store.FailureClassVerification
+		run.ErrorText = &msg
+	}
+	return run
 }
 
 func (c *subagentCoordinator) finalizeFailedChild(parentSessionID string, run store.AgentRun, errMsg string) store.AgentRun {
@@ -678,6 +505,7 @@ func applyChildFinalStatus(run *store.AgentRun, cancelled, hasSess bool, sessSta
 	case cancelled:
 		msg := "cancelled"
 		run.Status = store.AgentRunCancelled
+		run.FailureClass = store.FailureClassNone
 		run.ErrorText = &msg
 	case hasSess && sessStatus == store.SessionError:
 		msg := "child turn ended with engine or store error"
@@ -689,6 +517,7 @@ func applyChildFinalStatus(run *store.AgentRun, cancelled, hasSess bool, sessSta
 		run.ErrorText = &msg
 	default:
 		run.Status = store.AgentRunSucceeded
+		run.FailureClass = store.FailureClassNone
 	}
 }
 
@@ -820,6 +649,7 @@ func (m *Manager) StopSubagent(ctx context.Context, runID string) (store.AgentRu
 		now := m.nowFn().UTC()
 		msg := "stopped by user"
 		run.Status = store.AgentRunCancelled
+		run.FailureClass = store.FailureClassNone
 		run.ErrorText = &msg
 		run.FinishedAt = &now
 		_ = m.store.UpdateAgentRun(ctx, run)
@@ -832,10 +662,19 @@ func (m *Manager) StopSubagent(ctx context.Context, runID string) (store.AgentRu
 func (c *subagentCoordinator) CancelParent(parentSessionID string) {
 	c.mu.Lock()
 	execs := make([]*subagentExec, 0, len(c.byParent[parentSessionID]))
+	groupIDs := make(map[string]struct{})
 	for _, ex := range c.byParent[parentSessionID] {
 		execs = append(execs, ex)
+		if ex.groupID != "" {
+			groupIDs[ex.groupID] = struct{}{}
+		}
 	}
-	cancels := slices.Clone(c.batchStops[parentSessionID])
+	var cancels []context.CancelFunc
+	for gID := range groupIDs {
+		if fn, ok := c.batchStops[gID]; ok {
+			cancels = append(cancels, fn)
+		}
+	}
 	c.mu.Unlock()
 
 	for _, cancel := range cancels {
@@ -852,9 +691,9 @@ func (c *subagentCoordinator) CancelAll() {
 	for _, ex := range c.byRunID {
 		execs = append(execs, ex)
 	}
-	var cancels []context.CancelFunc
-	for _, list := range c.batchStops {
-		cancels = append(cancels, list...)
+	cancels := make([]context.CancelFunc, 0, len(c.batchStops))
+	for _, fn := range c.batchStops {
+		cancels = append(cancels, fn)
 	}
 	c.mu.Unlock()
 
@@ -900,66 +739,23 @@ func (c *subagentCoordinator) unregisterActiveExec(ex *subagentExec) {
 	close(ex.done)
 }
 
-func (c *subagentCoordinator) registerBatchCancel(parentSessionID string, cancel context.CancelFunc) {
+func (c *subagentCoordinator) registerBatchCancel(groupID string, cancel context.CancelFunc) {
 	c.mu.Lock()
-	c.batchStops[parentSessionID] = append(c.batchStops[parentSessionID], cancel)
+	c.batchStops[groupID] = cancel
 	c.mu.Unlock()
 }
 
-func (c *subagentCoordinator) unregisterBatchCancel(parentSessionID string, _ context.CancelFunc) {
+func (c *subagentCoordinator) unregisterBatchCancel(groupID string) {
 	c.mu.Lock()
-	delete(c.batchStops, parentSessionID)
+	delete(c.batchStops, groupID)
 	c.mu.Unlock()
-}
-
-func (c *subagentCoordinator) emitSubagentStarted(parentSessionID, groupID string, nodes []*dagNode, edges []store.AgentEdge) {
-	runDTOs := make([]AgentRunDTO, 0, len(nodes))
-	for _, n := range nodes {
-		runDTOs = append(runDTOs, ToAgentRunDTO(n.run))
-	}
-	edgeDTOs := make([]AgentEdgeDTO, 0, len(edges))
-	for _, e := range edges {
-		edgeDTOs = append(edgeDTOs, ToAgentEdgeDTO(e))
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"group_id": groupID,
-		"runs":     runDTOs,
-		"edges":    edgeDTOs,
-	})
-	c.mgr.hub.Publish(parentSessionID, Event{
-		Type:      "subagent.started",
-		Payload:   payload,
-		Timestamp: c.mgr.nowFn().UTC(),
-	})
-}
-
-func (m *Manager) emitSubagentProgress(parentSessionID, subagentID string, step, maxSteps int) {
-	payload, _ := json.Marshal(map[string]any{
-		"subagent_id": subagentID,
-		"status":      string(store.AgentRunRunning),
-		"step":        step,
-		"max_steps":   maxSteps,
-	})
-	m.hub.Publish(parentSessionID, Event{
-		Type:      "subagent.progress",
-		Payload:   payload,
-		Timestamp: m.nowFn().UTC(),
-	})
-}
-
-func (c *subagentCoordinator) emitSubagentCompleted(parentSessionID string, run store.AgentRun) {
-	payload, _ := json.Marshal(map[string]any{
-		"run": ToAgentRunDTO(run),
-	})
-	c.mgr.hub.Publish(parentSessionID, Event{
-		Type:      "subagent.completed",
-		Payload:   payload,
-		Timestamp: c.mgr.nowFn().UTC(),
-	})
 }
 
 func resolveChildCapabilities(role store.AgentRole, parentMode config.ApprovalMode) (config.ApprovalMode, []string) {
-	if role == store.AgentRoleCoder {
+	switch role {
+	case store.AgentRoleCode:
+		return config.ModeSandboxAuto, nil
+	case store.AgentRoleCoder:
 		if parentMode == "" {
 			parentMode = config.ModeSandboxAuto
 		}
@@ -975,136 +771,15 @@ func resolveChildCapabilities(role store.AgentRole, parentMode config.ApprovalMo
 			"web_fetch",
 			"download_file",
 		}
-	}
-	return config.ModeReadOnly, []string{
-		"read_file",
-		"search_files",
-		"qwg_vault_query",
-		"qwg_vault_status",
-		"qwg_episodic_recover",
-		"web_search",
-		"web_fetch",
-	}
-}
-
-func subagentSynthesisPrompt(role store.AgentRole) string {
-	switch role {
-	case store.AgentRoleChallenger:
-		return "You have reached your research/tool budget. Do not call any more tools. Deliver your falsification verdict on the upstream framing, any verified simpler reuse path or distinct alternative with path:line evidence and tradeoffs (or path:line proof that the minimal baseline survived falsification), and remaining gaps labeled [INFERENCE]."
-	case store.AgentRoleVerifier:
-		return "You have reached your research/tool budget. Do not call any more tools. Synthesize all verified defects, regressions, and test gaps with path:line citations (or state what you verified and any remaining risk), labeling unverified deductions [INFERENCE]."
 	default:
-		return "You have reached your research/tool budget. Do not call any more tools. Synthesize all findings gathered so far with exact file paths, symbol names, line numbers, and any remaining gaps."
-	}
-}
-
-func subagentSystemPrompt(role store.AgentRole) string {
-	switch role {
-	case store.AgentRoleCoder:
-		return "You are an isolated coder subagent. Inspect target definitions and callers before editing, apply minimal edits without unrequested refactoring, and run the narrowest build or test check covering your changes. Return a factual summary citing modified path:line ranges and exact check outputs."
-	case store.AgentRoleVerifier:
-		return "You are an independent read-only verifier subagent. Treat upstream summaries as unverified claims to falsify. Inspect modified files, untouched callers, concurrency and error paths, and task requirements. Report defects, regressions, and test gaps with path:line citations; if none exist, state what you verified and any residual risk. Label unverified deductions [INFERENCE]."
-	case store.AgentRoleChallenger:
-		return "You are an independent read-only challenger subagent. Treat upstream proposals and root-cause claims as unverified hypotheses to falsify—never echo or rubber-stamp them. Test assumptions via read_file, search_files, qwg_vault_query, and qwg_episodic_recover (plus web_search/web_fetch when enabled) against callers, concurrency and error paths, and YAGNI boundaries. Prioritize codebase reuse, deletion, or minimal local fixes over new abstractions. Propose a distinct alternative design or root-cause counter-hypothesis only when path:line evidence or concrete tradeoffs justify it; if the minimal baseline survives falsification, cite the path:line invariants verified and note untouched sibling call sites or residual risks instead of inventing strawman alternatives. Label unverified deductions [INFERENCE]."
-	default:
-		return "You are an isolated read-only research subagent. Inspect primary sources via search_files, read_file, and qwg_vault_query, and return a concise factual report citing exact path:line locations and symbol names. Label unverified deductions [INFERENCE]."
-	}
-}
-
-func composeSubagentPrompt(node *dagNode, byKey map[string]*dagNode) string {
-	var sb strings.Builder
-	if node.spec.Fork {
-		sb.WriteString("Role instruction: ")
-		sb.WriteString(subagentSystemPrompt(node.spec.Role))
-		sb.WriteString("\n\n")
-	}
-	sb.WriteString("Task: ")
-	sb.WriteString(node.spec.Goal)
-	if node.spec.Context != "" {
-		sb.WriteString("\n\nContext:\n")
-		sb.WriteString(node.spec.Context)
-	}
-	appendUpstreamTaskOutputs(&sb, node, byKey)
-	appendPromptSchemaSection(&sb, false, node.spec.Role, node.spec.OutputSchema)
-	return sb.String()
-}
-
-func appendUpstreamTaskOutputs(sb *strings.Builder, node *dagNode, byKey map[string]*dagNode) {
-	if len(node.spec.DependsOn) == 0 {
-		return
-	}
-	if node.spec.Role == store.AgentRoleVerifier || node.spec.Role == store.AgentRoleChallenger {
-		sb.WriteString("\n\n[Upstream Task Outputs — treat as unverified claims to verify against source]")
-	} else {
-		sb.WriteString("\n\n[Upstream Task Outputs]")
-	}
-	for _, depKey := range node.spec.DependsOn {
-		up := byKey[depKey]
-		if up == nil {
-			continue
+		return config.ModeReadOnly, []string{
+			"read_file",
+			"search_files",
+			"qwg_vault_query",
+			"qwg_vault_status",
+			"qwg_episodic_recover",
+			"web_search",
+			"web_fetch",
 		}
-		fmt.Fprintf(sb, "\n- %s (%s): ", depKey, up.run.Role)
-		sb.WriteString(formatUpstreamSummary(up.run))
 	}
-}
-
-func formatUpstreamSummary(run store.AgentRun) string {
-	if run.OutputSummary == nil || *run.OutputSummary == "" {
-		return "(no output)"
-	}
-	if run.OutputBlobID != nil {
-		return *run.OutputSummary + "\n...[truncated at 8 KiB; inspect source files directly before claiming omissions]"
-	}
-	return *run.OutputSummary
-}
-
-func toDelegateRunSummary(r store.AgentRun) tools.DelegateRunSummary {
-	var summary, errText string
-	if r.OutputSummary != nil {
-		summary = *r.OutputSummary
-	}
-	if r.ErrorText != nil {
-		errText = *r.ErrorText
-	}
-	return tools.DelegateRunSummary{
-		ID:             r.ID,
-		ChildSessionID: r.ChildSessionID,
-		GroupID:        r.GroupID,
-		NodeKey:        r.NodeKey,
-		Role:           string(r.Role),
-		Goal:           r.Goal,
-		Status:         string(r.Status),
-		WorkspaceMode:  r.WorkspaceMode,
-		HasWorktree:    r.WorktreePath != "",
-		Summary:        summary,
-		Error:          errText,
-		StepsUsed:      r.StepsUsed,
-		TokensInput:    r.TokensInput,
-		TokensOutput:   r.TokensOutput,
-	}
-}
-
-func toDelegateEdgeSummaries(nodes []*dagNode, edges []store.AgentEdge) []tools.DelegateEdgeSummary {
-	keyByID := make(map[string]string, len(nodes))
-	for _, n := range nodes {
-		keyByID[n.run.ID] = n.spec.NodeKey
-	}
-	out := make([]tools.DelegateEdgeSummary, 0, len(edges))
-	for _, e := range edges {
-		out = append(out, tools.DelegateEdgeSummary{
-			FromRunID: e.FromRunID,
-			ToRunID:   e.ToRunID,
-			FromKey:   keyByID[e.FromRunID],
-			ToKey:     keyByID[e.ToRunID],
-			EdgeKind:  e.EdgeKind,
-		})
-	}
-	return out
-}
-
-func nonNilRunSummaries(in []tools.DelegateRunSummary) []tools.DelegateRunSummary {
-	if in == nil {
-		return []tools.DelegateRunSummary{}
-	}
-	return in
 }

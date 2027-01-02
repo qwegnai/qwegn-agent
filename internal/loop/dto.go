@@ -362,7 +362,7 @@ func ToLiveTurnDTO(lt *LiveTurnSnapshot) *LiveTurnDTO {
 // AgentRunDTO is the canonical wire representation of one agent_runs row.
 type AgentRunDTO struct {
 	ID             string  `json:"id"`
-	ChildSessionID string  `json:"child_session_id"`
+	ChildSessionID string  `json:"child_session_id,omitempty"`
 	ParentRunID    *string `json:"parent_run_id,omitempty"`
 	GroupID        string  `json:"group_id"`
 	NodeKey        string  `json:"node_key"`
@@ -370,6 +370,9 @@ type AgentRunDTO struct {
 	Goal           string  `json:"goal"`
 	Depth          int     `json:"depth"`
 	Status         string  `json:"status"`
+	FailureClass   string  `json:"failure_class,omitempty"`
+	Attempt        int     `json:"attempt"`
+	MaxAttempts    int     `json:"max_attempts"`
 	WorkspaceMode  string  `json:"workspace_mode"`
 	HasWorktree    bool    `json:"has_worktree"`
 	OutputSummary  *string `json:"output_summary"`
@@ -419,6 +422,9 @@ func ToAgentRunDTO(r store.AgentRun) AgentRunDTO {
 		Goal:           r.Goal,
 		Depth:          r.Depth,
 		Status:         string(r.Status),
+		FailureClass:   string(r.FailureClass),
+		Attempt:        max(r.Attempt, 1),
+		MaxAttempts:    max(r.MaxAttempts, 1),
 		WorkspaceMode:  r.WorkspaceMode,
 		HasWorktree:    r.WorktreePath != "",
 		OutputSummary:  r.OutputSummary,

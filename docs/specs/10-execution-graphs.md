@@ -1,0 +1,68 @@
+# 10 — Execution Graphs (`delegate_task` Phase 1 & Roadmap)
+
+* **Status:** Phase 1 Implemented (`CurrentSchemaVersion = 15`)
+* **Companion Specs:** [01-project-structure-and-packages.md](./01-project-structure-and-packages.md), [02-protocols-storage-and-security.md](./02-protocols-storage-and-security.md), [07-automations-and-triggers.md](./07-automations-and-triggers.md)
+
+## 1. Purpose & Architecture
+
+`qwegn-agent` evolves the existing `delegate_task` tool and `subagentCoordinator` in place into an Execution Graph engine backed by `agent_runs` and `agent_edges` — no new top-level prefix tools, no external script runtimes, and zero new `go.mod` dependencies.
+
+Pure-Go graph node types and DAG validation (`ValidateGraphSpecs`, `CheckMutatorSerialization`, `DependsTransitively`, `DefaultVerifierVerdictSchema`) live in `internal/store/agent_graph_models.go` (L1) so both `internal/tools` (L2) and future `internal/automation` (L4.5) share one validator without violating `scripts/check_dag.sh`.
+
+## 2. Node Roles, Worktree Binding & Failure Taxonomy (Schema v15)
+
+| Role | `child_session_id` | Execution Path | Default Workspace |
+| :--- | :--- | :--- | :--- |
+| `research` | UUIDv7 session | LLM turn (read-only) | `parent` or `workspace_from` |
+| `verifier` | UUIDv7 session | LLM turn (read-only) | `parent` or `workspace_from` |
+| `challenger` | UUIDv7 session | LLM turn (read-only) | `parent` or `workspace_from` |
+| `coder` | UUIDv7 session | LLM turn (mutating) | `inherit` or isolated CoW `worktree` |
+| `code` | `NULL` (SQL) | `tools.Execute("run_shell")` inside Seatbelt (0 LLM tokens) | `parent` or `workspace_from` (`read_only: true` default) |
+
+- **`workspace_from`:** Allowed on `code`, `verifier`, and `challenger`. Must be a transitive `depends_on` ancestor. Auto-binds when omitted and the node has exactly one direct `worktree` `coder` ancestor; rejected when >1 distinct worktree ancestors exist without explicit `workspace_from`. Child session/worktree binding occurs lazily in `launchReadyNodes` so downstream nodes observe the live upstream `WorktreePath`.
+- **`ReadOnlyWorkspace` SBPL:** `code` nodes default to `read_only: true`, omitting `file-write*` on `WORKSPACE` while keeping `SCRATCH_ENV` (`TMPDIR`, `GOCACHE`, `GOMODCACHE`) writable so build/test caches do not enter merged coder diffs. Mutating (`read_only: false`) `code` nodes join `CheckMutatorSerialization`, acquire `workspaceLock`, and are blocked in `ModeReadOnly`.
+- **`failure_class` (separate from `status`):** Non-empty only when `status = 'failed'`:
+  - `blocked_env` (timeout, `SEATBELT_DENIED`, exit `126`/`127`, missing workspace/worktree) — never retried.
+  - `blocked_policy` (`DecisionDeny` or fail-closed `DecisionAsk`) — never retried.
+  - `failed_verification` (non-zero command exit or `verifier` `passed: false` / invalid verdict) — eligible for `on_fail`.
+  - `budget_exhausted` (`max_attempts` or graph-wide `24`-execution cap reached).
+- **`attempts_json`:** Archives each completed attempt (`<= 2 KiB` summary per entry) before resetting a node row for `on_fail` or `retry_branch`.
+
+## 3. `code` Node Policy Matrix
+
+Every `code` node evaluates `m.policy.Evaluate` with `ToolName: "run_shell"` (closing the `policy.isReadOnlyTool` bypass on `delegate_task`) and executes strictly inside Seatbelt (`HostExec: false`, `AllowLoopback: false`, `FullAccessHostEnv: false`):
+
+| Parent Mode | `read_only: true` | `read_only: false` | `DecisionAsk` |
+| :--- | :--- | :--- | :--- |
+| `read-only` / Plan Mode | Screened via `ModeReadOnly` | Denied at spawn | Fail closed (`blocked_policy`) |
+| `ask` / `sandbox-auto` / Autopilot | Screened via Seatbelt policy | Screened via Seatbelt policy | Fail closed (`blocked_policy`) |
+| `full-access` / Host Mode | Clamped to `sandbox-auto` + `ScopeSandbox` | Clamped to `sandbox-auto` + `ScopeSandbox` | Fail closed (`blocked_policy`) |
+| `unattended` | Seatbelt + `Unattended: true` | Seatbelt + `Unattended: true` | Fail closed (`blocked_policy`) |
+
+`spec_json` stores normalized node specs only — never resolved Vault secrets or volatile permission grants.
+
+## 4. Correction Loops (`on_fail`), `retry_branch` & Coordinator Invariants
+
+- **`buildDAGState` edge partitioning:** Counts only `edge_kind = 'depends_on'` for topological dependencies; stores `on_fail` edges separately to prevent cycles/deadlocks.
+- **Coder-owned retries & diamond safety:** `max_attempts` (`1..3`, default `1`) lives on the target `coder`. Multiple downstream `code`/`verifier` nodes may point `on_fail` to the same `coder`. When a check fails with `failed_verification`, the coordinator waits for in-flight descendants of that `coder`, coalesces all defects into one `DefectPacket` (`<= 4096` bytes), archives attempts into `attempts_json`, increments `attempt`, resets the `coder` and **all transitive `depends_on` descendants** to `queued`, and continues the `coder` in its existing session and worktree. Unrelated parallel branches remain untouched.
+- **`verifier` strict-boolean `passed`:** When a `verifier` has `on_fail`, omitted `output_schema` receives `DefaultVerifierVerdictSchema()`. Custom schemas must declare `properties.passed.type == "boolean"` in `required`. Parsing fails closed (`failed_verification`) on `false` or invalid/missing boolean `passed`.
+- **`action: "retry_branch"`:** Accepts `subagent_id` or (`group` + `node_key`), acquires `activeGroups` (`ErrSessionBusy` on collision), rebuilds nodes from persisted `spec_json` with the *current* parent turn's live security envelope, resets target + transitive descendants, and preserves passing siblings.
+- **Coordinator hardening:** `batchStops` keys by `groupID` (fixing multi-batch cancellation clobber); `groupTokenBudget` uses `atomic.Int64` across concurrent nodes in a batch (eliminating the `inheritParentTokenCaps` data race and `N×` budget bypass); zero-diff worktrees remain alive until batch settlement when referenced downstream; `continue`/`steer` explicitly reject non-LLM (`ChildSessionID == ""`) nodes.
+
+## 5. Hard Limits
+
+| Limit | Value |
+| :--- | :--- |
+| `maxDelegateTasks` per batch | `8` |
+| `max_attempts` per coder / `on_fail` | `1..3` |
+| `maxTotalNodeExecutions` per batch | `24` |
+| `code` node `timeout_sec` | `1..600` (default `120`) |
+| `code` node `command` length | `<= 4096` chars |
+| `DefectPacket` size | `<= 4096` bytes |
+| `attempts_json` per-entry summary | `<= 2048` bytes |
+
+## 6. Deferred Phases
+
+- **Phase 2 (Schema v16):** Extend `session_plans` with optional `acceptance_criteria` and `hypotheses` (preserve-when-omitted on `update_plan`), frozen into `compactions.summary_text` strictly at compaction commit time (0% Radix KV drift), plus exposing `output_blob_id` / `@artifacts/` refs in `appendUpstreamTaskOutputs`.
+- **Phase 3 (Optional Follow-On):** Headless `ExecuteGraph(ctx, GraphRunConfig)` for `automations.graph_spec_json` (separate automation semaphore, 7-site `spec_sha256` wiring) and offline SVG rendering (`subagent-dag.js`).
+- **Explicit Non-Goals:** `role: "human_gate"` (use parent `ask_user` + `subagent-panel.js` Diff/Merge/Discard), boot-resumable `paused` graphs via `RecoverOnBoot`, external JS/Python workflow runtimes, SQLite `knowledge_edges` / Neo4j (GraphRAG stays in `qwegine` Cognitive Vault v2 behind `qwg_vault_query`).

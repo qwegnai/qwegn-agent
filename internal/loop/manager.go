@@ -125,6 +125,7 @@ type SessionStore interface {
 	UpdateAgentRun(ctx context.Context, run store.AgentRun) error
 	GetAgentRun(ctx context.Context, id string) (store.AgentRun, error)
 	ListAgentRuns(ctx context.Context, parentSessionID string) ([]store.AgentRun, error)
+	ListAgentRunsByGroup(ctx context.Context, parentSessionID, groupID string) ([]store.AgentRun, error)
 	CreateAgentEdge(ctx context.Context, edge store.AgentEdge) (store.AgentEdge, error)
 	ListAgentEdges(ctx context.Context, parentSessionID string) ([]store.AgentEdge, error)
 	UpsertSessionPlan(ctx context.Context, plan store.SessionPlan) (store.SessionPlan, error)
@@ -245,8 +246,9 @@ type activeRun struct {
 	tokenCapOut     int // 0 = unbounded; delta budget vs tokenBaseOut
 	tokenBaseIn     int // session TokensInput snapshot at turn start
 	tokenBaseOut    int // session TokensOutput snapshot at turn start
-	tokenUsedIn     int // accumulated per-step prompt delta this turn
-	tokenUsedOut    int // accumulated per-step completion delta this turn
+	tokenUsedIn     atomic.Int64
+	tokenUsedOut    atomic.Int64
+	groupBudget     *groupTokenBudget // optional atomic shared budget across parallel DAG nodes
 	finishCode      string
 	finishText      string
 	cancel          context.CancelFunc

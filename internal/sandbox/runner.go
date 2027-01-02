@@ -48,6 +48,7 @@ type ShellRequest struct {
 	SandboxExtraReadPaths  []string
 	SandboxExtraWritePaths []string
 	AllowLoopback          bool
+	ReadOnlyWorkspace      bool
 	HostExec               bool // Host Mode: only set by policy after live Decision Model approval or explicit user approval.
 	FullAccessEnv          bool // Full Access Mode: inherit full user login-shell env (scrubbing only harness-private & loader-hijack vars).
 	Timeout                time.Duration
@@ -168,6 +169,7 @@ func (r *SeatbeltRunner) RunShell(ctx context.Context, req ShellRequest) (ShellR
 		SandboxExtraReadPaths:  req.SandboxExtraReadPaths,
 		SandboxExtraWritePaths: req.SandboxExtraWritePaths,
 		AllowLoopback:          req.AllowLoopback,
+		ReadOnlyWorkspace:      req.ReadOnlyWorkspace,
 	})
 	if err != nil {
 		return ShellResult{}, err

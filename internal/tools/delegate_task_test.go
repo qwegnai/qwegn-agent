@@ -110,9 +110,50 @@ func TestDelegateTaskValidationDAGAndRoles(t *testing.T) {
 		`{"action":"steer","subagent_id":"run-w1","message":"Focus on error handling"}`,
 		`{"action":"merge","subagent_id":"run-w1","force":true}`,
 		`{"action":"discard","subagent_id":"run-w2"}`,
+		`{"action":"retry_branch","subagent_id":"run-w2"}`,
+		`{"action":"retry_branch","group":"impl-phase","node_key":"edit2"}`,
 	} {
 		if _, err := reg.Execute(t.Context(), env, "delegate_task", json.RawMessage(raw)); err != nil {
 			t.Errorf("valid action %s failed: %v", raw, err)
 		}
+	}
+
+	// 4. Phase 1 execution graph validation (code nodes, workspace_from, on_fail, verifier schema, retry_branch).
+	graphBad := []string{
+		`{"tasks":[{"id":"t1","goal":"Run tests","role":"code"}]}`,                                                                                                                                                                        // missing command
+		`{"tasks":[{"id":"t1","goal":"Run tests","role":"code","command":"go test","fork":true}]}`,                                                                                                                                        // fork forbidden
+		`{"tasks":[{"id":"t1","goal":"Run tests","role":"code","command":"go test","workspace":"worktree"}]}`,                                                                                                                             // worktree forbidden
+		`{"tasks":[{"id":"t1","goal":"Run tests","role":"code","command":"go test","timeout_sec":999}]}`,                                                                                                                                  // timeout cap
+		`{"tasks":[{"id":"r1","goal":"Scan","role":"research","command":"ls"}]}`,                                                                                                                                                          // command on non-code
+		`{"tasks":[{"id":"c1","goal":"Edit","role":"coder","workspace":"worktree"},{"id":"c2","goal":"Mut","role":"code","command":"gofmt -w .","read_only":false}]}`,                                                                     // unserialized mutator
+		`{"tasks":[{"id":"w1","goal":"Edit 1","role":"coder","workspace":"worktree"},{"id":"w2","goal":"Edit 2","role":"coder","workspace":"worktree"},{"id":"v","goal":"Verify","role":"verifier","depends_on":["w1","w2"]}]}`,           // ambiguous worktree ancestors
+		`{"tasks":[{"id":"r1","goal":"Scan","role":"research"},{"id":"t1","goal":"Test","role":"code","command":"go test","depends_on":["r1"],"on_fail":{"retry_target":"r1"}}]}`,                                                         // retry_target must be coder
+		`{"tasks":[{"id":"c1","goal":"Edit","role":"coder"},{"id":"t1","goal":"Test","role":"code","command":"go test","on_fail":{"retry_target":"c1"}}]}`,                                                                                // retry_target must be ancestor
+		`{"tasks":[{"id":"c1","goal":"Edit","role":"coder"},{"id":"v1","goal":"Verify","role":"verifier","depends_on":["c1"],"output_schema":{"type":"object","properties":{"ok":{"type":"boolean"}}},"on_fail":{"retry_target":"c1"}}]}`, // verifier custom schema missing boolean passed
+		`{"tasks":[{"id":"c1","goal":"Edit","role":"coder","max_attempts":4}]}`,                                                                                                                                                           // max_attempts cap
+		`{"action":"retry_branch"}`,              // missing target
+		`{"action":"retry_branch","group":"g1"}`, // missing node_key
+	}
+	for _, raw := range graphBad {
+		if _, err := reg.Execute(t.Context(), env, "delegate_task", json.RawMessage(raw)); !errors.Is(err, ErrInvalidArgs) {
+			t.Errorf("expected ErrInvalidArgs for graph case %s, got %v", raw, err)
+		}
+	}
+
+	// Valid diamond: coder -> [code test gate (on_fail), verifier (auto-injected passed schema + on_fail)].
+	if _, err := reg.Execute(t.Context(), env, "delegate_task", json.RawMessage(`{
+		"tasks": [
+			{"id":"pkg_a","goal":"Implement pkg A","role":"coder","workspace":"worktree","max_attempts":3},
+			{"id":"test_a","goal":"Run tests","role":"code","command":"go test ./pkg/a","depends_on":["pkg_a"],"on_fail":{"retry_target":"pkg_a"}},
+			{"id":"verify_a","goal":"Audit diff","role":"verifier","depends_on":["pkg_a","test_a"],"on_fail":{"retry_target":"pkg_a"}}
+		]
+	}`)); err != nil {
+		t.Fatalf("valid diamond code+verifier graph failed: %v", err)
+	}
+	if captured.Tasks[1].WorkspaceFrom != "pkg_a" || !captured.Tasks[1].IsReadOnlyCode() || captured.Tasks[1].TimeoutSec != 120 {
+		t.Fatalf("expected code node auto workspace_from='pkg_a', read_only=true, timeout=120; got %+v", captured.Tasks[1])
+	}
+	if captured.Tasks[2].WorkspaceFrom != "pkg_a" || len(captured.Tasks[2].OutputSchema) == 0 {
+		t.Fatalf("expected verifier auto workspace_from='pkg_a' and injected passed schema; got %+v", captured.Tasks[2])
 	}
 }

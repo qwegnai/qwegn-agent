@@ -98,6 +98,23 @@
   &.is-coder { color: var(--agent-warn-ink, #fbbf24); }
   &.is-verifier { color: var(--active, #34d399); }
   &.is-challenger { color: var(--ink, #f5f7fa); }
+  &.is-code { color: var(--agent-ink-muted, #8b94a5); }
+}
+
+.agent-subagent-attempt {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.16));
+  color: var(--agent-warn-ink, #fbbf24);
+}
+
+.agent-subagent-fclass {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  color: var(--error, #f87171);
 }
 
 .agent-subagent-dep {
@@ -106,6 +123,10 @@
   border-radius: var(--radius-sm, 4px);
   background: rgba(255, 255, 255, 0.05);
   color: var(--agent-ink-muted, #8b94a5);
+  &.is-on-fail {
+    border: 1px dashed rgba(251, 191, 36, 0.45);
+    color: var(--agent-warn-ink, #fbbf24);
+  }
 }
 
 .agent-subagent-stats {

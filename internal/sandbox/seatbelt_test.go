@@ -156,4 +156,26 @@ func TestRenderProfile_OrderingAndValidation(t *testing.T) {
 	if !strings.Contains(joined, "MY_TEST_KEY=explicit-value") {
 		t.Fatalf("expected explicit MY_TEST_KEY in scrubbed env")
 	}
+
+	roProfile, err := runner.RenderProfile(ProfileOptions{
+		WorkspaceRoot:     wsDir,
+		ScratchEnvDir:     scratchEnv,
+		AgentDataDir:      agentRoot,
+		RealHomeDir:       home,
+		ReadOnlyWorkspace: true,
+	})
+	if err != nil {
+		t.Fatalf("RenderProfile ReadOnlyWorkspace: %v", err)
+	}
+	rwIdx := strings.Index(roProfile, "(allow file-read* file-write*")
+	roIdx := strings.Index(roProfile, "(allow file-read*\n  (subpath (param \"WORKSPACE\")))")
+	if roIdx < 0 || rwIdx < 0 || roIdx >= rwIdx {
+		t.Fatalf("ReadOnlyWorkspace must allow file-read* only on WORKSPACE before scratch rw block:\n%s", roProfile)
+	}
+	if strings.Contains(roProfile[rwIdx:], `(param "WORKSPACE")`) {
+		t.Fatalf("ReadOnlyWorkspace must not grant file-write* on WORKSPACE:\n%s", roProfile)
+	}
+	if !strings.Contains(roProfile[rwIdx:], `(param "SCRATCH_ENV")`) {
+		t.Fatalf("ReadOnlyWorkspace must keep SCRATCH_ENV writable:\n%s", roProfile)
+	}
 }

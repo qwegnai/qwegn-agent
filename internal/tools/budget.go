@@ -92,17 +92,29 @@ type DelegateTaskSpec struct {
 	Goal          string
 	Context       string
 	Role          store.AgentRole
+	Command       string
+	ReadOnly      *bool
+	TimeoutSec    int
 	DependsOn     []string
 	MaxSteps      int
+	MaxAttempts   int
 	WorkspaceMode string
+	WorkspaceFrom string
 	Fork          bool
+	OnFail        *store.OnFailSpec
 	OutputSchema  json.RawMessage
+}
+
+// IsReadOnlyCode reports whether a role='code' node runs with ReadOnlyWorkspace SBPL (default true).
+func (s DelegateTaskSpec) IsReadOnlyCode() bool {
+	return s.ReadOnly == nil || *s.ReadOnly
 }
 
 // DelegateTaskRequest carries one multiplexed delegate_task operation.
 type DelegateTaskRequest struct {
 	Action     string
 	GroupID    string
+	NodeKey    string
 	Wait       bool
 	Tasks      []DelegateTaskSpec
 	SubagentID string
@@ -119,6 +131,9 @@ type DelegateRunSummary struct {
 	Role           string   `json:"role"`
 	Goal           string   `json:"goal"`
 	Status         string   `json:"status"`
+	FailureClass   string   `json:"failure_class,omitempty"`
+	Attempt        int      `json:"attempt,omitempty"`
+	MaxAttempts    int      `json:"max_attempts,omitempty"`
 	WorkspaceMode  string   `json:"workspace_mode,omitempty"`
 	HasWorktree    bool     `json:"has_worktree,omitempty"`
 	ChangedFiles   []string `json:"changed_files,omitempty"`
@@ -175,6 +190,7 @@ type ExecEnv struct {
 	AllowBackgroundLoopback bool
 	AllowHostExec           bool
 	FullAccessHostEnv       bool
+	ReadOnlyWorkspace       bool
 	Processes               ProcessController
 	WebToolsEnabled         bool
 	WebSearchProvider       string

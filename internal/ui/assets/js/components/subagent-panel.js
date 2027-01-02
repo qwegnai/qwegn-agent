@@ -188,10 +188,14 @@ export function createSubagentPanel({ api, bridge, rootEl }) {
       h("span", { className: "agent-subagent-key mono", text: r.node_key || String(r.id).slice(0, 8) }),
       h("span", { className: `agent-subagent-role is-${role}`, text: role }),
       r.workspace_mode === "worktree" ? h("span", { className: "agent-subagent-wt mono", text: "worktree" }) : null,
+      (r.max_attempts || 1) > 1 ? h("span", { className: "agent-subagent-attempt mono", text: `${r.attempt || 1}/${r.max_attempts}` }) : null,
       h("span", { className: "mono", text: st }),
+      r.failure_class ? h("span", { className: "agent-subagent-fclass mono", text: r.failure_class }) : null,
     ];
     for (const dep of deps) {
-      metaChildren.push(h("span", { className: "agent-subagent-dep mono", text: `← ${dep}` }));
+      const arrow = dep.kind === "on_fail" ? "↻" : "←";
+      const cls = dep.kind === "on_fail" ? "agent-subagent-dep is-on-fail mono" : "agent-subagent-dep mono";
+      metaChildren.push(h("span", { className: cls, text: `${arrow} ${dep.label}` }));
     }
 
     const diffBox = h("div", { className: "agent-subagent-diff", hidden: !diffOpen.has(r.id) });
@@ -199,7 +203,7 @@ export function createSubagentPanel({ api, bridge, rootEl }) {
       renderDiffBlock(diffCache.get(r.id), diffBox);
     }
 
-    const statsChildren = [
+    const statsChildren = role === "code" ? [] : [
       h("span", { text: `${r.steps_used || 0} steps` }),
       h("span", { text: `${(r.tokens_input || 0) + (r.tokens_output || 0)} tok` }),
     ];
@@ -289,7 +293,7 @@ export function createSubagentPanel({ api, bridge, rootEl }) {
       const src = byId.get(e.from_run_id);
       const label = src?.node_key || String(e.from_run_id || "").slice(0, 8);
       if (!depsByTarget.has(e.to_run_id)) depsByTarget.set(e.to_run_id, []);
-      depsByTarget.get(e.to_run_id).push(label);
+      depsByTarget.get(e.to_run_id).push({ label, kind: e.edge_kind || "depends_on" });
     }
 
     let runningCount = 0;

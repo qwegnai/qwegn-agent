@@ -134,7 +134,8 @@ func (s *Store) GetBlobRange(ctx context.Context, sha256Hex string, offset, limi
 	return blob, data, nil
 }
 
-// BlobOwnedBySession reports whether sha256Hex is referenced by any message_part or tool_run in sessionID.
+// BlobOwnedBySession reports whether sha256Hex is referenced by any message_part, tool_run,
+// session_artifact, or agent_run in sessionID.
 func (s *Store) BlobOwnedBySession(ctx context.Context, sessionID, sha256Hex string) (bool, error) {
 	if !ValidateSHA256(sha256Hex) || sessionID == "" {
 		return false, nil
@@ -150,8 +151,14 @@ WHERE m.session_id = ? AND p.blob_id = ?
 UNION
 SELECT 1 FROM session_artifacts
 WHERE session_id = ? AND (blob_id = ? OR prev_blob_id = ?)
+UNION
+SELECT 1 FROM agent_runs
+WHERE (parent_session_id = ? OR child_session_id = ?) AND output_blob_id = ?
 LIMIT 1`,
-		sessionID, sha256Hex, sha256Hex, sha256Hex, sessionID, sha256Hex, sessionID, sha256Hex, sha256Hex,
+		sessionID, sha256Hex, sha256Hex, sha256Hex,
+		sessionID, sha256Hex,
+		sessionID, sha256Hex, sha256Hex,
+		sessionID, sessionID, sha256Hex,
 	).Scan(&found)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -182,6 +189,7 @@ WHERE created_at < ?
   AND NOT EXISTS (SELECT 1 FROM tool_runs WHERE after_blob_id = blobs.sha256)
   AND NOT EXISTS (SELECT 1 FROM automation_steps WHERE output_blob_sha256 = blobs.sha256)
   AND NOT EXISTS (SELECT 1 FROM session_artifacts WHERE blob_id = blobs.sha256 OR prev_blob_id = blobs.sha256)
+  AND NOT EXISTS (SELECT 1 FROM agent_runs WHERE output_blob_id = blobs.sha256)
 RETURNING sha256`, cutoffMS)
 		if err != nil {
 			return fmt.Errorf("store: sweep blobs sql: %w", err)

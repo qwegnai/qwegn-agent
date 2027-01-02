@@ -19,9 +19,9 @@ Schema v6 adds:
 - `automation_runs`: queued/running/terminal run ledger with `UNIQUE` duplicate-trigger protection and hourly event rate limits.
 - `automation_steps`: 4-step pipeline records (`git_checkpoint`, `preflight`, `agent_turn`, `notify`) with `output_blob_sha256` protected from blob GC.
 
-## 2b. Schema v13 (Phase 0 budgets & retry)
+## 2b. Schema v14 (Phase 0 budgets & retry)
 
-Schema v13 adds to `automations`: `max_steps` (0–100, 0 = unbounded), `max_tokens_in`, `max_tokens_out` (0 = unbounded, judged on **per-turn delta** vs the session's turn-start baseline, never on cumulative counters), and `max_attempts` (0–5, 0 = default 2; budget edits are executable fields — they recompute `spec_sha256` and auto-disable). It widens `notify_policy` to `always | on_error | on_change | silent | never` (the tool already advertised `on_change`/`silent`; the DB previously rejected them) and adds `next_attempt_at_ms` to `automation_runs`.
+Schema v14 adds to `automations`: `max_steps` (0–100, 0 = unbounded), `max_tokens_in`, `max_tokens_out` (0 = unbounded, judged on **per-turn delta** vs the session's turn-start baseline, never on cumulative counters), and `max_attempts` (0–5, 0 = default 2; budget edits are executable fields — they recompute `spec_sha256` and auto-disable). It widens `notify_policy` to `always | on_error | on_change | silent | never` (the tool already advertised `on_change`/`silent`; the DB previously rejected them) and adds `next_attempt_at_ms` to `automation_runs`.
 
 Retry semantics: only transient `agent_turn` failures (`IDLE_TIMEOUT`, `TURN_START_FAILED`, `SESSION_CREATE_FAILED`, `STORE_ERROR`) are retried; policy denials, preflight failures, screening blocks, and budget/step caps are terminal. Requeue reuses the **same run row** (resets `started_at`/`finished_at`, clears the attempt's steps and error), with exponential backoff 30s→5m and a claim filter on `next_attempt_at_ms` and `attempt < max_attempts`. `FinalizeAutomationRun` and `notify` are deferred until terminal exhaustion/cancellation, so `consecutive_failures` and auto-pause count only exhausted runs. Interval triggers anchor on `last_scheduled_ms` by whole durations (wall clock), coalescing missed intervals.
 
@@ -43,7 +43,7 @@ Retry semantics: only transient `agent_turn` failures (`IDLE_TIMEOUT`, `TURN_STA
 ## 5. Unattended Sandbox Seal & Concurrency
 
 - `EvalRequest.Unattended = true` forces `ExecutionScope = sandbox`, clamps mode to `ModeReadOnly` or `ModeSandboxAuto`, ignores global `sandbox_enabled: false`, denies outside-workspace file access (`UNATTENDED_HOST_ACCESS_DENIED`), requires explicit per-tool `call_mcp_tool:<server>/<tool>` grants for mutating external MCP calls, and converts every `DecisionAsk` to `DecisionDeny` (`UNATTENDED_PERMISSION_REQUIRED`) in both `Evaluate` and `EvaluateBatch`.
-- Subagents inherit parent `unattended`, `autopilot`, and `grants`.
+- Subagents inherit parent `unattended`, `autopilot`, and `grants`; `role: "code"` nodes in `delegate_task` are always pinned to Seatbelt (`HostExec: false`, `ReadOnlyWorkspace: true` by default) and fail closed to `failure_class = 'blocked_policy'` on any `DecisionAsk` (see [10-execution-graphs.md](./10-execution-graphs.md)).
 - `ask_user` fast-fails with `UNATTENDED_NO_USER_PRESENT`.
 - Ergonomic setting `max_concurrent_automations` defaults to `1` (`1..8`). Background workers yield while any interactive session turn is active (`HasInteractiveActiveRun()`) and auto-pause an automation after 3 consecutive failures.
 

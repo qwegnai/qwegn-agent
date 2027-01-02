@@ -48,6 +48,7 @@ func executeRunShell(ctx context.Context, runner sandbox.Runner, env ExecEnv, ra
 		EnvVars:                env.EnvVars,
 		SandboxExtraReadPaths:  env.SandboxExtraReadPaths,
 		SandboxExtraWritePaths: env.SandboxExtraWritePaths,
+		ReadOnlyWorkspace:      env.ReadOnlyWorkspace,
 		HostExec:               env.AllowHostExec,
 		FullAccessEnv:          env.AllowHostExec && env.FullAccessHostEnv,
 		Timeout:                timeout,
